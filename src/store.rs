@@ -1,0 +1,299 @@
+//! 本地配置、账号凭据及旧脚本配置导入。
+//!
+//! 配置使用 JSON，Cookie 使用当前 Windows 用户的 DPAPI 加密。
+//! 读取错误必须保留，只有文件不存在才能当作尚未初始化的数据。
+use crate::model::Config;
+use anyhow::{Context, Result};
+use std::{fs, io::Read, path::{Path,PathBuf}};
+use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
+
+/// 默认使用当前用户的本地应用数据目录；环境变量缺失时回退到当前目录。
+pub fn dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join("BiliLotteryRust")
+}
+pub fn load() -> Result<Config> { load_from(dir().join("config.json")) }
+/// 只将文件不存在返回为 None；拒绝锁定、无权限和其他读取失败。
+/// 同时检查元数据和实际读取长度，防止文件在检查后增长而绕过容量限制。
+pub(crate) fn read_limited(path:&Path,limit:usize)->Result<Option<Vec<u8>>> {
+    let file=match fs::File::open(path) {
+        Ok(file)=>file,
+        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
+        Err(error)=>return Err(error).context(format!("打开数据文件失败：{}",path.display())),
+    };
+    anyhow::ensure!(file.metadata()?.len()<=limit as u64,"数据文件超过{}字节限制：{}",limit,path.display());
+    let mut bytes=Vec::new();
+    file.take(limit as u64+1).read_to_end(&mut bytes).context(format!("读取数据文件失败：{}",path.display()))?;
+    anyhow::ensure!(bytes.len()<=limit,"数据文件超过{}字节限制：{}",limit,path.display());
+    Ok(Some(bytes))
+}
+fn load_from(path: PathBuf) -> Result<Config> {
+    let Some(data)=read_limited(&path,2*1024*1024)? else{return Ok(Config::default());};
+    // 反序列化错误可能包含原始字段值；不要把文件内容带入界面日志。
+    let mut c = serde_json::from_slice::<serde_json::Value>(&data).and_then(native_config)
+        .map_err(|_| anyhow::anyhow!("配置文件格式无效"))
+        .context(format!("解析配置文件失败，请先备份后修复：{}", path.display()))?;
+    c.validate().context(format!("校验配置文件失败：{}", path.display()))?; Ok(c)
+}
+pub fn save(config: &Config) -> Result<()> { save_to(config, dir()) }
+fn save_to(config: &Config, directory: PathBuf) -> Result<()> {
+    // 校验副本以免修改调用方草稿；旧文件备份成功后才写临时文件并替换目标。
+    let path = directory.join("config.json");
+    let mut c=config.clone();
+    c.validate().context(format!("保存前校验配置失败：{}", path.display()))?;
+    fs::create_dir_all(&directory)
+        .context(format!("创建配置目录失败：{}", directory.display()))?;
+    let backup = directory.join("config.backup.json");
+    match fs::metadata(&path) {
+        Ok(_) => {
+            fs::copy(&path, &backup).context(format!(
+                "备份配置文件失败：{} -> {}", path.display(), backup.display()
+            ))?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context(format!("备份前读取配置文件属性失败：{}", path.display())),
+    }
+    let data = serde_json::to_vec_pretty(&c)
+        .context(format!("序列化待保存配置失败：{}", path.display()))?;
+    atomic_write(&path, &data)
+}
+
+/// 独占创建唯一临时文件并刷盘；失败只清理本次临时文件，保留原数据。
+pub(crate) fn atomic_write(path:&Path,data:&[u8])->Result<()> {
+    use std::{io::Write,sync::atomic::{AtomicU64,Ordering}};
+    static SEQUENCE:AtomicU64=AtomicU64::new(0);
+    let temp=path.with_extension(format!("{}-{}.tmp",std::process::id(),SEQUENCE.fetch_add(1,Ordering::Relaxed)));
+    let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&temp)
+        .context(format!("创建数据临时文件失败：{}",temp.display()))?;
+    let result:std::io::Result<()>=(|| {file.write_all(data)?;file.sync_all()?;drop(file);fs::rename(&temp,path)?;Ok(())})();
+    if result.is_err() {let _=fs::remove_file(&temp);}
+    result.with_context(||format!("原数据未提交，保存失败：{}",path.display()))
+}
+/// DPAPI 不弹出交互窗口；复制返回内容后用 LocalFree 释放系统分配的内存。
+/// 凭据与 Windows 用户绑定，不能视为跨账号或跨机器的可移植密文。
+fn crypt(data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+    unsafe {
+        let input=CRYPT_INTEGER_BLOB { cbData: data.len().try_into()?, pbData:data.as_ptr() as *mut u8 };
+        let mut output:CRYPT_INTEGER_BLOB=std::mem::zeroed();
+        let ok=if encrypt { CryptProtectData(&input,std::ptr::null(),std::ptr::null(),std::ptr::null(),std::ptr::null(),CRYPTPROTECT_UI_FORBIDDEN,&mut output) }
+        else { CryptUnprotectData(&input,std::ptr::null_mut(),std::ptr::null(),std::ptr::null(),std::ptr::null(),CRYPTPROTECT_UI_FORBIDDEN,&mut output) };
+        anyhow::ensure!(ok!=0,"Windows账号凭据保护失败: {}",std::io::Error::last_os_error());
+        let result=std::slice::from_raw_parts(output.pbData,output.cbData as usize).to_vec();
+        LocalFree(output.pbData as _); Ok(result)
+    }
+}
+/// 拒绝换行和超长凭据，先加密写入临时文件，完成后再替换已有会话。
+pub fn save_cookie(cookie:&str)->Result<()> {
+    anyhow::ensure!(!cookie.contains(['\r','\n']),"Cookie不能包含换行");
+    anyhow::ensure!(cookie.len()<=64*1024,"Cookie超过64KiB限制");
+    let directory = dir();
+    let path = directory.join("session.dpapi");
+    fs::create_dir_all(&directory)
+        .context(format!("创建账号存储目录失败：{}", directory.display()))?;
+    let encrypted = crypt(cookie.as_bytes(), true)
+        .context(format!("加密待保存的账号凭据失败：{}", path.display()))?;
+    atomic_write(&path, &encrypted)
+}
+/// 缺少会话文件表示未登录；解密或解码失败应明确报错，不能伪装成空账号。
+pub fn load_cookie()->Result<String> {
+    let path = dir().join("session.dpapi");
+    let Some(data)=read_limited(&path,128*1024).context("读取账号凭据文件失败")? else{return Ok(String::new());};
+    let decrypted = crypt(&data, false)
+        .context(format!("解密账号凭据失败（请使用保存该凭据的 Windows 用户）：{}", path.display()))?;
+    String::from_utf8(decrypted)
+        .context(format!("解码账号凭据失败：{}", path.display()))
+}
+fn native_config(root:serde_json::Value)->serde_json::Result<Config> {
+    let shared_interval=root.get("red_poll_seconds").is_none();
+    let mut c:Config=serde_json::from_value(root)?;
+    if shared_interval {c.red_poll_seconds=c.poll_seconds;}
+    Ok(c)
+}
+/// 支持原生数字房间数组及旧脚本的房间对象数组，也接受外层 config 包装。
+#[cfg(test)]
+pub fn import(text:&str)->Result<Config> {
+    import_with_monitor(text,false)
+}
+#[cfg(test)]
+pub fn import_with_monitor(text:&str,monitoring:bool)->Result<Config> {
+    Ok(import_settings(text,monitoring)?.0)
+}
+pub fn import_settings(text:&str,monitoring:bool)->Result<(Config,Option<&'static str>)> {
+    // 在 Config::validate 截断数值之前拒绝显式越界值和错误类型。
+    crate::settings::validate_import(text)?;
+    let v:serde_json::Value=serde_json::from_str(text)?;
+    let root=v.get("config").unwrap_or(&v);
+    let rooms=root.get("rooms").and_then(|x|x.as_array()).context("配置缺少rooms数组")?;
+    let script=v["schema"]=="bili-lottery-config";
+    if script {anyhow::ensure!(v["version"]==1,"不支持的脚本配置版本");}
+    let restricted=root.get("onlyCurrentRoom").map(|x|x.as_bool().context("onlyCurrentRoom 必须是布尔值")).transpose()?.unwrap_or(false);
+    if !script&&!restricted&&rooms.iter().all(|r|r.is_number()) {
+        let mut c=native_config(root.clone())?;
+        c.validate()?;return Ok((c,None));
+    }
+    anyhow::ensure!(!monitoring,"脚本配置可能开启自动参与或关注，请先暂停监控再导入");
+    let mut c=Config::default();
+    let flag=|obj:&serde_json::Value,k:&str,default:bool|->Result<bool>{
+        obj.get(k).map_or(Ok(default),|x|x.as_bool().with_context(||format!("脚本配置 {k} 必须是布尔值")))
+    };
+    for r in rooms {
+        let id=r.as_u64().or_else(||r.get("roomId").or_else(||r.get("room_id")).or_else(||r.get("id")).and_then(|x|x.as_u64().or_else(||x.as_str().and_then(|s|s.parse().ok())))).context("存在无效房间号")?;
+        if flag(r,"enabled",true)? {
+            c.rooms.push(id);
+            if flag(r,"notifyLive",false)?{c.live_notice_rooms.push(id);}
+        }
+    }
+    // 只映射有对应含义的字段。旧脚本缺失的写入开关保持关闭。
+    macro_rules! flags { ($($field:ident=>$key:literal),*) => {$(c.$field=flag(root,$key,c.$field)?;)*}; }
+    flags!(auto_anchor=>"autoJoinAnchor",auto_red=>"autoJoinRedPocket",auto_follow=>"autoFollow",
+        ignore_follow=>"ignoreFollow",ignore_guard=>"ignoreGuard",ignore_level=>"ignoreLevel",ignore_medal=>"ignoreMedal",
+        notifications_enabled=>"notifyBrowser",notify_win=>"notifyAward",notify_live=>"notifyLive",
+        notify_joined=>"notifyJoined",notify_failed=>"notifyFailed",log_discovery=>"logEventFound",
+        log_join=>"logEventJoin",log_skipped=>"logEventSkip",log_room_events=>"logEventRoom",
+        log_request_start=>"logRequestStart",log_request_end=>"logRequestEnd",log_network_poll=>"logNetworkPoll",
+        log_network_result=>"logNetworkResult",log_network_write=>"logNetworkWrite",log_response_summary=>"logResponseSummary",
+        log_merge_repeats=>"logMergeRepeats",log_detail_limit_enabled=>"logDetailLimitEnabled",
+        log_smart_retention=>"smartLogRetention",log_running=>"logLevelRun",log_requests=>"logLevelReq",
+        log_queue=>"logLevelQueue",log_responses=>"logLevelResp");
+    c.result_check_enabled=!flag(root,"skipAwardResult",false)?;
+    let anchor=flag(root,"notifyFoundAnchor",false)?;
+    let red=flag(root,"notifyFoundRed",false)?;
+    c.notify_discovery=anchor||red;
+    c.discovery_kind=match (anchor,red) {(true,false)=>"anchor",(false,true)=>"red",_=>"both"}.into();
+    if flag(root,"notifyOnlyFail",false)? {
+        c.notify_joined=flag(root,"notifyJoined",false)?;c.notify_win=flag(root,"notifyAward",false)?;
+    }
+    if script {c.offline_red=true;c.min_remaining_seconds=2;}
+    let number=|key:&str,default:u64|->Result<u64>{
+        root.get(key).map_or(Ok(default),|x|x.as_u64().with_context(||format!("脚本配置 {key} 必须是非负整数")))
+    };
+    c.poll_seconds=number("pollInterval",if script {10}else{c.poll_seconds})?;
+    c.idle_enabled=flag(root,"idleRoomEnabled",script)?;
+    c.idle_after_seconds=number("idleRoomMinutes",600)?;
+    // 脚本引入未开播复查周期之前，闲置阈值以分钟保存。
+    if root.get("dormantPollSeconds").is_none() && root.get("idleRoomMinutes").is_some() {
+        c.idle_after_seconds=c.idle_after_seconds.saturating_mul(60);
+    }
+    c.idle_poll_seconds=number("idlePollSeconds",240)?;
+    c.urgent_join_seconds=number("urgentJoinSeconds",30)?;
+    if let Some(minutes)=root.get("randomJoinMinutes") {
+        let minutes=minutes.as_f64().context("随机参与窗口必须是数字")?;
+        c.join_window_seconds=(minutes.clamp(0.,60.)*60.).round() as u64;
+    } else if script {c.join_window_seconds=60;}
+    c.red_poll_seconds=number("redPollSeconds",c.red_poll_seconds)?;
+    c.offline_poll_seconds=number("dormantPollSeconds",c.offline_poll_seconds)?;
+    if !flag(root,"ignoreDormantRoom",true)? {c.offline_poll_seconds=c.poll_seconds.min(c.red_poll_seconds).max(30);}
+    c.request_gap_ms=number("readRequestGapMs",c.request_gap_ms)?;
+    c.log_limit=number("logLimit",c.log_limit as u64)? as usize;
+    c.log_detail_limit=number("logDetailLimit",c.log_detail_limit as u64)? as usize;
+    c.history_display_limit=number("recordLimit",c.history_display_limit)?;
+    c.log_level=match number("logMinLevel",0)? {0=>"all",1=>"normal",2=>"important",_=>anyhow::bail!("脚本日志级别无效")}.into();
+    let notice=if restricted {
+        c.auto_anchor=false;c.auto_red=false;c.auto_follow=false;
+        Some("已导入。桌面端无法限定浏览器当前房间，已关闭自动参与和自动关注，请核对房间范围后手动开启。")
+    } else {None};
+    c.validate()?;Ok((c,notice))
+}
+// 测试使用独立临时目录；覆盖受限读取、导入兼容、配置往返和 DPAPI 往返。
+#[cfg(test)]mod tests {
+    use super::*;
+    #[test]fn bounded_reads_preserve_missing_locked_and_oversized_file_errors(){
+        use std::os::windows::fs::OpenOptionsExt;
+        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let directory=std::env::temp_dir().join(format!("bili-bounded-read-{}-{stamp}",std::process::id()));
+        fs::create_dir_all(&directory).unwrap();let path=directory.join("data");
+        assert_eq!(read_limited(&path,4).unwrap(),None);
+        fs::write(&path,b"1234").unwrap();assert_eq!(read_limited(&path,4).unwrap().unwrap(),b"1234");
+        assert!(read_limited(&path,3).is_err());
+        let lock=fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();assert!(read_limited(&path,4).is_err());drop(lock);
+        assert!(read_limited(&directory,4).is_err());fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]fn native_advanced_import_roundtrip(){
+        let c=Config{rooms:vec![123],request_gap_ms:4200,history_display_limit:450,close_to_tray:false,websocket_limit:0,offline_poll_seconds:900,min_remaining_seconds:15,exclude_keywords:"测试,兑换".into(),include_keywords:"手机\n现金".into(),ignore_fans_club:true,ignore_follow:true,log_discovery:false,log_skipped:false,log_room_events:false,result_check_enabled:false,result_check_seconds:120,log_auto_scroll:false,ui_refresh_seconds:10,..Default::default()};
+        let wrapped=serde_json::json!({"config":c});let read=import(&wrapped.to_string()).unwrap();
+        assert_eq!(read.websocket_limit,0);assert_eq!(read.offline_poll_seconds,900);assert_eq!(read.min_remaining_seconds,15);assert_eq!(read.exclude_keywords,"测试,兑换");assert!(read.ignore_follow);
+        assert_eq!(read.include_keywords,"手机\n现金");assert!(read.ignore_fans_club);
+        assert!(!read.log_discovery&&!read.log_skipped&&!read.log_room_events&&!read.result_check_enabled);assert_eq!(read.result_check_seconds,120);
+        assert!(!read.log_auto_scroll);assert_eq!(read.ui_refresh_seconds,10);
+        assert_eq!(read.request_gap_ms,4200);assert_eq!(read.history_display_limit,450);assert!(!read.close_to_tray);
+    }
+    #[test]
+    fn stored_custom_accent_survives_reload_and_return_to_preset() {
+        let directory = std::env::temp_dir().join(format!("bili-accent-{}", std::process::id()));
+        let mut config = Config::default();
+        for color in ["#00aBcD", "violet"] {
+            crate::settings::set(&mut config, "accent_color", color).unwrap();
+            save_to(&config, directory.clone()).unwrap();
+            config = load_from(directory.join("config.json")).unwrap();
+            assert_eq!(config.accent_color, color);
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]fn stored_request_gap_roundtrip_and_old_file_defaults(){
+        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let directory=std::env::temp_dir().join(format!("bili-request-gap-{}-{stamp}",std::process::id()));
+        let path=directory.join("config.json");
+        let c=Config{notifications_enabled:false,notify_win:false,notify_discovery:true,notify_stopped:false,notification_sound:false,notification_background_only:true,request_gap_ms:4200,history_display_limit:450,close_to_tray:false,..Default::default()};
+        save_to(&c,directory.clone()).unwrap();
+        let read=load_from(path.clone()).unwrap();
+        assert_eq!(read.request_gap_ms,4200);assert_eq!(read.history_display_limit,450);assert!(!read.close_to_tray);
+        assert!(!read.notifications_enabled&&!read.notify_win&&!read.notify_stopped&&!read.notification_sound);
+        assert!(read.notify_discovery&&read.notification_background_only);
+        fs::write(&path,br#"{"rooms":[123]}"#).unwrap();
+        let old=load_from(path.clone()).unwrap();assert_eq!(old.request_gap_ms,1500);assert_eq!(old.history_display_limit,300);assert!(old.close_to_tray);
+        for (gap,expected) in [(0,1500),(u64::MAX,10000)] {
+            let c=Config{request_gap_ms:gap,..Default::default()};save_to(&c,directory.clone()).unwrap();
+            assert_eq!(load_from(path.clone()).unwrap().request_gap_ms,expected);
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]fn imported_request_gap_defaults_and_bounds(){
+        let old=import(r#"{"rooms":[123]}"#).unwrap();
+        assert_eq!(old.request_gap_ms,1500);assert_eq!(old.history_display_limit,300);assert!(old.close_to_tray);
+        for gap in [1500,4200,10000] {
+            let text=serde_json::json!({"rooms":[123],"request_gap_ms":gap}).to_string();
+            assert_eq!(import(&text).unwrap().request_gap_ms,gap);
+        }
+        for gap in [0,1499,10001,u64::MAX] {
+            let text=serde_json::json!({"rooms":[123],"request_gap_ms":gap}).to_string();
+            assert!(import(&text).is_err());
+        }
+    }
+    #[test]fn dpapi_roundtrip(){let input=b"test-session";assert_eq!(crypt(&crypt(input,true).unwrap(),false).unwrap(),input);}
+    #[test]fn import_rooms(){let c=import(r#"{"rooms":[{"roomId":123,"enabled":true},{"roomId":456,"enabled":false}]}"#).unwrap();assert_eq!(c.rooms,vec![123]);assert!(!c.auto_anchor);}
+    #[test]fn old_intervals_and_independent_script_alerts(){
+        let timers=import(r#"{"schema":"bili-lottery-config","version":1,"config":{"rooms":[],"randomJoinMinutes":0.5,"idleRoomMinutes":180,"dormantPollSeconds":240,"urgentJoinSeconds":15}}"#).unwrap();
+        assert_eq!(import(r#"{"rooms":[{"roomId":2}],"idleRoomMinutes":3}"#).unwrap().idle_after_seconds,180);
+        assert!(timers.idle_enabled);assert_eq!((timers.join_window_seconds,timers.idle_after_seconds,timers.urgent_join_seconds),(30,180,15));
+        assert_eq!(import(r#"{"rooms":[1],"poll_seconds":33}"#).unwrap().red_poll_seconds,33);
+        let c=import(r#"{"rooms":[{"roomId":1}],"notifyFoundRed":true,"notifyFoundAnchor":false}"#).unwrap();
+        assert!(c.notify_discovery);assert_eq!(c.discovery_kind,"red");
+    }
+    #[test]fn script_settings_cannot_enable_writes_while_monitoring(){
+        assert!(import_with_monitor(r#"{"rooms":[12],"auto_red":true}"#,true).unwrap().auto_red);
+        for input in [r#"{"rooms":[{"roomId":12}],"autoFollow":true}"#,r#"{"schema":"bili-lottery-config","version":1,"config":{"rooms":[12],"autoJoinAnchor":true}}"#] {
+            assert!(import_with_monitor(input,true).unwrap_err().to_string().contains("暂停监控"));
+            assert_eq!(import(input).unwrap().rooms,[12]);
+        }
+    }
+    #[test]fn current_room_scope_never_expands_to_all_rooms(){
+        for rooms in [serde_json::json!([7,8]),serde_json::json!([{"roomId":7},{"roomId":8},{"roomId":9,"enabled":false}])] {
+            let root=serde_json::json!({"rooms":rooms,"onlyCurrentRoom":true,"autoJoinAnchor":true,"autoJoinRedPocket":true,"autoFollow":true});
+            for value in [root.clone(),serde_json::json!({"schema":"bili-lottery-config","version":1,"config":root})] {
+                let (c,note)=import_settings(&value.to_string(),false).unwrap();
+                assert_eq!(c.rooms,[7,8]);assert!(!c.auto_anchor&&!c.auto_red&&!c.auto_follow);
+                assert!(note.unwrap().contains("当前房间"));assert!(import_settings(&value.to_string(),true).is_err());
+            }
+        }
+        assert!(import(r#"{"rooms":[7],"onlyCurrentRoom":"true"}"#).is_err());
+    }
+    #[test]fn script_config_roundtrip(){
+        let cfg=import(r#"{"schema":"bili-lottery-config","version":1,"config":{"rooms":[{"roomId":"22","notifyLive":true},{"roomId":12,"enabled":false,"notifyLive":true}],"autoJoinAnchor":true,"autoJoinRedPocket":true,"autoFollow":false,"skipAwardResult":true,"ignoreGuard":true,"pollInterval":10,"redPollSeconds":45,"readRequestGapMs":500,"logMinLevel":2}}"#).unwrap();
+        assert!(cfg.auto_anchor&&cfg.auto_red&&!cfg.auto_follow&&!cfg.result_check_enabled&&cfg.ignore_guard&&cfg.offline_red);
+        assert_eq!(cfg.rooms,[22]);assert_eq!(cfg.live_notice_rooms,[22]);assert_eq!(cfg.log_level,"important");
+        assert_eq!((cfg.poll_seconds,cfg.red_poll_seconds,cfg.request_gap_ms),(10,45,1500));
+        let val=serde_json::to_value(&cfg).unwrap();assert_eq!(serde_json::to_value(import(&val.to_string()).unwrap()).unwrap(),val);
+        assert!(import(r#"{"rooms":[{"roomId":22}],"autoFollow":"true"}"#).is_err());
+        assert!(import(r#"{"schema":"bili-lottery-config","version":2,"config":{"rooms":[]}}"#).is_err());
+    }
+}

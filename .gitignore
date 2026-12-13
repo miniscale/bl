@@ -1,0 +1,26 @@
+/target/
+/dist/
+/.build-temp/
+/.dsh/
+/.vs/
+/.idea/
+*.log
+*.pdb
+*.exe
+.env
+.env.*
+
+# Local application data and exports
+/BiliLotteryRust/
+/backups/
+*.dpapi
+*.db
+*.db-*
+*.sqlite*
+*.partial
+/sqlite-v1.ready
+/config*.json
+/export-config.json
+/ui-preferences.json
+/records.json
+/medals-*.json
