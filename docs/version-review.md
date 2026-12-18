@@ -1,0 +1,432 @@
+# 版本评估记录
+
+本记录保存每次交付的版本判断。旧结论保留，补验或后续交付以追加记录说明。版本依据见 [版本管理规则](../VERSIONING.md)。
+
+## 2026-12-16：建立版本规则并评估版本与日志功能
+
+- 当前源码版本：`0.1.0`。
+- 本次规则、代理指引与 README 导航属于文档变更，单独不触发升版。
+- 上一轮新增侧栏版本入口、离线更新日志弹窗，属于用户可见新功能；按本规则，待验证完成后的候选版本为 `0.2.0`。
+- 已有证据：独立 `cargo check --locked` 退出码 0；内置日志版本及分组的两项独立测试通过。编译仍有原有未使用导入/函数警告。具体输出位于 `target/version-changelog-review-check.log`、`target/version-changelog-tests.log`，范围说明位于 `target/version-changelog-verification.md`。这些是本地验证产物，清理缓存前应将需要长期留存的证据归档。
+- 尚未满足：本次代码的版本入口点击、正文滚动、关闭与 Esc 的实际运行验证；最小窗口、大字号、浅深主题及折叠侧栏的实际布局验证。源码阅读与编译检查不能替代这些验证。
+- 本次结论：保留 `0.1.0`，尚未达到 `0.2.0` 条件。既有打包功能及其他会话的工作不在本次验收范围，未将其算作通过。
+- 下一步：用本次源码生成可执行程序，使用隔离数据/离线预览完成上述 UI 检查；补验通过且没有范围内阻断问题后，由集成者将 Cargo、锁文件本包版本、日志首项和当前说明同步为 `0.2.0`，执行版本同步检查并追加记录。
+- 发布状态：本轮未构建或发布新 EXE、安装包，也未创建 Git 标签。
+- 本轮规则文档复核：已阅读新增规则及代理指引；`git diff --check -- README.md AGENTS.md VERSIONING.md docs/version-review.md` 通过，`cargo metadata --no-deps --format-version 1 --offline` 退出码 0，返回本包版本 `0.1.0`；人工核对 Cargo 配置、锁文件本包段和更新日志首个标题均为 `0.1.0`。本轮只改文档，未重新编译应用或将旧编译结果标为新执行。
+
+## 后续记录模板
+
+每次追加时填写实际日期、任务范围、当前版本、变更级别、候选/实际新版本、验证命令和退出码、证据位置、未满足条件、是否升版及发布状态。没有运行的检查写“未执行”，不要使用模板示例冒充实测。
+
+## 2026-12-16：安装版与便携版打包
+
+- 范围：新增 `package.cmd`、PowerShell 打包流程、Inno Setup 中文向导与使用说明。配置包含目录选择、开始菜单文件夹、可选桌面快捷方式、固定安装身份及保留用户数据的卸载逻辑；免安装 ZIP 共用现有数据目录。
+- 变更级别：MINOR，候选 `0.2.0`。当前仍保留 `0.1.0`，未改 Cargo、锁文件和日志版本，避免将未完成运行验证的安装功能标为通过。
+- 已通过：Windows PowerShell 入口实际调用；Inno Setup 6.7.4 编译；`package.cmd -SkipBuild` 退出码 0；ZIP 仅含 EXE 和说明，包内 EXE 的 SHA-256 与源 EXE 一致；安装包和 ZIP 的校验文件均匹配；故意指定不存在的编译器返回非零且保留已有 ZIP。
+- 实际产物：`dist/bili-lottery-desktop-0.1.0-windows-x64-setup.exe`、对应 portable ZIP 和 SHA256SUMS。包内采用已有 `dist/bili-lottery-desktop.exe`（2026-12-15 21:33:14，版本 0.1.0.0），不是本次源码的完整新构建，也不是新版本发布。
+- 未通过：本轮 `build.cmd` 测试出现 `startup::tests::real_backend_removes_only_selected_value_and_never_creates_missing_key` 失败，随后测试进程因线程创建“拒绝访问”异常退出；Release 最终因无法移除已有目标 EXE 而失败。未将这次测试或 Release 构建记录为成功，未改动该测试以绕过问题。
+- 未验证：隔离安装验证没有取得安装日志与成功证据，已终止等待；桌面工具访问安装向导超时且未获授权，已停止该应用的 UI 操作。因此选择目录、快捷方式、安装后启动、覆盖更新、卸载清理均仍需运行验收。源码配置检查不等同于这些路径通过。未运行本轮 `cargo check --locked`。
+- 补验条件：在可运行安装向导的环境完成上述安装路径；解决构建占用及测试环境问题后运行完整构建和清单验证；按版本规则由集成者统一升版、同步日志并重新构建。工具产物及日志暂存于 `.build-temp`，不包含在分发包中。
+
+## 2026-12-16：勋章墙任务进度与提示显示设置（补验前）
+
+- 范围：勋章墙顶部增加「显示任务进度与提示」，默认开启；卡片及宽窄列表统一隐藏或显示点赞、观看、弹幕进度与任务备注，隐藏时收紧布局；作为本机界面偏好保存，旧偏好缺字段时保持显示。仅影响展示，不改任务和勋章数据。
+- 分类：新增用户可见设置，属于 MINOR，候选版本 `0.2.0`。当前保留 `0.1.0`，待本次路径验证通过后重新评估；不将其他会话的未验收功能计为通过。
+- 已有证据：执行者首轮 `cargo check --locked` 退出 0（`target/medal-task-details-check.log`）；根代理独立检查持久化事件、默认值、卡片和列表条件绘制；相关文件 `git diff --check` 通过。首轮编译后补充了真实绘制测试，因此仍须在最终代码上重新编译。
+- 根代理实跑 `cargo test --locked ui_layout::tests -- --test-threads=1` 退出 101（`target/medal-display-review-preferences.log`），未执行测试。发现本次两处 Stateful 测试采样 hook 与界面库 API 不兼容，已交执行者修复，改为在 Div 阶段采样子元素边界。
+- 返工编译已不再报本次 hook 错误，但仍因并行开发的 WebDAV 绘制用例调用不存在的 `is_masked()` 退出 101（`target/medal-task-details-preferences-rework.log`）。已通知对应会话修复并协调串行 Cargo；未改其代码或调高宏递归限制。
+- 待补验：最终 `cargo check --locked`、偏好保存/加载与旧文件兼容测试、保存失败重试测试，以及 `hidden_medal_task_details_toggle` 的浅深主题、最小窗口字18、宽窄列表、真实点击、切页保持、恢复显示和页尾滚达。上述运行验证尚未通过，不能以源码检查替代。
+- 发布状态：本次未构建或发布新的 EXE、安装包，未创建提交或标签。补验达标后追加新记录并统一同步版本，不覆盖本条历史结论。
+
+## 2026-12-16：中奖趋势图切换与状态保存
+
+- 范围：中奖趋势增加柱状图／折线图图标切换，中奖次数和本人确认电池所得同步切换；复用现有快照，保留周期与滚动，沿用独立界面偏好保存及失败重试。旧偏好缺字段默认柱状图，未知模式字符串回退且保留其余偏好。
+- 分类：新增用户可见功能，MINOR，源码由 `0.1.0` 升至 `0.2.0`。本次仅验收趋势切换，不将并发的安装、勋章展示、WebDAV 或旧版本入口需求宣称为已验收；以上历史缺口继续保留。
+- 主会话独立验证：`cargo check --locked` 退出 0；`cargo test --locked trend -- --include-ignored --test-threads=1 --nocapture` 9 项通过，包含真实隐藏 Windows 窗口绘制及鼠标、滚轮、Escape 输入；`cargo test --locked ui_layout::tests -- --test-threads=1` 8 项通过；`cargo test --locked preference_write -- --test-threads=1` 2 项通过；`cargo test --locked app_info::tests` 2 项通过。完整脚本退出 0，日志分别在 `target/trend-review-{check,tests,layout,retry,version}.log`。
+- 用户路径：隔离 LOCALAPPDATA 和 SQLite 样例，960×640、18 字号、浅深主题；两图同步、7/30 天、刷新、滚轮、Escape 关闭及重开、每日悬浮信息均通过；全新 LotteryApp 通过正式加载路径从真实偏好文件恢复 line。无真实账号或业务请求。图形测试有完成断言，避免事件循环提前退出造成误通过。
+- 前序独立重跑曾被并发测试代码编译错误阻断，未记为成功；对应代码被各执行者修正后，上述最终独立重跑通过。本次代码已审查并修正折线悬浮遮挡与零值基线，相关最终趋势文件无新编译警告；两个既有警告位于 database.rs 和 lottery_info.rs。
+- 版本同步已完成：Cargo 为唯一人工版本来源，通过 `cargo check --offline` 同步锁文件本包版本，随后 `cargo check --locked` 和 `cargo test --locked app_info::tests` 均退出 0（日志测试 2 项通过）。README 当前版本示例、Cargo、锁文件本包版本和日志首项均为 0.2.0，历史日志保留。勋章显示会话协调将其已验收条目纳入同批 0.2.0，不再次递增；具体勋章证据由该会话独立记录。
+- 证据归档：上述独立命令输出及升版后日志保存于 `docs/verification/trend-switch/`，临时完整验收说明为 `target/trend-switch-acceptance.md`。本次未新增或升级依赖，锁文件既有的其他依赖差异属于工作区原有修改。
+- 发布状态：仅源码交付，未构建新的 Release EXE 或安装包、未发布、未提交 Git 或创建标签；已有 dist 产物不代表本次源码。未导出截图，视觉交互证据来自实际 GPUI 绘制与输入测试。
+
+## 2026-12-16：勋章墙显示设置补验通过
+
+- 本次默认开启的「显示任务进度与提示」已完成源码交付。作为新增设置归类 MINOR，与同批中奖趋势功能共用 `0.2.0`，不再次递增。趋势会话完成 Cargo、锁文件及 README 同步，本会话在同一版本日志追加已验证的勋章条目，保留全部历史版本与上述失败记录。
+- 根代理独立执行 `cargo test --locked ui_layout::tests -- --test-threads=1`：退出0，8通过、0失败，包括关闭偏好保存重载、旧嵌套配置默认显示与筛选保留。日志：`target/medal-display-review-preferences-final.log`。
+- 根代理独立执行 `cargo test --locked hidden_medal_task_details_toggle -- --ignored --nocapture --test-threads=1`：退出0，1用例、6场景全部通过；浅深主题分别核对卡片960×640字18、列表960×640字18及1510×1000字14。实际GPUI鼠标输入验证开关、偏好事件、切页保持、恢复和滚动到页尾；隐藏后的行高分别由360.57降至208.57、264.57降至198.29、124.57降至92.57像素，未保留任务区空白。日志：`target/medal-display-review-render.log`。
+- 在同步后的 `0.2.0` 最终源码上独立执行 `cargo test --locked preference_write_ -- --test-threads=1`（2通过）、`cargo check --locked`（成功）、`cargo test --locked app_info::tests -- --test-threads=1`（2通过），完整脚本退出0。日志：`target/medal-display-review-version-check.log`。编译仅有原有 database.rs 未用导入及 lottery_info.rs 未用函数警告，与本设置无关。
+- 在并行升版进行中的首次最后检查曾因 Cargo 与锁文件暂未同步退出101（`target/medal-display-review-final-check.log`），同步后上述完整重跑通过。相关源文件、说明与日志 `git diff --check` 通过。
+- 可长期阅读的验证说明见 `docs/guides/medal-task-display-verification.md`。任务数据、查询执行和账号隔离未改动；运行用离线示例及临时偏好文件，未向平台提交业务请求。此结论仅覆盖本次勋章设置，不替代共享工作区其他功能的验收。
+- 发布状态：仅源码交付，本会话未生成新的 Release EXE、安装包或发布产物，未提交 Git、打标签或上传。
+
+## 2026-12-16：WebDAV 数据备份（用户路径补验中）
+
+- 范围：在账号与数据页面新增 WebDAV 目录、用户名和密码配置，独立 DPAPI 加密保存、只读连接测试、手动创建本地校验副本后上传，以及按本机日期自动上传与失败退避。沿用本地备份恢复格式，不导出 WebDAV 凭据，不清理远端文件。
+- 分类：新增用户可见功能，属于 MINOR。与当前批次共用已经统一的 `0.2.0`，不再次递增；截至本条记录，WebDAV 的真实界面路径尚未验收，未把它写入已验收更新条目。
+- 根代理独立通过：`cargo test --locked webdav -- --test-threads=1 --nocapture` 的 7 项非 GUI 测试通过，覆盖 URL 与路径编码、DAV XML 目录判定、认证/重定向/超时与错误脱敏、独立 SQLite 字节上传、配置加密保存与失败保留、每日重试判定。日志为 `target/webdav-lead-final-verification.log`。
+- 根代理独立通过：备份界面状态 4 项、配置读写 12 项和 `cargo check --locked`，完整脚本退出 0。日志为 `target/webdav-lead-config-regression.log`；编译仅有既有 database.rs 未用导入与 lottery_info.rs 未用函数警告。
+- 数据库回归：20 项中 13 项通过，7 项并发新增恢复隔离用例均在共享 fixture 的 `data.db-shm` 不存在断言失败，尚未进入各故障注入路径。已通知负责恢复修复的会话处理，未把这次完整数据库回归标为通过。日志为 `target/webdav-lead-backup-regression.log`。
+- 用户路径未通过：两次独立 GUI 重跑在每日自动上传开关真实点击断言失败，诊断定位到既有测试根布局强制 1200×820、原生窗口却为 960×640，控件位于真实客户区之外；已撤回无效的产品尺寸调整，并修正专测视口、增加真实客户区边界断言及浅深主题完成哨兵。修正后下一轮在密码框键盘删除断言失败，仍在排查焦点与光标；不得以之前的绘制或源码检查替代完整用户路径。日志为 `target/webdav-lead-gui-rework.log` 与 `target/webdav-gui-viewport-fix.log`。
+- 待补验：最终 GUI 在 960×640、18 字号、浅深主题下完成真实输入、保存、连接、手动/自动上传、成功日持久化、门禁和滚动；恢复隔离回归修复后重新运行；最终受影响代码重跑编译并补充已验收日志。补验达标后追加结论，保留本条失败历史。
+- 发布状态：仅源码开发与测试，未构建或发布本次 Release EXE、安装包，未提交 Git 或创建标签；现有 dist 产物不能代表本次功能。
+
+## 2026-12-16：修正分发程序日志库兼容性
+
+- 用户截图报日志库版本不匹配。只读核对本机日志库为 BLOG/schema 3，在线快照 quick_check=ok；原0.1.0分发EXE缺少第3版迁移SQL。保留数据库与在线备份，不降低数据库版本或删除历史数据。
+- 打包新增日志迁移标记保守检查（包括SkipBuild），实测拒绝旧EXE、接受兼容程序；仍保留Cargo与产品版本一致性检查。修复Windows PowerShell中文脚本编码问题并经真实入口打包通过。
+- 在独立 `.build-temp/log-compat-build` 执行0.2.0 Release构建成功，管理员/DPI清单通过；0.2.0安装包与便携ZIP生成成功，SHA-256、ZIP内容与包内EXE一致性通过。上轮不兼容0.1.0包已移出dist并保留本地副本。证据见 `.shared/packaging-log-compat-20261216.md`。
+- 已编译日志测试程序在项目TEMP下17通过、1手工基准忽略；不是最终源码全量回归。安装、更新与卸载运行验收仍未完成。
+- 本次不另行递增版本。集中验收主会话 session-e9c0b8c7-35fd-4b47-b9f6-342b21c3a601 接手数据库/filter/隔离恢复GUI与本批PATCH评估；本会话不启动共享target Cargo。当前0.2.0包为兼容性修正候选，集中回归及最终升版后须按最终源码重建，未宣称正式发布。
+
+## 2026-12-16：旧版备份兼容与恢复失败补偿修复
+
+- Timeline：`tree-e3f0f7e12d187480` / `version`；父代理集中验收，版本代理仅同步版本文件，不改应用源码。升版前重读 Cargo、锁文件、日志与本记录，最新源码版本为 `0.2.0`；本批兼容性与可靠性修复统一升一次 PATCH 至 `0.2.1`，不采用早期记录中的过时 `0.1.1` 候选。
+- 本批范围：有效旧 v1 备份缺少可选附表时仍可列出并只读预览；损坏或缺失主库恢复中，元数据、类型检查、隔离移动或安装失败统一逆序补偿，保留原始错误及未还原文件路径。共用检索 DDL、停止新增五个闲置列但保留已有列和值、room_filter 共享模块路径与 JSON 兼容属于另三项内部维护，不各自递增版本。数据库版本、备份格式、现有查询与偏好 JSON 保持兼容。
+- 父代理独立最终编译：`cargo check --locked` 退出 0，证据为 [pre-version-final-check.log](../.shared/logi-fixes-20261216/final-evidence/pre-version-final-check.log)；仅保留原有 LotteryInfo 未用导入和 can_match_red_title 未用函数警告。MSVC 初始化的 vswhere 警告未阻止命令成功。
+- 父代理独立相关回归：database::tests 26 通过、1 手工基准忽略；claims 5、trends 5、room_filter 5、ui_layout 9、room_groups 3 均通过，各命令退出 0。备份专项 21/21 通过；随后完整测试运行也逐项通过最终 `database_backups.rs`（SHA-256 `E21E7B6D43EE016089FFCA088A513A5ECC4C40B56C08AF7DCE5057FDFFCF72A5`）的全部 21 项备份回归。命令与退出码见 [results.txt](../.shared/logi-fixes-20261216/final-evidence/results.txt)，原始输出见同目录 database-core、claims、trends、room-filter、layout、room-groups、backups 与 full-tests 日志。
+- 父代理独立用户路径：`cargo test --locked hidden_restore_wizard_reloads_selected_backup -- --ignored --nocapture --test-threads=1` 退出 0、1 项通过，见 [restore-gui.log](../.shared/logi-fixes-20261216/final-evidence/restore-gui.log)。使用隔离数据及隐藏 Windows 窗口，实际 SQLite 备份的 3 条记录恢复、读租约阻止和界面重载均完成，并由新增 restore_completed 哨兵阻止事件循环提前退出的假通过；未使用真实账号或发起线上业务。
+- 完整测试限制：`cargo test --locked -- --test-threads=1` 未通过，startup 独立临时注册表键创建报拒绝访问 `0x80070005`，随后 toast 阶段进程以 `0xc0000005`（有符号退出值 `-1073741819`）异常结束；没有完整测试成功汇总。startup 单独重跑仍退出 101，toast 单独重跑 1 项通过、退出 0；不能据此声称完整测试问题已修复。证据为同目录 full-tests、startup-isolated、toast-isolated 日志。本批未改这两文件，也未删除、忽略必要断言。
+- 版本同步：Cargo 唯一人工版本改为 `0.2.1`，用 `cargo check --offline` 实际同步本包锁文件，作业 `pwsh-92e7c607f30a4922` 退出 0；README 当前示例、日志首项同步，保留 `0.2.0` 与全部历史。运行前无共享 Cargo/rustc/cl/link 进程，沿用项目 TEMP/TMP、4 个编译任务、dev/test debug=0 和 incremental=0。同步前版本文件完整副本在 `.shared/logi-fixes-20261216/final-evidence/version-pre-edit/`，本代理最终差异与哈希见 [version-result.md](../.shared/logi-fixes-20261216/version-result.md)。
+- 升版后的 `cargo check --locked` 与 `cargo test --locked app_info::tests` 由父代理集中最终执行；本条不预记为通过，完成后由父代理在最终报告记录实际命令和结果。并发 WebDAV 的未验收 GUI 不计入本批日志或通过项，之前的待验收记录保留。
+- 发布状态：本次为源码 PATCH 同步，未构建或发布新的 `0.2.1` Release EXE、安装包，未提交 Git、创建标签或上传。现有 `0.2.0` 兼容性候选包不代表 `0.2.1`；正式发布仍受完整测试失败、最终版本检查、Release/清单及安装运行验收条件限制。
+
+### 本批升版后主编独立复验
+
+- 作业 `pwsh-0c121e4a876a4a77` 完整退出0：`cargo check --locked` 退出0；`cargo test --locked app_info::tests -- --test-threads=1` 退出0、2项通过，实际测试编译版本为0.2.1。证据为 [version-check.log](../.shared/logi-fixes-20261216/final-evidence/version-check.log) 与 [version-tests.log](../.shared/logi-fixes-20261216/final-evidence/version-tests.log)。主编独立diff确认锁文件对本批写前副本仅本包版本变化，Cargo/日志首项/README同步正确。
+- 上述源码升版检查已完成，不能据此覆盖前述默认完整测试与正式发布限制。并发WebDAV仍单独验收，不算作本批已通过功能。
+- 主编追加作业 `pwsh-eb8af1fd791044ef` 退出0：在0.2.1及并发测试文件最新快照上再次运行隔离恢复GUI，1项通过；Cargo metadata返回0.2.1。证据为 [version-restore-gui.log](../.shared/logi-fixes-20261216/final-evidence/version-restore-gui.log) 和同目录metadata-version.txt。完整默认测试限制、候选包实际0.2.0及未生成0.2.1分发产物的状态保持不变。
+
+### 0.2.1 修复批次最终归档
+
+- 升版后编译与版本测试已完成，不再处于待执行状态：上述 version-check、version-tests 的退出码均为0，app_info为2/2。旧主编另已独立核读原始输出，并严格核对本批Cargo、锁文件、日志首版本与README均为0.2.1，锁文件仅本包版本变化。该结论对应已归档的0.2.1修复批次，不覆盖后续WebDAV独立版本记录。
+- 最终验证索引为 [修复验证记录](../.shared/logi-fixes-20261216/verification.md) 和 [命令退出码](../.shared/logi-fixes-20261216/final-evidence/results.txt)。新增双GUI独立复验及其实际源码快照、运行前后哈希、日志校验值见 [独立GUI验收记录](../.shared/logi-fixes-20261216/webdav-independent-20261216/acceptance.md)。恢复及WebDAV两项各自退出0，WebDAV结果作为后续功能批次证据，不追溯并入0.2.1 PATCH。
+- 完整默认测试依旧未通过，无完整成功汇总；startup注册表测试失败及0xc0000005异常历史原样保留。最后输出位于native XML测试附近不能确认崩溃根因，单独通过也不能证明整套问题已闭合。原性能专家交付缺口和审查CLI未通过同样保留，不以本次回归替代。
+- 本次收口只追加文档并归档，不再运行回归、派生代理或改动应用、版本及原始失败日志。源码升版与正式发布分开；本批没有生成或发布0.2.1分发产物。
+
+## 2026-12-16：WebDAV 云端备份
+
+- 分类为新增用户可用功能，MINOR；独立验收通过后重读当前基线 `0.2.1`，统一升至 `0.3.0`。保留已交付 `0.2.1`、`0.2.0` 的历史，不把 WebDAV 追溯计入旧版本。本次数据库格式、普通配置 JSON 与本地恢复流程保持兼容。
+- 新增服务器目录、用户名和密码配置，DPAPI 整体加密保存、只读连接测试、已校验的独立 SQLite 副本上传及每日自动上传。每日功能可独立开启，成功日期落盘，同日重启不重复，失败退避 5 分钟。已有远端目录由用户预先建立，不自动清理；单份上限 256 MiB，副本未额外加密。
+- 根代理最终源码检查及相关普通回归：作业 `pwsh-b3158785cf47498c` 中 `cargo check --locked` 与 `cargo test --locked webdav -- --test-threads=1` 均退出 0，7 项普通回归通过。日志为 [pre-version-check-tests.log](../.shared/webdav-final-20261216/pre-version-check-tests.log)。保留原有两个未用项警告，未增加影响本功能的编译错误。
+- 用户路径独立复验：作业 `pwsh-de3318273cb04892` 串行运行恢复及 WebDAV 两个 ignored GUI，均退出 0、各 1 项通过。WebDAV 在 960×640、字号18、175%缩放、同一窗口浅深主题完成真实鼠标聚焦、密码键盘删除、开关、保存、连接、手动/自动上传、成功日持久化、滚轮、门禁与异常保留检查；完成哨兵均通过。全部 src/Cargo 运行前后哈希无差异，详情与原始日志见 [独立验收记录](../.shared/logi-fixes-20261216/webdav-independent-20261216/acceptance.md)。
+- 既有本地备份恢复 21 项、备份界面状态 4 项、配置读写 12 项均有实际通过记录；测试可靠性修正及失败历史见 [WebDAV 验证记录](../.shared/webdav-final-20261216/verification.md)。最终 GUI 测试文件 SHA-256 为 `4D9865A0E201F6480056AF59CC4F3E7E9EC40CA15D647AF0CA764B4E732CD824`。
+- 升版同步 Cargo、Cargo 生成的本包锁记录、日志首版本与 README 当前用法。升版后 check/app_info 及元数据核对尚待执行，结果在本节后追加，不提前记为通过。
+- 保留限制：回环服务验证不代表所有真实 WebDAV 服务商兼容；未接入用户真实凭据。双应用窗口测试曾出现 GPUI 重复无障碍节点断言，最终按实际单窗口主题切换路径验证，不宣称通用多窗口问题已修复。完整默认套件仍有 startup 临时注册表键权限失败与 `0xc0000005` 进程异常，崩溃根因未确定，不称全套通过。
+- 发布状态：仅源码 MINOR 交付，未生成新的 Release EXE、安装包，未提交 Git、创建标签或上传；已有0.2.0候选包不能代表0.3.0。正式发布仍需完整构建及产物/安装验证。
+
+### WebDAV 升版后最终复验
+
+- 作业 `pwsh-bb6fddd86c1245fb` 整体退出 0：`cargo check --offline` 实际同步本包锁文件成功，`cargo check --locked` 成功，`cargo test --locked app_info::tests -- --test-threads=1` 的 2 项均通过，测试编译版本为0.3.0。日志为 [version-check-tests.log](../.shared/webdav-final-20261216/version-check-tests.log)。
+- 相对本次写前快照，锁文件仅本包版本由0.2.1变为0.3.0，没有无关依赖升级；Cargo、锁文件、日志首标题和 README 当前示例一致。`cargo metadata --locked --offline --no-deps` 返回0.3.0；`git diff --check` 通过。
+- 作业 `pwsh-bd6496ff25134aae` 退出0，逐个比较全部 src 文件与独立GUI验收结束时哈希，无差异。证据为 [metadata-version.txt](../.shared/webdav-final-20261216/metadata-version.txt)、[source-consistency.txt](../.shared/webdav-final-20261216/source-consistency.txt)、final-source-hashes.csv、final-version-hashes.csv，均在同一证据目录。
+- 至此 WebDAV 源码功能、相关回归、独立用户路径与版本评估已完成。完整测试失败与真实服务器/正式发布限制保持不变。
+- 追加最终0.3.0冻结基线的独立双GUI复验：作业 `pwsh-7776b955e5814285` 外层及两命令均退出0，恢复向导1项通过（0.59秒）、WebDAV1项通过（2.77秒），浅深主题均完成并保留真实输入及完成哨兵。全部src及Cargo共78文件前后与落盘前哈希一致，根代理再次比较当前文件仍无差异。见 [最终冻结独立验收](../.shared/logi-fixes-20261216/gui-final-freeze-20261216/acceptance.md)。本次仅补证据，不重复升版或重跑已通过且源码未变的编译检查，既有全套/发布限制保持不变。
+
+## 2026-12-16：网络响应正文脱敏开关（待验证）
+
+- 范围：在「偏好设置 → 日志 → 网络诊断」增加「隐藏响应中的敏感内容」开关，默认开启。开启时沿用现有递归脱敏；关闭后只影响之后采集的响应 JSON，不影响接口业务数据和已有日志。设置提示明确说明关闭可能暴露 Cookie、Token 和签名链接，若开启正文保存会写入未加密的本地日志。
+- 判断规则：响应字段名会做 ASCII 小写与 `-` / `_` 归一化后匹配敏感关键词和敏感短字段；字符串值命中 Cookie、Token、签名等关键词或 `//` 时整值替换为「[已隐藏]」；包含 `= ? : /` 等结构符的动态键直接移除。截图中 `live_url`、`cover`、`background` 的 URL 因字符串含 `//` 命中，`[已隐藏]` 是诊断正文副本的展示标记，不改变业务响应。
+- 分类：新增用户可用设置，属于 MINOR；按当前基线 `0.3.0`，候选版本为 `0.4.0`。当前保留 `0.3.0`，本记录不将工作区其他未提交改动计入本次验收。
+- 已完成：通过项目 `build.cmd --debug`（退出码 0）和经 `msvc-env.cmd` 初始化后的 `cargo check --locked`（退出码 0）。编译只有既有 `database.rs` 未使用导入与 `lottery_info.rs` 未使用函数两项警告；未增加新依赖。第一次未加载 MSVC 环境的直接 `cargo check --locked` 因找不到 `cl.exe` 失败，按项目环境入口重跑后通过。
+- 待验证：未运行设置保存/旧配置兼容/响应脱敏开关专项回归，也未实际操作运行界面验证保存、重开后的状态和后续响应显示。完成这些回归与用户路径检查后再评估是否升版并同步 Cargo、锁文件、CHANGELOG 与 README。未完成前不得将候选版本写作已升版。
+- 发布状态：未构建或发布新版本 EXE、安装包，未提交 Git 或创建标签。
+
+## 2026-12-16：隐藏已完成的点赞和弹幕进度（实现待承接）
+
+- 用户需求：增加独立设置，开启后隐藏已完成的点赞和弹幕任务进度；观看、未完成任务及原有提示维持展示逻辑。现有整体「显示任务进度与提示」开关不能替代该需求。
+- 本轮仅完成只读定位及实现/验收简报，见 [实施简报](../.shared/medal-completed-tasks/implementation-brief.md)。未修改应用或测试源码，未启动 Cargo；已交已有会话按其权限确认承接，尚无实现或运行验证结果。
+- 分类：新增用户可见设置，MINOR。当前读取源码为 0.3.0，候选 0.4.0；未升版。最终应由集成者重读实时版本并协调并发交付，不重复升版。
+- 待满足：完成实现、旧偏好默认值与保存回读兼容回归、真实 GPUI 点击及卡片/宽窄列表绘制检查、最终 cargo check --locked。旧版整体显示开关的历史通过证据不能替代本项验证。
+- 本项不包含 feed 分母或 hover 调整，该需求已由其他会话负责。本轮未构建、发布、提交 Git 或创建标签。
+- 依赖复查：已有9ae会话回报自身仍为编排角色，且其协调结果为已知模型并发达到用户上限10，未唤醒实现者。本项仍未实现；仅本记录的 git diff --check 通过，不能视为功能验证。
+
+## 2026-12-17：详情按房间查询全部记录（补版本同步）
+
+- 分类：新增用户可见入口，MINOR；当前版本基线为0.3.0，候选0.4.0。0.4.0尚未保留，等待升版后的版本检查可编译运行。
+- 范围：详情保留原日志查询入口，新增精确房间号查询本机保存的所有账号记录；清除旧类型、状态、日期和关键词条件并回到第一页。分页、汇总、CSV共用房间条件；可清除房间或重置全部条件。无数据格式变更。
+- 主代理独立检查：最终 cargo check --locked退出0；database::tests为28通过、1既有手动基准忽略，history_toolbar_tests、history_tools::tests、record_detail::tests均退出0。新增两项精确房间回归涵盖跨账号/类型/状态/旧记录、u64边界、相似房间与文本数字排除、复合筛选、分页汇总CSV和缓存失效。证据见[命令结果](../.shared/room-records-20261216/results.txt)及同目录日志。
+- 实际用户路径：开启仅测试用room-records-ui-test feature，hidden_room_records_navigate_filter_export_and_clear退出0，1项通过。真实960×640客户区、字号18、浅深主题，正在参与的等待详情、已结束和全部记录三来源共六组，验证点击入口、关详情、查询首页、下一页、CSV内容、清除应用草稿、重置、滚轮、Escape、日志草稿保持、零房间和门禁；完成哨兵通过。证据见[GUI输出](../.shared/room-records-20261216/room-history-gui-viewport.log)。
+- 失败历史：首次GUI测试受通配导入的GPUI test属性宏影响而编译递归失败，改显式导入；随后旧测试root固定1200×820导致真实客户区断言失败，改仅此测试按实际viewport绘制后重跑通过，未放宽断言、未调高全局递归限制。
+- 首次尝试0.4.0同步时，`cargo check --offline`退出0并将锁文件本包版本同步为0.4.0；随后`cargo check --locked`退出0。但`cargo test --locked app_info::tests -- --test-threads=1`退出101，未进入app_info用例：共享工作区并发的`src/medal_panel.rs:1228`调用不存在的`on_children_prepainted`（编译器建议`on_prepaint`）。该错误与房间查询无关，但版本专项未能完成，因此已将Cargo及锁文件恢复到0.3.0，移除未达标的0.4.0日志标题，并保留0.4.0候选待阻塞消除后重评。锁文件相对版本同步前副本仅本包版本字段变化；无依赖升级。
+- 版本同步阻塞解除后，重读当前版本并再次同步，运行`cargo check --locked`、`cargo test --locked app_info::tests -- --test-threads=1`及版本元数据/日志标题核验；通过后再将本功能更新条目加入CHANGELOG并升至0.4.0。
+- 再次复查：原Stateful采样方法错误已修复；在0.3.0基线上运行app_info专项仍退出101，当前阻塞为`src/medal_feed_display_tests.rs:4`的`#[test]`宏递归，未进入用例。该模块第2行`use super::*`可能引入GPUI同名属性宏，已交现有feed实现会话改为显式导入，不提高递归限制。日志见[基线复查](../.shared/room-records-20261216/app-info-baseline-recheck.log)。Cargo已释放；保持0.3.0和0.4.0候选，等待实现会话修复通知后再复验。
+- 发布限制：本轮未运行全量测试或生成Release EXE、安装包，未发布、提交Git或创建标签。既有全套测试限制保持，不以本次相关回归替代。
+
+### 补验完成：0.3.0 → 0.4.0
+
+- 并发测试模块已由9ae会话改为显式导入，主代理在0.3.0基线上独立执行app_info专项，2项通过、退出0，原编译阻塞解除。证据：[导入修复后复验](../.shared/room-records-20261216/app-info-import-fixed.log)。
+- 重新读取Cargo、锁文件、日志与README后统一升MINOR至0.4.0，更新日志只纳入本次已验收的精确房间查询。旧版本与失败历史保留。锁文件由Cargo离线同步，相对升版前副本仅本包版本0.3.0→0.4.0，无依赖更新。
+- 最终0.4.0上`cargo check --offline`、`cargo check --locked`均退出0；`cargo test --locked app_info::tests -- --test-threads=1`退出0，2项通过。证据：[最终编译](../.shared/room-records-20261216/version-check-final.log)、[最终版本测试](../.shared/room-records-20261216/version-tests-final.log)。既有未使用导入/函数警告未新增；MSVC探测提示不影响退出结果。
+- 六个房间查询源码SHA-256与已通过数据库/GUI验收时一致；最终Cargo元数据、锁文件本包记录、首个更新日志标题及README当前版本例子一致为0.4.0，git diff --check通过。本项版本阻塞已闭合；之前候选0.4.0与暂留0.3.0的记录为过程历史。
+- 本次完成源码升版，不代表Release或安装包发布；未构建发布包、上传、提交Git或创建标签。
+
+## 2026-12-17：中奖与事件通知文案（实现待承接）
+
+- 用户要求：中奖标题改为“中奖提醒”，正文改为“主播名 · 抽奖标题 · 中奖详情”，删除正文中额外拼接的抽奖编号；所有事件通知去掉昵称前展示性“主播 ”前缀。日志文案保留。若有可靠本人奖品图片来源则显示，否则继续文字提醒。
+- 本轮完成只读定位，任务和实施简报见 [通知实施简报](../.shared/notice-presentation/implementation-brief.md)。未修改应用源码，未执行编译、测试或界面验证。现有中奖快照未保存奖品图片，图片接入可行性仍待核实，不能以开播头像代替。
+- 当前源码读取为0.4.0。文案修复候选PATCH 0.4.1；若实现新增奖品图片展示则按MINOR候选0.5.0。尚未达版本验证条件，不升版；执行时应重读实时版本并协调并发交付。
+- 当前依赖：已知可见运行会话达到用户并发上限，尚未启动实现者。待有明确余量后派发共享任务task-1，再独立复核、执行相关回归和用户路径验证，完成后重新评估版本。未构建或发布EXE、安装包，无提交或标签。
+
+## 2026-12-17：feed冻结点补充独立复验
+
+- 本轮仅按冻结点执行验证与记录，无应用/测试源码修改，不另升版；当前源码版本0.4.0。feed功能的用户变更条目由其原集成者纳入所属交付批次，本条不擅自二次递增版本。
+- 执行前核对两份SHA256与冻结回报一致：medal_feed_display_tests.rs为C0A6693B1C359511FE3A3800F099B7A5DCBBB3CAC299031C0A77CFA1661C016E，medal_panel.rs为DBE838392EE59F2CBE4651B97FCD98C1443E4EE383548BF74E3DAEF914E2E977。
+- 串行cargo check --locked退出0；feed_display_uses_100_through_boundary_and_preserves_unknown_limit专项1项通过；hidden_medal_feed_hover_switches_same_line真实绘制与鼠标专项1项通过（--ignored单独运行）。浅深主题各覆盖卡片960×640字号18、窄列表960×640字号18、宽列表1510×1000字号14，共六组；每组七种边界、鼠标进入/离开、原值不变、页尾滚达及挂起清空悬浮通过，完成哨兵通过。
+- 证据：[独立复验报告](../.shared/feed-verification/acceptance.md)、[GUI日志](../.shared/feed-verification/gui.log)、[逻辑回归](../.shared/feed-verification/logic.log)、[编译日志](../.shared/feed-verification/check.log)。编译仅既有两项无关警告。未运行全量测试、Release或安装验证，无提交/发布操作；本轮Cargo/GUI已释放。
+
+## 2026-12-17：中奖与事件通知文案完成验证
+
+- 范围：仅局部修改engine.rs，中奖通知标题改「中奖提醒」，正文为「主播名 · 抽奖标题 · 中奖详情」，去掉额外拼接的抽奖编号；发现和参与结果通知同样直接展示昵称，不额外添加「主播 」前缀。保留真实昵称中的字样、未知昵称回退、完整活动键与点击跳转；日志仍保留原主播标签和编号。本次不会重写已生成的近期通知。
+- 图片评估：当前中奖快照/个人奖品解析未保留可核验的奖品图片，现有通知图片仅用于开播头像；公开来源核实未取得可靠字段样例，因此本次未实现奖品图片，继续文字通知，不宣称官方接口无图片。未将此条件性需求计作新增图片功能。
+- 分类：用户可见通知展示修复，PATCH，源码从0.4.0升至0.4.1。已向并发勋章展示会话告知版本同步范围，不触碰wall_header或scope_controls，不将其他未验收改动算入本次发布条目。
+- 根代理独立验证：cargo check --locked退出0；notice专项14通过；中奖持久化/推送重放去重专项1通过；hidden_viewport_builds_only_visible_items实际Windows GPUI绘制与输入1通过，覆盖提示不挤压页面、点击导航、详情关闭、滚动及浅深主题工作台；app_info专项2通过。日志与准确边界见[验收说明](../.shared/notice-presentation/acceptance.md)。未发送真实Windows通知，未逐条截图核验新文案；文案内容由上游集成回归断言核对。
+- 失败历史：执行者首轮check被其他并发范围medal_panel.rs的tooltip参数类型错误阻断，未进入测试；对应问题修复后根代理完整复跑通过。根代理第一次脚本环境入口缺绝对路径失败，修正入口后完整执行退出0，失败记录未冒充通过。
+- 升版后cargo check --offline同步锁文件、cargo check --locked及cargo test --locked app_info::tests均退出0（2项通过）；证据见[同步](../.shared/notice-presentation/version-sync.log)、[编译](../.shared/notice-presentation/version-check.log)、[版本测试](../.shared/notice-presentation/version-tests.log)。仅已有database.rs未用导入、lottery_info.rs未用函数警告。锁文件相对升版前副本只变更本包0.4.0→0.4.1，未更新依赖；Cargo元数据、锁文件、日志首项和README示例一致。
+- 最终通知源码SHA256为599F7E3B21087AFACB572F5FAA40CBD4EDEFC4917CA643CC43C320FADF2BF25C，与已通过专项/GUI时一致。保留大量既有脏改动，未全文件格式化。只完成源码交付及相关验证，未执行全量测试、Release/安装包构建、安装验收、真实业务或发布，未提交Git或创建标签。
+
+## 2026-12-17：工作台显示直播开播时间（验证受阻）
+
+- 范围：从房间状态接口读取 `live_time`，支持批量接口的中国标准时间日期字符串与单房间回退接口的 Unix 秒；统一转成本机时区，拒绝零/负数、占位日期和非法值。时间随已确认直播快照传入工作台，首次查询已开播也可显示；下播、换房或换主播时清除；接口暂时省略时间时只保留同一场次已确认的服务器值。宽列表增加时间列，窄布局将时间放在标题下方，并补充离线预览样例。没有用本机发现时刻代替服务端开播时间。
+- 接口证据：[只读 API 取证](../.shared/live-time/api-evidence.md)，包含截图三房间有效样例及同一房间批量日期与回退 Unix 秒对照；未使用真实账号或业务写请求。
+- 分类：新增用户可见功能，属 MINOR。当前版本 `0.4.1`，候选 `0.5.0`；本次保留 `0.4.1`，不把未验证的功能写入 `CHANGELOG.md`。
+- 编译检查：MSVC 路径确认后，`cargo check --tests --locked` 进入 Rust 编译，但被工作区已有的 `src/backup_bundle.rs` 类型错误和 `src/ui_log_center.rs` 测试模块路径错误阻断，见 [cargo check --tests](../.shared/live-time-check-tests.log)。`cargo check --locked` 也曾失败；对应 [cargo check 日志](../.shared/live-time-check.log) 是中间尝试，仍含后来已修正的临时 `ui_view.rs` 导入错误，不作为最终源码诊断依据。初次缺少 `cl.exe` 的环境尝试未进入项目检查，后已找到 D 盘 MSVC 工具链并重试。`cargo check --lib --locked` 不适用此无 library target 的 crate。没有运行 `cargo test` 或 GUI 测试。
+- 主代理只读复核了字段从接口解析、Room/RoomSnapshot 投影到列表行的路径，以及状态切换清理逻辑；复核后移除了时间文本禁止换行样式，避免窄窗口大字号时挤压操作列。该最后布局修正未再次编译。既有编译阻塞未解除，源代码检查不作为编译或交互验收通过的证据；最小窗口、字体缩放、浅深主题、滚动及真实列表显示均未运行验证。
+- 下一步：先修复并验证当前工作区中阻断编译的 `backup_bundle.rs` 与测试模块路径问题；随后在最终源码上运行 `cargo check --locked` 并通过可执行预览验证宽窄布局、时间显示与滚动。达标后重读 Cargo、锁文件、README 与日志版本，再统一升至 `0.5.0` 并补版本检查。本次未改版本号、锁文件或更新日志。
+- 发布状态：未构建 Release EXE 或安装包，未发布、提交 Git 或创建标签。
+
+### 开播时间补验进展
+
+- 在此前最后一处换行修正后的实时工作区中，主代理独立运行 `cargo check --locked` 退出 0，日志为 [本轮编译](../.shared/live-time/check-round1.log)。此前备份组件类型错误已经由其负责范围修复；没有为此删减或禁用测试。现有五项警告位于 database、lottery_info 和 WebDAV 旧入口，与开播时间无关。
+- 编译通过仅闭合生产代码编译缺口。时间解析/状态回归、宽窄列表实际绘制与输入验证继续进行；在取得这些结果以前保持 `0.4.1`，不提前记录界面验收通过。
+
+## 2026-12-17：勋章任务耗时实时显示（待补专项验证）
+
+- 范围：修复执行中“已耗时”只在状态变化时重算、长时间停留在旧秒数的问题。批次耗时改由内存中的单调时钟计时器提供；复用界面现有每秒 tick 更新轻量计时快照和状态文本，不推进业务/持久化版本、不复制整墙；暂停及隐藏页面期间按既有墙钟语义继续累计，任务结束后冻结最终秒数。完成、失败和冷却日志沿用冻结计时。
+- 分类：兼容现有操作的用户可见修复，PATCH；当前版本 `0.4.1`，候选 `0.4.2`。本次未升版，未改 `Cargo.toml`、锁文件、`CHANGELOG.md` 或 README。
+- 主代理独立执行 `cargo check --locked`：退出 0，最终源码检查成功，生成5项既有警告，涉及 `database.rs` 未用导入、`lottery_info.rs` 未用函数以及 `webdav.rs` 未用项。命令输出见 [最终编译日志](../.shared/elapsed-timer-20261217/check-final.log)。首次调用未找到 `msvc-env.cmd`，未进入编译；随后改用绝对路径初始化 D 盘 MSVC，最终命令成功。`git diff --check` 对四个计时文件退出 0。
+- 计时回归：主代理最终源码上运行 `cargo test --locked medal_timer -- --nocapture --test-threads=1`，退出0，1项通过、GUI项按默认配置忽略；再运行 `cargo test --locked early_failure_freezes_elapsed_and_next_direct_run_restarts_timer -- --nocapture --test-threads=1`，退出0，1项通过。日志见 [计时单测](../.shared/elapsed-timer-20261217/timer-tests-final.log) 与 [Worker 生命周期回归](../.shared/elapsed-timer-20261217/timer-worker-final.log)。
+- 实绘验证未通过：独立运行 `cargo test --locked hidden_medal_timer_ticks_pause_restore_and_freeze -- --ignored --nocapture --test-threads=1` 后，隐藏窗口和 `show=true, focus=false` 两种配置均未取得无障碍树；可见窗口重跑进入测试，但在 `src/medal_timer_tests.rs:56` 获取无障碍树时返回 None，随后进程以 `0xc0000409 STATUS_STACK_BUFFER_OVERRUN` 退出。重跑日志见 [窗口实绘](../.shared/elapsed-timer-20261217/timer-gui-final.log)。该用例没有到达秒数递增、页面隐藏恢复或结束冻结断言，不能作为用户路径通过证据。静态审查确认该 GUI 测试在等待后手动调用 `panel.tick`，即使修复 a11y 获取问题，也不覆盖父 UI 的真实自动 tick 调度。
+- 结论：生产源码编译与两项计时单测通过；用户可见路径证据仍缺失，因此不升版，保留 `0.4.1`、候选 `0.4.2`。不将实绘失败归因于计时生产逻辑，也不将其记录为通过。
+- 下一步：修复/替换实绘观测方式，以可复核证据覆盖真实状态显示逐秒变化、页面隐藏与恢复、任务完成后的冻结；确认自动 UI tick 后再重读 Cargo/锁文件/日志/README，若其余版本门槛也满足，再统一同步 `0.4.2`。未达标则继续保持 `0.4.1`。
+- 发布状态：仅源码修改；未构建 Release EXE 或安装包、未发布、未提交 Git 或创建标签。工作区另有大量先前未提交修改，本记录只评估本次计时修复。
+
+## 2026-12-17：勋章墙顶部布局（独立补验未通过）
+
+- 范围：`wall_header` 与 `scope_controls` 的兼容性布局调整；分类为用户可见的小范围界面纠错，PATCH 候选 `0.4.2`，当前版本仍为 `0.4.1`。本次不纳入弹幕、WebDAV 或其他并行改动。
+- 当前快照与证据：`.shared/medal-header-layout/independent-validation.md`；独立命令为 `cmd /c .shared\\medal-header-layout\\verify-review.cmd`（作业 `pwsh-eeb38127b89744c4`）。`cargo check --locked` 退出 0，范围回归 11/11、app_info 2/2；日志分别为 `review-check.log`、`review-scope.log`、`review-app-info.log`。
+- 用户路径条件未满足：`review-gui.log` 记录 960×640 浅色 Cards/List 通过，但宽屏场景在实际客户区 `1442.2858×939.4286` 与请求 `1510×1000` 不一致处失败并出现 `STATUS_STACK_BUFFER_OVERRUN`。脚本外层虽然返回 0，阶段日志证明真实绘制专项失败，不能记为通过。
+- 结论：不升版，保留 `0.4.1`。尚未满足 VERSIONING.md 的完整用户路径验证与风险闭合条件；不得把 0.4.2 写入 Cargo、锁文件、CHANGELOG 或 README。
+- 下一步：由负责会话修正测试视口和失败退出处理，重新冻结当前快照后重跑浅深主题、960×640 字号18及宽屏字号14的真实绘制和输入检查；通过后再由集成者统一评估并同步 PATCH。未构建或发布 EXE/安装包，未提交 Git 或创建标签。
+
+## 2026-12-17：工作台显示直播开播时间（补验通过并升版）
+
+- 范围：工作台直播间列表显示服务端开播时间，支持批量接口 CST 日期和单房间回退接口 Unix 秒；使用本机时区显示，无效/缺失值不以发现时间代替。宽布局增加时间列，窄布局放在标题下；下播、轮播、换房及换主播会清理旧场次值。同场次暂缺时保留已确认的服务端时间。
+- 分类：新增用户可见功能，MINOR；最终验收后从 `0.4.1` 升至 `0.5.0`。数据库、配置格式及既有操作保持兼容。工作区其他并发功能不计入本次验收。
+- 最终工作区复验：`cargo check --locked` 退出0；`cargo test --locked engine::live_time_tests` 4/4通过；显式 ignored 的 `hidden_live_time_real_viewport_draw_scroll_refresh_expand_and_close` 1/1通过。GUI在字号18、浅/深主题及窄960×640、宽实际1442.2858×900视口完成四格矩阵，覆盖实际绘制、时间更新/清除、滚动、全屏/Esc和关闭哨兵。完整输出见 [.shared 最终验证日志](../.shared/live-time/final-workspace-verification.log)；API与源码复核及独立二进制复跑见 [.shared 验收报告](../.shared/live-time/acceptance.md)。未使用真实账号或发送业务写请求。
+- 初次宽视口断言曾因宿主将请求宽度限制为1442.2858而失败；已改为依据实测视口断点验证宽布局后重跑通过。此前最终工作区检查曾因并发勋章测试文件未落盘而阻断，文件落盘后串行复验通过。两项历史失败均保留，不计为通过。
+- 版本同步与复验：`cargo check --offline` 退出0并同步锁文件；升版后 `cargo check --locked` 退出0；`cargo test --locked app_info::tests -- --test-threads=1` 2/2通过；`cargo metadata --locked --offline --no-deps --format-version 1` 返回0.5.0；`git diff --check` 退出0。对应日志在 [.shared/live-time](../.shared/live-time/)。Cargo 包、锁文件本包记录、CHANGELOG 首项与 README 当前版本示例一致为 `0.5.0`。工作区本已有其他依赖差异和未提交修改，未将其作为本功能变更或验收范围。
+- 并发测试编译期间还修复了 `src/ui_log_center.rs` 测试符号作用域和 `src/medal_timer_tests.rs` 对 `crate::medal` 的导入；这两处仅用于恢复工作区测试编译，不属于开播时间生产功能。
+- 发布状态：完成源码 MINOR 升版；未运行全量测试、Release EXE/安装包构建、安装验收或发布，未提交 Git、创建标签或上传。现有发布产物不代表 `0.5.0`。
+
+## 2026-12-17：勋章任务耗时实时显示（0.5.0 基线补验）
+
+- 本次只补验“执行期间已耗时不更新”的修复；共享工作区已由开播时间功能从 `0.4.1` 升至 `0.5.0`，本会话未修改版本文件。该修复若通过完整用户路径验收，当前 PATCH 候选相应为 `0.5.1`；在此之前不升版、不把它并入已验收更新条目。
+- 当前 `0.5.0` 源码上串行复验：`cargo test --locked --bin bili-lottery-desktop medal_timer -- --nocapture --test-threads=1` 退出 0，计时快照用例 1 项通过、实绘用例默认忽略；`cargo test --locked --bin bili-lottery-desktop early_failure_freezes_elapsed_and_next_direct_run_restarts_timer -- --nocapture --test-threads=1` 退出 0，Worker 冻结/下一轮重置 1 项通过；`cargo check --locked` 退出 0。输出分别见 [计时回归](../.shared/elapsed-timer-20261217/timer-tests-0.5-final.log)、[Worker 回归](../.shared/elapsed-timer-20261217/timer-worker-0.5-final.log) 和 [最终编译](../.shared/elapsed-timer-20261217/check-0.5-final.log)。编译有 5 项既有未使用项警告，未发现本次编译错误。
+- 按 gpui-kit 本机 integration test 约定，用 `current_exe()` 重启精确目标测试，并仅对子进程预设 `GPUI_A11Y_ACTIVE=1`；父进程检查目标测试成功标记，避免误报零测试通过。实测仍在 `debug_a11y_tree_json()` 返回 `None` 处失败，父测试退出 101，未到达耗时增长、隐藏恢复或冻结断言。原始结果见 [隔离实绘日志](../.shared/elapsed-timer-20261217/timer-gui-isolated.log)。因此隔离修正保留为更准确的诊断方式，但没有使实绘证据通过。
+- 验收边界：该实绘 fixture 单独构建 `MedalPanel`，等待后手动调用 `panel.tick`，不证明生产 `LotteryApp` 的一秒自动调度，也不驱动真实 Worker 完成或真实页面导航隐藏/恢复。主应用调度链仍须由后续独立用户路径测试覆盖；不得把本次单元回归或手动 tick 结果替代该证据。
+- 结论：当前计时逻辑回归和编译通过，GUI 用户路径/自动调度证据未通过；保持共享基线 `0.5.0`，暂不升至 PATCH 候选 `0.5.1`。待无障碍实绘观测通道可用后，以真实页面自动 tick、隐藏/恢复及完成冻结验证，再依据当时实际版本重评。未运行全量测试、Release/安装包构建、发布或 Git 提交/标签。
+
+### 最终冻结源码 GUI 专项尝试
+
+- 在 hide-setting 源冻结后，唯一启动计时实绘专项：`cargo test --locked --bin bili-lottery-desktop -- --ignored --exact medal_panel::medal_timer_tests::hidden_medal_timer_ticks_pause_restore_and_freeze --nocapture --test-threads=1`。该命令在测试二进制编译阶段退出 101，未启动 GPUI 窗口，也未到达计时断言；原始日志为 [最终 GUI 尝试](../.shared/elapsed-timer-20261217/timer-gui-final-round.log)。
+- 编译器报告 41 个错误，涉及 `ledger.rs` 的可见性重导出、`ui_feature_host.rs` / `ui_claims.rs` 的缺失类型或私有项、`ui_import.rs` 的 `Disableable` trait 未导入，以及 `webdav_transport_tests.rs` 的 `Child` 未声明为可变等。它们阻止本次 UI 验证，但本会话未改动这些源码，也未尝试修复。
+- 本轮测试进程已结束且未进入窗口阶段；Cargo/GUI 槽现已释放。此次结果不改变前述结论：该修复此前单测和生产编译通过，但当前冻结工作树无法构建测试目标，实绘与自动调度证据仍未通过，因此保持 `0.5.0`，不升 PATCH。
+
+## 2026-12-17：直播 API 请求头与 HAR 对齐
+
+- 范围：将 B 站 API 客户端 User-Agent 对齐指定 HAR 的 Chrome 99 / HBPC 标识；API 请求 Referer 改为 HAR 中的 `https://live.bilibili.com/21692711`，并添加 HAR 实际出现的 `DNT` 与 `sec-ch-ua*` 请求头。HAR 这 13 条 API 请求均未发送 `Origin`，因此移除客户端 API 请求上的固定 Origin。没有复制 HAR 中的 Cookie、CSRF 或账号数据；未触及弹幕 WebSocket、头像下载或 WebDAV 请求头。
+- 分类：兼容现有操作的用户可见网络兼容性修复，PATCH 候选 `0.5.1`。当前源码基线 `0.5.0`；暂不升版，需在最终共享工作区上完成 `cargo check --locked` 与相关 HTTP 请求回归后再评估。
+- HAR 证据：`D:\miniscale\下载\live.bilibili.com.har` 共 13 条请求，含 12 条 GET 与 1 条 POST；HAR 中一致的 User-Agent、Referer、DNT、sec-ch-ua、sec-ch-ua-mobile、sec-ch-ua-platform 已作为依据。Content-Type 仅在表单 POST 中出现，由 reqwest 的 form 编码器继续按实际请求生成；HAR 未提供 Origin、Accept、Accept-Language 或 Accept-Encoding 的显式值，本次未伪造这些头。
+- 验证：本轮未执行编译或测试。共享工作区已有大量未提交改动，且本次开始时 `src/api.rs` 与 `src/room_socket.rs` 已被修改；已限定编辑在 API 客户端请求头及本条评估记录，交付前需核对最终差异。当前尚无最终代码编译或 HTTP 请求运行证据。
+- 发布状态：未修改 Cargo、锁文件、CHANGELOG 或 README；未构建、发布、提交 Git 或创建标签。
+
+## 2026-12-17：隐藏已完成点赞和弹幕进度（独立复验未完成）
+
+- 范围：新增本机显示偏好 `hide_completed_task_progress`；默认关闭并兼容旧偏好 JSON，仅隐藏同日且 `Progress.done=true` 的点赞/弹幕任务行。观看进度、跨日待获取、原有空任务语义和备注/失败文案保留；卡片、宽列表、窄列表在全部可隐藏行消失时不附加任务容器/任务列。事件发布沿用父 UI 的 dirty 保存和 `PreferenceWrite` 重试路径。
+- 分类：新增用户可见设置，属 MINOR。共享工作区已由其他批次同步到 `0.5.0`；本轮不重复升版，不修改 `Cargo.toml`、`Cargo.lock`、`CHANGELOG.md` 或 README。
+- 当前 `0.5.0` 独立 Cargo 复验：`cargo check --locked` 退出 0；完成语义单测 1/1；`ui_layout::tests` 9/9；`preference_write` 2/2。日志和本轮源码指纹见 [hide-setting 最终复验目录](../.shared/medal-completed-tasks/verification-20261217-final/)。编译只有 5 项既有未使用项警告。
+- GUI 证据未通过：显式运行隐藏窗口实绘与鼠标切换用例时，进程以 Windows `0xc0000409`（记录为 `-1073740791`）退出，未到达可访问性树、几何、点击和完成哨兵断言。结果见 [GUI 结果](../.shared/medal-completed-tasks/verification-20261217/gui-result.json)。因此没有把浅/深主题、卡片/窄/宽列表、实际空容器尺寸或端到端点击持久化标为通过。
+- 源码只读复核确认 Option 任务容器补丁已覆盖卡片与两种列表的空区域结构，事件链仍接入 `MedalFilters`、父 UI dirty 和既有 flush/retry。剩余缺口包括真实 GUI 观测、anchor=3 几何断言、点击到父 UI 偏好及磁盘重载的专项证据、整体详情开关组合和切页保留。
+- 结论：保持 `0.5.0`，当前不宣称 hide-setting 完整验收，也不升至新版本。若未来作为独立批次补齐用户路径证据，应以当时实时版本重新评估 MINOR 候选（当前基线下通常为 `0.6.0`，合并交付时按同批最高级别统一处理）。未构建或发布安装包，未提交 Git、创建标签或上传。
+- 续做复核补充：新增几何/开关组合测试后，主代理对完成语义测试、偏好 roundtrip、显式 ignored GUI 用例及 `cargo check --locked` 各发起一次独立命令；四条均退出 101，分别在 crate 编译阶段被其他工作区模块错误阻断（测试构建报告 40 项、普通构建报告 34 项），未到达 hide-setting 测试函数。日志、文件指纹及错误边界见 [续做编译阻断记录](../.shared/medal-completed-tasks/verification-20261217-final/followup-compile-block.md)。因此本轮新增测试未能编译或运行；早先成功验证仅适用于当时的测试源码快照。当前仍保持 `0.5.0`，不升版。
+- 解除共享槽冻结后的再复验：当前源码上 `cargo check --locked` 退出 0（12.64 秒，10 项未使用项警告）。随后用完整模块前缀运行 `cargo test --locked --bin bili-lottery-desktop "medal_panel::medal_completed_tasks_tests::" -- --nocapture --test-threads=1`，退出 101；test binary 构建因 `ledger.rs` 中 5 处 `legacy` 未定义调用及 `webdav_transport_tests.rs` 的 `child` 未声明为可变而失败，共 6 项错误，未执行任何 hide-setting 测试。本次未重跑 GUI。原始日志及复验后源码指纹见 [续做复验记录](../.shared/medal-completed-tasks/verification-20261217-resume/resumption-report.md)。本次生产构建成功不抵消测试构建阻断；不修复外围源码、不升版，版本保持 `0.5.0`。
+
+## 2026-12-17：WebDAV GUI runner cmd quoting fix
+
+- 范围：修复 `scripts/test-webdav-gui.ps1` 启动 `cmd.exe` 时的参数传递；保留带空格 `msvc-env.cmd` 路径、PowerShell 5.1/7 兼容、标准输出/错误捕获和原生退出码行为。同步更新 `scripts/test-webdav-gui.md` 说明。
+- 分类：开发测试脚本修复，不改变应用用户行为或发布产物；不升版，保持当前源码版本。未修改 Cargo、锁文件、CHANGELOG 或 README。
+- 已验证：PowerShell parser 通过；Windows PowerShell 5.1 使用 `-ExecutionPolicy Bypass` 的 `-DryRun` 与 `-ValidateOnly` 均退出 0；PowerShell 7 的 parser、`-DryRun` 与 `-ValidateOnly` 均退出 0。两种 DryRun/ValidateOnly 输出均明确 `Cargo was not started`。
+- 未执行：Cargo、GUI、MSVC 初始化和真实带空格路径运行均未执行，故不将脚本实际启动测试记为通过。旧失败日志 [webdav-gui-test-20261217-192252.log](../target/tmp/webdav-gui-test-20261217-192252.log) 保留作为修复前证据。
+
+## 2026-12-17：工作台直播间批量管理
+
+- 范围：在工作台直播间列表增加批量管理模式，支持按当前筛选结果全选/取消、批量开启或关闭开播提醒，以及确认后从监控配置移除所选房间；删除会同步清理对应提醒配置并保留历史抽奖记录。筛选变化会收缩现有选择，执行操作及确认删除时重新验证选择仍属于当前筛选和分组。
+- 分类：新增用户可见功能，候选 MINOR `0.6.0`；当前 `0.5.0` 不升版。
+- 已验证：中间一轮使用项目 MSVC 环境脚本运行 `cargo check --locked` 退出 0；`cargo test --locked --bin bili-lottery-desktop room_filter::tests -- --test-threads=1` 通过 5/5；`rustfmt --check --edition 2021 src/ui_room_batch.rs` 退出 0。筛选测试只验证筛选算法，不等同于批量操作端到端覆盖。
+- 未通过/缺口：最新一次 `cargo check --locked --bin bili-lottery-desktop` 失败，报错在当前未跟踪的 `src/ui_feature_host.rs:151`：`id` 在异步闭包中 move 后又使用。该文件不属于本次批量管理改动，本轮未修改它；因此当前工作树不能确认整体构建通过。隐藏窗口 UI 回归 `hidden_viewport_builds_only_visible_items` 也运行失败，GPUI entity update 报“LotteryApp while it is already being updated”，随后测试进程以 `0xc0000409` 退出；无法据此确认批量选择、提醒保存或批量删除的真实 UI 路径。尚无独立批量操作状态测试或可执行程序鼠标路径证据。两项失败的来源尚未确认，故按未闭合验证缺口处理。
+- 结论：保持 `0.5.0`；补齐针对批量选择范围、提醒配置更新/保存失败、删除确认与取消行为的回归，并在可运行的 GUI 测试中验证入口、筛选收缩选择和操作结果后，重新评估 `0.6.0`。本轮未构建或发布安装包，未提交 Git、创建标签或上传。
+
+## 2026-12-18：隐藏已完成点赞和弹幕进度（追加独立复验）
+
+- 当前工作区版本仍为 `0.5.0`，本轮不改版本文件。该设置是新增用户可见入口，候选级别仍为 MINOR；由于用户路径/GUI 验收未完成，不满足 `VERSIONING.md` 的升版门槛。
+- 独立执行 `cargo check --locked` 退出 0（10.13 秒）；专项非 GUI 模块 `medal_completed_tasks_tests` 为 2 passed、0 failed、1 ignored；偏好保存/重载与旧 JSON 默认值各 1/1 通过；PreferenceWrite 重试及退出补写各 1/1 通过。逐项命令、退出码、时长和日志见 [2026-12-18 hide-setting 复验目录](../.shared/medal-completed-tasks/verification-20261218/) 及其中 [`round-result.md`](../.shared/medal-completed-tasks/verification-20261218/round-result.md)。
+- 本轮再次运行 ignored 的真实 GUI 用例。窗口和 a11y 树已建立；测试在 `src/medal_completed_tasks_tests.rs:79` 以 `0xc0000409` 退出。随后只读复核发现此处通过全树 `contains("弹幕进度")` 判断任务行，但设置控件文案“隐藏已完成的点赞和弹幕进度”包含相同子串，故当前失败更可能是断言范围过宽；此结论须经修正后的实测确认，当前 GUI 证据不计通过。未修改应用/测试源码，也未重复启动 GUI。
+- 剩余门槛：由授权实现/测试编辑者将 GUI 文本断言限定到实际任务行或节点，重跑后检查 anchor=3 几何、卡片及宽窄列表/主题/字号矩阵和两开关交互；另需补正式 LotteryApp 父层事件至 preference dirty、磁盘 flush、重载的独立验证。具体返工项见 [2026-12-18 返工单](../.shared/medal-completed-tasks/rework-20261218.md)。生产编译与非 GUI 回归通过不能替代这些用户路径证据。
+- 版本及发布状态：保持 `0.5.0`，MINOR 候选未升版；未构建发布产物、未提交 Git、未创建标签。
+
+## 2026-12-18：存储单位显示项（真实 UI 路径未验收）
+
+- 基线与源码：Cargo 当前基线保持 `0.5.0`。独立复验材料记录本项源码 SHA-256 为 `1833836C13241760385D7A2E6694DD64199A4E4102FE6F61AA1A871CF39E7978`，与冻结值一致；本条不重复计算。
+- 验证：`cargo check --locked` 退出 0；存储单位专项 5 项测试通过（5 passed、0 failed），另有 `malformed_names_and_byte_boundaries` 单项复跑通过（1/1）。命令输出见 [cargo-check.log](../.shared/storage-units-review-20261218/cargo-check.log)、[storage-tests.log](../.shared/storage-units-review-20261218/storage-tests.log) 与 [unit-test.log](../.shared/storage-units-review-20261218/unit-test.log)。编译有 5 项既有未使用项警告；测试构建有 1 项未使用导入警告。
+- 未通过/缺口：真实 UI 用户路径尚未验收。曾尝试启动现有 `target/debug/bili-lottery-desktop.exe`，未观察到窗口，随后未找到该进程；没有保存原生退出码或启动错误，不能据此诊断启动失败，也不能作为 UI 通过证据。因此不能将 UI 路径或功能整体标记为通过。更完整的限制与待执行 GPUI 路径见 [独立复验更新](../.shared/storage-units-review-20261218.md#L50-L60)。
+- 结论：存储单位项的 PATCH 候选为 `0.5.1`，但保持当前版本 `0.5.0`，本轮不升版。待应用可稳定启动后，在最终共享源码上实测存储单位页面/路径并留存结果，再重评 PATCH；未满足前述验证条件不得升版或宣称完整验收。未据此构建 Release、发布产物、提交 Git 或创建标签。
+
+## 2026-12-18：存储单位复验结论补记
+
+- 版本评估：当前 `0.5.0`，本项为兼容现有操作的用户可见显示修复，PATCH 候选为 `0.5.1`。
+- 相关验证：存储专项 5 项测试、完整 `ui::view::storage::tests::` 测试和精确 `malformed_names_and_byte_boundaries` 测试均退出 0；`cargo check --locked` 也退出 0。可复核日志见 [storage-units-review-20261218](../.shared/storage-units-review-20261218/)。
+- 用户路径缺口：当前 `target/debug/bili-lottery-desktop.exe` 启动后立即退出，未形成可观察的存储弹窗窗口，因此入口、十进制单位显示、关闭、重开和滚动均未完成真实用户路径验收。该缺口不能由源码测试或编译结果替代。
+- 结论与补验条件：本轮保持 `0.5.0`，不升版、不宣称完成。待当前源码可稳定启动后，使用隔离数据实际打开“账号与数据 → 数据占用”，核对总量/分类/最近备份的 `KB`、`MB` 等单位，并验证关闭、重开和滚动；留存运行结果后再重新评估 `0.5.1`。本补记未修改 Cargo、CHANGELOG、README 或其他并发会话的版本变更。
+
+- 实绘设施复核：已确认 `storage-usage` 可调用 `show_storage`，`storage-scroll` 可捕获实际滚动句柄，且 `window.has_active_dialog` 可确认对话框状态；但现有隐藏测试没有 GPUI 文本/无障碍树采样接口，也没有 `storage-close` 按钮的绘制边界或可定位句柄。因此在不增加专用 `cfg(test)` hook 的前提下，仍不能可靠证明实际绘制出的单位文字或完成实际关闭点击；这些能力缺口也不能记为 UI 通过证据。
+
+- 后续补验记录：隐藏 GUI 测试现已通过无障碍树检查实绘 `MB`/`KB`，并以测试专用 bounds 捕获关闭按钮；同时修正异步 `window.update` 的嵌套 `Result` 传播。定向测试串行复跑两次均退出 1，最后日志 `.shared/storage-units-review-20261218/storage-gui-final.log` 明确失败于“存储正文滚轮输入未移动 DIALOG_SCROLL”；增加第二帧重绘仍未解决。此失败不证明产品滚动功能本身失效，但测试尚未证明滚动验收项，因此完整 UI 路径仍未通过。本轮未运行 `cargo check --locked`。`Cargo.toml` 当前显示 `0.5.1`；本记录未修改版本文件，且未核验该版本变更与本项是否由同一集成批次完成，故不据此宣称本项已满足升级验证门槛或完成交付。
+
+- 2026-12-18 后续滚动诊断：独立复跑 `.shared/storage-units-review-20261218/storage-gui-mousemove.log` 先在旧版绘制采样断言退出 1；修正采样代码后，`.shared/storage-units-review-20261218/storage-gui-sampling.log` 确认实绘无障碍树中存在 `MB`/`KB` 且关闭按钮 bounds 已采集，但仍在滚动 offset 断言退出 1。去除 MouseMove 预定位后，`.shared/storage-units-review-20261218/storage-gui-final-2.log` 再次于“存储正文滚轮输入未移动 DIALOG_SCROLL”退出 1。另有较早的 `.shared/storage-units-review-20261218/storage-gui.log` 记录该测试曾通过一次；因随后同测试多次失败，结果不稳定，不能视为可重复的完整路径验收。
+- 结论维持：单位文本与关闭按钮的实绘检查已通过，但滚动交互没有稳定通过，PATCH 候选仍未满足完整用户路径门槛；不据此升版或宣称完成。需继续诊断 GPUI 当前 hit-test 路由/事件时序，或在稳定可观察的实际窗口中复验入口、单位文本、滚动及关闭。未运行新的 `cargo check --locked`，本补记未改 Cargo、锁文件、CHANGELOG、README 或其他版本文件。
+
+## 2026-12-18：勋章 API Referer 按 HAR 补充对齐
+
+- 本条是对 2026-12-17「直播 API 请求头与 HAR 对齐」记录的独立补充。基于 `likeReportV3.har`、`webHeartBeat.har` 和 `GetActivatedMedalInfo.har`，勋章点赞 `likeReportV3`、网页心跳 `webHeartBeat`、勋章详情 `GetActivatedMedalInfo` 以及勋章墙 `MedalWall` 的 API Referer 使用 `https://t.bilibili.com/`；其他 API 保留 `https://live.bilibili.com/21692711`。
+- 本轮只增加 `src/api.rs` 的静态 endpoint Referer 条件；未复制 HAR 中的 Cookie 或 CSRF 值，未改 WebSocket Origin 或其他代码。当前源码版本仍为 `0.5.0`，兼容性修复的 PATCH 候选为 `0.5.1`，本轮不升版。
+- 验证：未运行测试、编译或构建；待集成者在最终共享工作区上完成相关 HTTP 请求回归及版本门槛检查后再评估 `0.5.1`。未构建或发布安装包，未提交 Git 或创建标签。
+
+## 2026-12-18：仓库改动审阅续验与编译阻断修复
+
+- 工作区包含大量跨会话未提交改动，本轮没有冻结最终提交，审查覆盖为差异盘点与风险导向抽样；不能将抽样审查描述为逐行审完所有修改。
+- 修复 `src/database.rs:706` 检索候选构造缺少闭合括号导致的编译错误。该处仅补齐语法括号，不改变运行逻辑。修改前精确同步测试构建报 `mismatched closing delimiter`；修改后 `cargo check --locked` 退出 0（5 项未使用/死代码警告）。
+- 默认系统 TEMP 下，`backup_sync_` 测试因 `src/webdav.rs:246` 的测试 Sandbox `create_dir_all` 报 Windows `PermissionDenied`，没有进入数据库同步业务逻辑。将子进程 `TEMP`/`TMP` 指向工作区隔离目录后，精确同步测试 1/1 通过，完整 `cargo test --locked backup_sync_ -- --nocapture --test-threads=1` 退出 0：22 passed、0 failed、1 ignored（ignored UI 测试需要 Windows 图形环境）。环境根因未独立确诊，没有修改系统 ACL。
+- 正确性只读审阅者按风险抽样检查同步导出/应用、备份恢复、账号登录与自动取关等路径，没有发现新的可确证逻辑、并发、数据完整性或契约缺陷；这不是全量逐行证明。性能审查仅完成数据库/日志/定时器窄范围静态复核，状态 partial；本轮没有 CPU、RSS、功耗、端到端延迟实测，不声称优化或降耗效果。详情及限制见 `.shared/performance-review-close-20261218.md` 与 `.shared/verification-resume-20261218.md`。
+- **版本：保持 0.5.0。** 语法修复本身不改变用户行为；虽然本轮同步核心专项通过，但本次修改没有形成全批次交付验收。版本规则中的最终工作区 `cargo check --locked`、所有本批功能相关回归、用户路径验证和范围风险闭合条件尚未整体满足，工作区仍有未验收并发改动。若后续单独完成兼容的用户可见修复，PATCH 候选为 `0.5.1`；若与本批新增功能一起验收，则按最高变更级别重评，候选可能为 `0.6.0`。没有改 Cargo.toml/Cargo.lock/CHANGELOG 版本，没有构建 Release、打包、提交、打标签或发布。
+
+## 2026-12-18：HAR 请求头校准
+
+- 本批范围限定为 `src/api.rs` 的 HTTP API 请求头及 `src/medal_api_tests.rs` 的回环回归测试。四个 HAR 覆盖的勋章端点（点赞、观看心跳、已激活勋章信息、勋章墙）使用 `https://t.bilibili.com/` Referer；其他 API 使用 `https://live.bilibili.com/`，不再把样本房间 `21692711` 固定套给所有请求。HTTP API 不添加 Origin；弹幕 WebSocket 的 Origin 未改动。
+- HAR 对照确认 User-Agent 为 Chrome 99/HBPC 值，DNT 为 `1`，`sec-ch-ua*` 仅包含 `sec-ch-ua`、`sec-ch-ua-mobile`、`sec-ch-ua-platform` 三项，值与代码一致；HAR 请求均未出现 Origin，也未复制 Cookie 或 CSRF 会话值。
+- 独立验证：最终 `0.5.1` 代码的 `cargo check --locked` 退出 0（日志 `.shared/har-headers-review-20261218/final-version-verification.log`）；`cargo test --locked api::medal_tests::har_headers_use_t_referer_only_for_target_medal_endpoints -- --exact --nocapture --test-threads=1` 实际 1 passed、0 failed，覆盖 7 个本地回环 HTTP 请求；`cargo test --locked app_info::tests -- --nocapture --test-threads=1` 实际 2 passed、0 failed（两项测试日志 `.shared/har-headers-review-20261218/verified-tests.log`）。最初短测试名配合 `--exact` 的命令实际运行 0 个测试，已用上述完整名称重跑，不作为通过证据。
+- `git diff --check` 通过，`cargo metadata --locked --no-deps --format-version 1` 确认本包版本为 `0.5.1`，锁文件本包版本、更新日志首个标题及 README 示例一致。编译仍有非本批的未使用导入/死代码警告，MSVC 初始化输出 vswhere 查找提示但后续编译和测试均成功；未进行真实账号联网操作，未构建 Release 或发布安装包，未提交 Git 或创建标签。
+- **版本：`0.5.0` → `0.5.1`。** 这是兼容现有配置和操作的用户可见请求兼容性修复，已完成本批编译、实际请求回归与版本信息检查，满足 PATCH 条件；工作区其他未验收改动不纳入本批声明。
+
+## 2026-12-18：复验接续与工具链阻塞
+
+- 本轮保持应用源码冻结，未运行 Cargo，也未更改版本文件。只读检查确认 `src/database_sync.rs` 的旧同步决定恢复逻辑及对应 `src/backup_sync_tests.rs` 回归用例已在工作区；两文件均未跟踪，`git diff --check` 对它们不提供内容校验。记录的 SHA-256：database_sync.rs 为 `7AEA67E35FE9FFDADDA324436C2582D39743E35D3638D7A4511E9A8669674C6E`，backup_sync_tests.rs 为 `1AFA082458421DD6F6B11B92942CD2282E2FBCA537C7012C0D2530C16276C5BA`。
+- `git diff --check -- src/database_sync.rs src/backup_sync_tests.rs src/ui_feature_host_tests.rs src/record.rs` 退出 0；因相关 Rust 文件含未跟踪文件，该结果仅覆盖 Git 纳入差异检查的内容。脚本 `pwsh -NoProfile -File .\\scripts\\test-webdav-gui.ps1 -ValidateOnly -TimeoutMinutes 30` 退出 0，且脚本明确报告 Cargo 未启动；它只验证 GUI 测试命令与交互会话前置条件。
+- 最新可用的最终快照复验日志中，`cargo check --locked` 与 Data、WebDAV、feature-host 测试都在进入应用代码编译前被 `vswhom-sys` 找不到 `cl.exe` 阻断；日志为 `.shared/final-cargo-test-current.log`、`.shared/verify-data-sync-20261218-023759.log`、`.shared/verify-webdav-20261218-023803.log`、`.shared/verify-feature-host-20261218-023808.log`。随后只读探测以 `BILI_VS_DIR=D:\Microsoft Visual Studio\18\Community` 调用 `msvc-env.cmd`，确认 `cl.exe`、`rc.exe`、`mt.exe`、`fxc.exe` 均可用；脚本仍报告缺少 `vswhere.exe`，但不影响这四个工具的发现。此前命令没有给出有效应用编译或业务测试结果，旧业务通过数不能视为当前快照结果。GUI 测试本轮未运行。
+- 既有 Data 专项 22 passed、1 ignored 与历史 `cargo check` 退出 0 是较早快照证据；旧 WebDAV 专项曾有 3 项失败；历史 GUI 回归有断言失败并以 `STATUS_STACK_BUFFER_OVERRUN` 退出。这些结果均未由本轮复验收敛，仍是验收缺口。
+- 性能审查范围仍为 `.shared/performance-review-close-20261218.md` 所述局部静态分析及历史合成查询测量；没有当前整应用 CPU、RSS、端到端延迟或功耗数据。WebDAV 静态安全复核见 `.logistics/runs/20261217-043108-2b8ba0-master/security-final-review.md`，不代表动态测试通过。
+- **版本：保持 `0.5.1`。** 旧同步决定兼容性修复暂列 PATCH 候选 `0.5.2`；当前 `cargo check --locked`、对应回归和整批最终快照验证未满足，且 UI/GUI 缺口仍在，按 `VERSIONING.md` 不升版。MSVC x64 与 Windows SDK 工具现已可由项目脚本探测；待解除现有 Cargo 冻结后，需在源码冻结状态下串行运行最终 check、Data/WebDAV/feature-host 专项及 WebDAV GUI 回归，保存每条命令的真实退出码和日志，再重新评估版本。
+- 2026-12-18 03:14 起检测到另一会话正在同一工作区运行 `cargo test --locked database::tests::short_search_postings_upgrade_v1_atomically_and_follow_writes -- --exact --nocapture --test-threads=1`（Cargo PID 23788/18176，Rustc PID 11192）。本协调会话未启动或终止该作业，也未将其结果计入本批验收；必须等该作业结束后再做独占串行复验。
+
+## 2026-12-18：授权后的最终快照复验
+
+- 用户已明确解除 Cargo 冻结；应用源码在复验期间保持冻结。复验前置 SHA-256 已记录，关键文件包括 `src/database.rs`=`32860E44F16DF2848E22A2CFC62CB1C915C27059347CD0251F9E27B7C572C293`、`src/database_sync.rs`=`7AEA67E35FE9FFDADDA324436C2582D39743E35D3638D7A4511E9A8669674C6E`、`src/webdav.rs`=`4ECA1A2D6C06CDEB51753A7703BB6A67C45670BD0EF46E678EEF39F182568BA1`、`src/ui_feature_host_tests.rs`=`029DBACA4674216D25725BC78A232C73105E28BCAC00938396849B44AC4B1CA3`、`src/record.rs`=`2292B27445B4DCF63547259C6B3DBC59ECCEF225632DDBCD573A731ED7CF316D`。工作区其他既有修改和未跟踪文件均保留。
+- 串行 `cargo check --locked` 退出 0，日志为 `.shared/revalidation-check-20261218-0315.log`；完成应用编译，仅有既有未使用代码警告。
+- 串行 Data 专项 `cargo test --locked backup_sync_ -- --test-threads=1` 退出 101，日志为 `.shared/revalidation-data-20261218-0316.log`：24 项中 2 passed、21 failed、1 ignored。21 项均在 `src/webdav.rs:246` 因 Windows `PermissionDenied`（OS code 5）失败，不能判为业务通过。
+- 串行 WebDAV 专项 `cargo test --locked webdav_ -- --test-threads=1` 退出 101，日志为 `.shared/revalidation-webdav-20261218-0317.log`：9 项中 3 passed、5 failed、1 ignored；5 项同样在 `src/webdav.rs:246` 因 Windows `PermissionDenied`（OS code 5）失败。
+- 串行 feature-host 专项 `cargo test --locked feature_host::tests:: -- --test-threads=1` 退出 0，日志为 `.shared/revalidation-feature-host-20261218-0318.log`：10 passed、0 failed。
+- 实际 GUI 脚本 `pwsh -NoProfile -File .\\scripts\\test-webdav-gui.ps1 -TimeoutMinutes 30` 退出 1，协调日志为 `.shared/revalidation-gui-20261218-0319.log`，原始证据为 `target/tmp/webdav-gui-test-20261218-032358.log`。`hidden_webdav_controls_draw_input_save_test_and_upload` 断言“应发布可恢复备份清单”失败，随后 Cargo 以 `STATUS_STACK_BUFFER_OVERRUN`（`0xc0000409`）退出；GUI 回归未通过。
+- 性能审查仍限于 `.shared/performance-review-close-20261218.md` 记录的局部静态分析与历史合成查询数据；本轮没有当前整应用 CPU、RSS、端到端延迟或功耗测量。WebDAV 安全静态复核仍见 `.logistics/runs/20261217-043108-2b8ba0-master/security-final-review.md`，不能替代动态回归。
+- **版本：继续保持 `0.5.1`。** 旧同步决定兼容性修复仍只是 `0.5.2` PATCH 候选；虽然 check 与 feature-host 专项通过，但 Data/WebDAV 动态专项和 GUI 回归均失败，不能声称全项目验收通过，也不升版。
+- 本轮复验已在当前共享源码上完成独占串行窗口：隔离 `TEMP/TMP` 后短词 posting 专项 `1 passed、0 failed`，20,000 行历史检索 benchmark `1 passed、0 failed`；真实输出与哈希见 [五项复验摘要](../.shared/repair-validation-20261218/round-result.md)。默认 TEMP 的同一短词专项在夹具目录创建处返回 Windows `PermissionDenied (code 5)`，未修改 ACL。
+- 启动项真实后端测试仍为 `6 passed、1 failed`，失败在创建隔离易失注册表键时 `0x80070005`，未进入产品删除路径；Toast 隔离子进程三项测试 `3 passed`、退出码均为 0，但旧同进程 `0xc0000005` 没有 WER、dump 或调用栈；viewport ignored GUI 测试在无障碍树 hook 处以 `0xc0000409 / STATUS_STACK_BUFFER_OVERRUN` 退出，真实身份断言未执行。
+- **版本保持 `0.5.1`。** 本轮未闭合启动项、viewport、全套 Cargo 或完整用户路径门槛，不升版、不构建发布包、不提交 Git、不创建标签；合成 benchmark 不能作为整应用性能达标证据。
+
+### 2026-12-18 复验失败只读定位补记
+
+- 复用最终快照失败证据：Data 21 项及 WebDAV 5 项均在 `Sandbox::new()` 创建测试临时目录时收到 Windows `PermissionDenied`；GUI 在检查 UI 上传错误消息前先因缺少 `/bili-backup-` 清单 panic，随后进程以 `0xc0000409` 结束。没有 Cargo 重跑或应用源码改动。详细证据边界与只读诊断见 [复验失败定位记录](../.shared/revalidation-diagnosis-20261218.md)。
+- Temp/TMP 指向用户 Local Temp，当前 ACL 显示用户有 FullControl；仍未确证目录创建失败根因，也没有证据区分 GUI 上传失败来自产品业务、fixture 或运行环境。后续隔离 TEMP/TMP 的独立结果仅涵盖数据库短词检索用例和合成基准，未重跑 `backup_sync_` / `webdav_`；不能将其外推为 WebDAV fixture 错误已解决。不能据此宣称 WebDAV 业务缺陷已定位或 GUI 回归通过。
+- 已记录 WebDAV 及 GUI 测试源码哈希，保持 `0.5.1` 与 `0.5.2` PATCH 候选。后续复验仍受用户此前 Cargo 冻结要求约束；只有明确授权后，才可串行诊断实际测试进程 Temp/TMP 与完整 OS 错误，之后重跑 check、Data/WebDAV/feature-host 专项及 GUI 回归，并根据结果重新评估版本。性能范围仍以 `.shared/performance-review-close-20261218.md` 为准，不包含当前整应用资源测量。
+
+## 2026-12-18：隐藏已完成勋章任务进度续验与版本评估
+
+- 本项只读审查确认 `src/medal_panel.rs` 仅在开关开启且 `Progress.done` 为真时隐藏点赞/弹幕任务，观看任务、未完成任务、跨日待获取提示与失败备注仍保留；`src/ui_layout.rs` 新字段以默认 `false` 兼容旧配置，`src/ui.rs` 订阅更新筛选偏好并标记待写入。独立静态审查未发现应用过滤或事件接线缺陷。
+- 修复了 `src/medal_completed_tasks_tests.rs` 的 GUI 断言：原先对整棵无障碍 JSON 搜索“点赞进度/弹幕进度”会误命中设置项文案；现按 root/children 遍历可达节点，并匹配 Label 的精确 aria.value。修正后文件 SHA-256 为 `DF4E52FA07FEB6F1C2361229BD37DEF1327A8D1475E3DD602F58457DDE644C42`。该文件当前未跟踪，审查基于直接读取和哈希，不把普通 `git diff` 空结果当作内容证据。
+- 当前快照 `cargo check --locked` 退出 0，日志为 `.shared/medal-completed-tasks/verification-20261218/continued-cargo-check.log`；有 5 条现有未使用/死代码警告，初始化阶段还报告找不到 `vswhere.exe`，但后续编译成功。应用相关快照 SHA-256：`src/medal_panel.rs`=`4650ABFA170162C904116B02DFC5DAA4AEBB2AE432E10131DEA51902CE7627F8`、`src/ui_layout.rs`=`EF0584005F03E90A16A6974EF124F82C9344DC799CCA62E840AF31E9B17A007D`、`src/ui.rs`=`61E622E89CCFD48934BC67EF6A730E00AFD6D7AD8EC65C10E033202CD723A16A`。
+- 当前快照专项纯逻辑/偏好测试已实际通过：2 passed、0 failed、1 ignored，日志为 `.shared/medal-completed-tasks/verification-20261218/continued-unit-tests.log`；ignored 项是本项真实绘制/点击回归。首次运行 ignored GUI 用例因测试直接替换列表后未清空 SearchCache，测试已补上夹具缓存失效（SHA-256 `D94B59EC412676757018175F78EEE5E3AAC3A479F91ADD00A51C5D9D98170D30`）。随后增加列表顶部复位及滚动到第三条数据行的夹具（SHA-256 `35ED88259985DC5C9ADBC0781ADA3B2CB7B0B98519305E45DFA418A9DD71FBEE`），重跑仍因 GPUI debug a11y 检查 `Duplicate a11y node id: #12486189419619495199` panic，进程以 `3221226505`（`0xC0000409`）退出；日志为 `.shared/medal-completed-tasks/verification-20261218/continued-gui-test-scroll-fixed.log`。开启 `RUST_BACKTRACE=1` 重跑确认相同 ID 冲突，但裁剪后的 Rust 回溯只到 GPUI 的 `A11yNodeBuilder::can_push` 和 `Stateful<Div>::prepaint`，未给出应用元素调用点；日志为 `.shared/medal-completed-tasks/verification-20261218/continued-gui-a11y-backtrace.log`。GUI 证据仍未通过，重复节点具体来源待定位。夹具当前 SHA-256 经复核为 `35ED88259985DC5C9ADBC0781ADA3B2CB7B0B98519305E45DFA418A9DD71FBEE`。当前仍没有 LotteryApp 父层点击→dirty→磁盘 flush→`Preferences::load` 端到端证据。
+- **版本：保持 `0.5.1`。** “新增隐藏已完成点赞和弹幕进度设置”属用户可见新增功能，完整验收后的候选为 MINOR `0.6.0`。目前 GUI 矩阵和父层持久化验证未完成，暂不修改版本号、更新日志首标题或版本示例；补验并冻结交付快照后重新评估。没有构建 Release、打包、提交 Git、创建标签或发布。
+
+## 2026-12-18：待参与红包显示计划参与时间
+
+- 范围：待参与红包存在有效的自动参与计划时，卡片时间显示本机本地时区格式的“计划参与 YYYY-MM-DD HH:MM:SS”；只对仍为 `found`、开奖时间在未来且计划时间尚未到达的记录显示。计划到期、取消、出队、记录结束或刷新参与后不保留陈旧显示。计划时间只存于进程内映射，不进入账本记录、JSON、备份或同步格式。
+- 分类：修复现有待参与卡片缺少已调度时间的用户可见问题，兼容修复，PATCH 候选 `0.5.2`。
+- 独立验证：最终快照 `cargo check --locked` 退出 0（`.shared/lottery-plan-cargo-check.log`）；`cargo test --locked planned_time_mapping_follows_shortening_pop_cancel_and_drop -- --nocapture` 退出 0，1 passed（`.shared/lottery-plan-map-test.log`）；`cargo test --locked refresh_deadlines_skip_static_rows_but_cover_counts_and_visible_timing -- --nocapture` 退出 0，1 passed（`.shared/lottery-plan-display-test.log`）；`cargo test --locked record_json_keeps_the_legacy_field_order_and_omits_empty_info -- --nocapture` 退出 0，1 passed（`.shared/lottery-plan-record-test.log`）；新增展示断言 `cargo test --locked planned_participation_time_is_visible_only_for_actionable_discoveries -- --nocapture` 退出 0，1 passed（`.shared/lottery-plan-visible-label-test.log`），验证计划文案只对可执行的 found 发现显示；`git diff --check -- src/record.rs src/lottery_timing.rs src/lottery_display.rs src/engine.rs` 退出 0。编译包含工作区已有未使用导入和死代码警告，没有本补丁新增错误。
+- 未满足：没有用本次最终源码和实际桌面窗口执行待参与红包卡片的真实显示/更新时间交互路径验证；没有验证完整应用启动、窗口布局或真实参与链路。单元测试与编译不能替代这些界面证据。
+- 版本结论：保持 `0.5.1`，候选 `0.5.2`。根据 `VERSIONING.md`，界面补丁尚未达到版本升级所需的用户路径验证条件，因此不改 Cargo、锁文件、更新日志首标题或版本用法示例。补充实际界面验证后重新评估；未构建 Release、打包或发布。
+
+## 2026-12-18：接手跨会话工作区后的定向修复（保持 0.5.1）
+
+- 范围：只处理当前源码可证实的逻辑、可靠性、安全与资源问题：计划参与时间只对 `red`/`anchor` 生效；旧类型记录不再使同步导出和可选备份包失败；备份包配置导入强制恢复系统浏览器并清空播放器程序路径；恢复确认弹窗复用滚动句柄；房间快照、监控启停或配置保存后收缩批量选择并按可见选择禁用操作；勋章任务指标标签 ID 纳入指标名，修复重复无障碍节点；日志归档容量检查限频到 60 秒并将超限删除批次上限提高到 65536 行；备份回滚错误保留自动回滚错误链；WebDAV GUI 脚本保留原生退出码。
+- 分类：兼容现有配置、账本和同步格式的用户可见缺陷修复及性能/安全修复，PATCH 候选 `0.5.2`。当前保持 `0.5.1`，未修改 `Cargo.toml`、`Cargo.lock`、`CHANGELOG.md` 或 README 当前版本示例。
+- 已验证：`cargo check --locked` 退出 0，仅保留既有 5 项未使用/死代码警告；`app_info::tests` 2/2；记录计划时间回归 1/1；`backup_sync_` 完整专项 24 passed、0 failed、1 ignored，含新增旧类型导出/备份包回归与配置净空断言；`log_db` 容量回收 1/1；`log_archive::tests` 16/16；勋章真实 GUI `hidden_completed_task_progress_draws_and_toggles_in_wall_layouts` 1/1（此前重复无障碍节点导致 `0xc0000409`）；恢复向导 GUI `hidden_restore_wizard_reloads_selected_backup` 1/1；日志详情 GUI 滚轮路径 1/1；WebDAV GUI runner `-DryRun` 通过且未启动 Cargo。命令输出保存在本轮会话的 `target/tmp/verify-*.log`、`target/tmp/storage-debug.log` 与 `target/tmp/log-detail-gui.log`。
+- 性能证据边界：日志容量整理改为低频检查并减少单轮删除批次数，但未执行整应用 CPU、RSS、功耗或前后延迟基准；不能声称已量化降低整机资源占用。安全残余风险仍包括：受控回环 HTTP Basic Auth 明文、WebDAV 远端副本未做应用层加密、用户关闭响应脱敏后可能保存原文、发布包未签名。
+- 未通过/缺口：存储弹窗真实 GUI 用例 `hidden_storage_capacity_units_scroll_and_close_button` 仍退出 101，实绘 MB/KB 和可滚动范围正常，但在正文中心派发滚轮后 `DIALOG_SCROLL.offset()` 仍为 0；未确认是测试输入命中还是产品嵌套滚动问题，不把该路径记为通过。批量房间选择裁剪与恢复弹窗滚动句柄修复没有各自独立的 GUI 交互断言；未运行全量默认测试、WebDAV GUI 实际运行、Release 构建或安装验证。
+- 版本结论：保持 `0.5.1`，`0.5.2` 仅保留为候选；待补齐存储弹窗与批量管理用户路径、在最终共享快照上重跑相关回归后再重评。未构建发布产物、未提交 Git、未创建标签或上传。
+
+## 2026-12-18：验收收尾、版本 0.6.0 与 Windows 安装包交付
+
+- 范围：本批统一验收并合并交付工作区已有改动。新增用户可见功能为工作台直播间批量管理（按当前筛选全选/取消、批量开关开播提醒、确认移除房间并保留历史记录、筛选/状态/配置变化后收缩选择）与勋章墙「隐藏已完成的点赞和弹幕进度」设置（默认关闭、本机保存、兼容旧偏好，保留观看进度、未完成任务、跨日待获取及备注提示）。同时包含兼容性修复：计划参与时间仅对 `red`/`anchor` 生效且只显示于可执行的待参与发现；旧类型记录在同步导出/可选备份包中保留合法类型；备份包导入强制系统浏览器并清空播放器程序路径；恢复确认弹窗复用滚动句柄；备份自动回滚失败保留原始错误与回滚错误链；勋章任务指标无障碍节点 ID 纳入指标名；日志容量检查降频到 60 秒、单轮删除上限提高到 65536 行；WebDAV GUI runner 保留 Cargo 原生退出码。另修复 WebDAV 同步与回环代理测试夹具在 Windows 上 `accept` 继承非阻塞模式导致偶发连接中止的问题，以及勋章计时 GUI 夹具的实绘状态采样。
+- 分类：新增用户可用功能与同批修复合并交付，按最高级别 MINOR，源码由 `0.5.1` 升至 `0.6.0`。`Cargo.toml`、`Cargo.lock`、`CHANGELOG.md` 首个版本标题与 README 当前版本示例已同步为 `0.6.0`，未升级无关依赖。
+- 编译与全量测试：最终源码 `cargo check --locked` 退出 0（5 项既有未使用/死代码警告）；`cargo test --locked --bin bili-lottery-desktop app_info::tests -- --nocapture --test-threads=1` 2 passed、0 failed；最终 `build.cmd` 退出 0，完整默认测试 709 passed、0 failed、20 ignored（日志 `.shared/final-20261218/final-build.log`、`full-test-3.log`）。
+- 真实 GUI 回归：15 项 ignored GUI 用例均已单独执行并通过，包括勋章已完成任务进度、勋章任务详情开关、弹幕候选选择/滚动/取消、勋章 feed hover、勋章计时暂停/恢复/冻结、备份同步 GUI、直播开始时间视口、日志页面最小窗口、日志详情滚轮、恢复向导、存储容量单位/滚动/关闭、工作台可见项与批量选择状态、趋势图切换持久化、房内全部记录（`--features room-records-ui-test`）、WebDAV 控件输入/保存/连接/手动与自动上传（`scripts/test-webdav-gui.ps1` 实际运行 1 passed/0 failed，浅深主题 960x640 字号 18），以及 WebView2 登录隐藏窗口启动。证据位于 `.shared/final-20261218/gui-*.log`、`.shared/final-20261218/gui-webdav.log`、`target/tmp/storage-gui-640.log`、`target/tmp/viewport-gui-batch.log`、`target/tmp/log-detail-gui.log` 与 `target/tmp/verify-*.log`。此前记录中存储 GUI 滚动失败的结论已由后续 960x640/字号 18 实跑通过更新，不再作为未通过项。
+- Release 与打包：最终 `build.cmd` 完成全量测试、Release 构建和 `verify-admin-manifest.cmd` 清单校验（退出 0，嵌入 `requireAdministrator` 与 `PerMonitorV2`）；`dist\bili-lottery-desktop.exe` 文件/产品版本均为 `0.6.0.0`，SHA-256 为 `E935E5BB341D9B6735556762FBA890B5136652ECF68C977439F502FD4C252057`。`package.cmd -SkipBuild` 退出 0，生成最终 `bili-lottery-desktop-0.6.0-windows-x64-portable.zip`（SHA-256 `a5cef705bf8593c3c9587e024be6b009b2c90e429084b59045936c1483828e8a`）与 `bili-lottery-desktop-0.6.0-windows-x64-setup.exe`（SHA-256 `76c4280339291aabe6d5e8ea46d504542ff542898c1f3431ffaffe4cb188ada9`），`SHA256SUMS.txt` 与实算一致；ZIP 仅含 EXE 与使用说明，包内 EXE 哈希与 `dist` 一致。`-SkipBuild` 复用的是此前同一最终源码刚由 `build.cmd` 生成的 Release EXE，不是旧版本改名。
+- 安装权限与隔离验证：按用户要求将 `packaging/windows.iss` 的 `PrivilegesRequired` 由 `lowest` 改为 `admin`，同步更新安装说明与打包文档。非管理员静默运行安装包在当前会话会因 Inno Setup 6.7.4 创建 HKCU 卸载键/临时目录被拒（错误 5；最小 Inno Setup 探针与旧 0.3.0 安装包同样复现）而失败，属于当前环境限制；UAC 提升后管理员安装成功（`.shared/final-20261218/installer-test/install-final.log` 记录 `User privileges: Administrative`、`Administrative install mode: Yes`、写入 HKLM 卸载项），隔离目录安装文件齐全且版本为 `0.6.0.0`。以隔离 `LOCALAPPDATA` 启动安装后的 EXE，进程保持运行并创建窗口「B站直播抽奖助手」，隔离数据目录生成 `BiliLotteryRust\logs.db`；管理员卸载退出 0（`uninstall-final.log`），安装目录与 HKLM 卸载项被清理，隔离数据目录保留。强制 `RunAsInvoker` 非管理员兼容启动时出现托盘图标注册拒绝访问提示，正常管理员启动路径不受影响。
+- 发布状态与边界：完成源码 MINOR 升版、最终 Release、便携 ZIP、管理员安装包、SHA-256 清单和隔离安装/启动/卸载验证。未提交 Git、未创建标签、未上传发布；未执行真实账号业务请求，未做整应用 CPU/RSS/功耗基准。发布包仍未签名；已记录残余风险仍包括受控回环 HTTP Basic Auth 明文、WebDAV 远端副本未做应用层加密、用户关闭响应脱敏后可能保存原文。
+
+## 2026-12-18：GitHub Actions 自动打包与发行版工作流
+
+- 范围：新增 `.github/workflows/release.yml`，推送到 `main` 或手动触发时在 `windows-latest` 上安装 Rust MSVC 工具链与 Inno Setup，解析 `Cargo.toml` 的 `[package].version`，运行 `package.cmd` 完成测试、Release 构建、清单校验与打包，再创建或更新 `v<版本>` GitHub Release，上传安装版、便携 ZIP 与 SHA-256 校验文件，发布说明取自 `CHANGELOG.md` 对应版本段落。同步在 `docs/guides/packaging.md` 与 `VERSIONING.md` 记录自动发布入口。属于开发工具与 CI 变更，不改变应用行为或发布产物内容。
+- 分类：不升版，保持 `0.6.0`；未修改 `Cargo.toml`、`Cargo.lock`、`CHANGELOG.md` 或源码。
+- 已验证：本地 `pwsh` 对工作流中全部 5 个 `run` 块做语法解析均通过；`Cargo.toml` 版本解析得到 `0.6.0`，`CHANGELOG.md` 版本段落提取成功，`release-notes.md` 模板生成内容正确。未在 GitHub 托管运行器上实际执行该工作流，Windows 运行器上的 Inno Setup 安装、测试与发布创建行为尚未实测。
+- 交付边界：工作区中 `packaging/`、`package.cmd`、`build.cmd`、`msvc-env.cmd` 等仍为未跟踪或已修改状态，需随本次改动一并提交并推送到 GitHub 后工作流才能运行；未执行 Git 提交、打标签或发布。安装包仍未签名，CI 不包含人工安装/启动验证。
+
+## 2026-12-18：日志中心界面与其他页面风格统一
+
+- 范围：仅调整 `src/ui_log_center.rs` 的日志中心界面：`运行动态 / 历史日志` 分段切换改为与其他页面一致的分段切换器（`p_1`、`gap_1`、`rounded_lg`、描边容器、选中项主题强调色、按钮 `rounded_md`）；筛选卡片内边距统一为 `p_3`；`上次运行` 开关改为与「只看中奖」「即将开奖优先」一致的 ghost 切换按钮。不改变筛选、查询、分页、导出或清理逻辑。
+- 分类：兼容现有操作的界面一致性修正，PATCH，由 `0.6.0` 升至 `0.6.1`；`Cargo.toml`、`Cargo.lock`、`CHANGELOG.md` 首个版本标题与 README 当前版本示例同步为 `0.6.1`，未升级依赖。
+- 编译与回归：最终源码 `cargo check --locked` 退出 0（5 项既有未使用/死代码警告），日志 `.shared/logcenter-ui-check.log`；`cargo test --locked ui::view::log_center::tests` 9 passed、0 failed、2 ignored，日志 `.shared/logcenter-ui-unit-tests.log`；隐藏窗口 GUI 用例 `hidden_log_pages_render_at_minimum_window_size` 1 passed（960x640、字号 18、浅深主题，含日志归档查询与行选择），日志 `.shared/logcenter-ui-gui-test.log`；`hidden_lottery_network_history_search_and_detail_at_minimum_viewport` 1 passed（960x640、字号 18、浅深主题，含搜索、异步详情、复制、滚轮与 Esc），日志 `.shared/logcenter-ui-gui-test2.log`。
+- 说明与边界：测试期间其他并发会话正在修改 `src/ui_view.rs` 等文件，本次修改的 `src/ui_log_center.rs` 保持独立；没有运行全量默认测试、Release 构建、打包或发布，也未直接启动受保护的桌面程序截图；界面外观一致性依据代码样式对照与上述真实绘制/输入测试确认。
+
+## 2026-12-18：直播间列表标题与开播时间分列
+
+- 范围：仅调整 `src/ui_view.rs` 中工作台直播间列表与表头：移除窄宽度/大字号下把标题和开播时间叠进同一单元格的堆叠分支，始终显示「主播 / 房间号」「直播间标题」「开播时间」「直播状态」「连接」「操作」六列；列宽按当前字号 rem 自适应压缩（可用宽度不足 48rem 时使用紧凑列宽并隐藏工具栏文字标签），标题列使用正文色单行截断，表头与数据行对齐，批量管理的勾选框列与表头对齐。`src/ui_live_time_tests.rs` 同步更新真实绘制断言与测试钩子；不改变筛选、分组、批量管理、开播时间数据来源与保存逻辑。
+- 分类：兼容现有操作的小范围界面纠错/优化，PATCH，由 `0.6.1` 升至 `0.6.2`；`Cargo.toml`、`Cargo.lock` 本包版本、`CHANGELOG.md` 首个版本标题与 README 当前版本示例同步为 `0.6.2`，未升级依赖。并发会话已在本轮期间完成其 0.6.1 日志中心改动，本记录只评估本项列布局改动。
+- 验证（最终代码）：`cargo check --locked` 退出 0（5 项既有未使用/死代码警告），日志 `.shared/room-columns-final-check.log`；`cargo test --locked app_info::tests -- --nocapture --test-threads=1` 2 passed、0 failed，日志 `.shared/room-columns-app-info.log`；`cargo test --locked ui::view::room_column_tests -- --nocapture` 1 passed、0 failed，日志 `.shared/room-columns-final-unit.log`；隐藏窗口 GUI 回归 `ui::view::live_time_tests::hidden_live_time_real_viewport_draw_scroll_refresh_expand_and_close` 1 passed（浅深主题 × 960×640/字号 18 与 1700×900 折叠侧栏，共 4 组；断言 5 列不重叠、开播时间与表头对齐且独立于标题列、滚轮、刷新、全屏/Esc），日志 `.shared/room-columns-final-gui.log`。
+- 预览验证：用本次源码构建 debug EXE 并以隔离 `LOCALAPPDATA` 启动 `--preview`（1200×820 逻辑窗口），实际截图确认「主播 / 房间号」「直播间标题」「开播时间」「直播状态」「连接」「操作」各自成列且对齐，截图存档 `docs/room-columns/room-list-columns-preview.png`；预览进程已关闭。
+- 发布状态：未运行全量默认测试、Release 构建、打包或发布，未提交 Git 或创建标签；测试期间其他并发会话正在修改工作区文件，本记录只对应上述列布局改动。
+
+## 2026-12-18：自动发布脚本中文路径编码修复
+
+- 范围：仅为 packaging/package.ps1 恢复 UTF-8 BOM；package.cmd 使用 Windows PowerShell 5.1，原无 BOM 的 UTF-8 脚本会按运行器 ANSI 编码读取，使“使用说明.txt”路径乱码。远端运行 50308869825 已完成默认测试、Release 编译和清单校验，在 Copy-Item 使用说明处失败。
+- 验证：Windows PowerShell 5.1 在 .build-temp/packaging-encoding-20261218 隔离目录运行 package.ps1 -SkipBuild -PortableOnly 及完整安装包打包均退出 0；ZIP 含 EXE 和正确中文名称的使用说明，两种包 SHA-256 与清单一致。复用既有 0.6.0 EXE 仅用于脚本验证，不视为当前应用代码已重新编译或发布。未安装该测试包。
+- 版本：纯脚本编码兼容修复，保持工作区应用版本，未修改 Cargo、锁文件或更新日志；远端仅有已提交的 0.1.0 源码，自动发布仍以该版本为准。遵照用户要求只提交相关脚本，不提交此本地记录及其他应用改动。远端修复后全流程结果待核验。
+
+## 2026-12-18：勋章墙顶部紧凑布局与调试构建栈溢出修复
+
+- 范围：仅调整勋章墙界面与对应实绘测试（`src/medal_panel.rs`、`src/medal_selection.rs`、`src/ui_render_tests.rs`）。顶部卡片改为紧凑多行：账号统计与已开启的自动任务状态合并，常用操作按钮同行；移除单独占一行的「弹幕与选项」折叠入口，任务弹幕输入与手动任务范围同排并自适应换行，自动任务设置改为标签与复选框同行，本轮执行标签与统计胶囊同行；内外边距由 12/8 收紧至 8/4，移除多层分隔线占位，筛选卡片同步收紧。业务事件、禁用条件、tooltip、任务范围与弹幕预览确认逻辑保持不变。
+- 崩溃修复：用户反馈调试程序点击勋章墙闪退。事件日志显示异常 `0xc000041d`（崩溃转储位于系统 CrashDumps），以隔离 `LOCALAPPDATA` 启动 `--preview` 并实际点击勋章墙稳定复现，stderr 报 `thread 'main' has overflowed its stack`。临时追踪点定位到 `wall_header` 内构造任务范围按钮时主线程栈耗尽；将顶部卡片拆分为 `wall_summary`、`wall_actions`、`wall_task_row`、`wall_auto`、`wall_stats`、`wall_status`、`wall_filter_card`、`wall_empty` 等小函数并改用分段构建，降低单帧调用栈占用。修复后同一点击路径不再闪退，`RUST_MIN_STACK=1048576` 下实绘测试也通过。
+- 分类：兼容现有操作的界面优化与用户可见闪退修复，PATCH，由 `0.6.2` 升至 `0.6.3`；`Cargo.toml`、`Cargo.lock` 本包版本、`CHANGELOG.md` 首个版本标题与 `README.md` 当前版本示例同步为 `0.6.3`，未升级依赖。
+- 编译与版本一致性（最终源码）：`cargo check --locked` 退出 0（5 项既有未使用/死代码警告），日志 `.shared/medal-compact-20261218/version-check.log`；`cargo build --locked` 退出 0（调试程序更新为 0.6.3），日志 `final-build.log`；`cargo test --locked app_info::tests -- --nocapture --test-threads=1` 2 passed、0 failed，日志 `version-app-info.log`；`cargo metadata --no-deps --format-version 1 --offline` 返回 `0.6.3`，`CHANGELOG.md` 首个版本标题与 README 示例均已核对；相关文件 `git diff --check` 退出 0。
+- 真实 GPUI 回归：`hidden_medal_task_details_toggle -- --ignored --nocapture --test-threads=1` 在最终源码上 1 passed、0 failed，覆盖浅深主题 × 卡片 960×640/字 18、列表 960×640/字 18、列表 1510×1000/字 14 共 6 组，包含实际鼠标切换、偏好事件、切页保持、页尾滚达及新增的宽屏「手动任务范围与任务弹幕同排」「自动任务设置标签与开关同排」实绘断言，日志 `final-render.log`；`RUST_MIN_STACK=1048576` 下同一用例通过，日志 `render-stack1m.log`。另三项真实绘制回归 `hidden_medal_feed_hover_switches_same_line`、`hidden_completed_task_progress_draws_and_toggles_in_wall_layouts`、`hidden_danmaku_candidates_select_scroll_and_cancel` 各 1 passed、0 failed，日志 `render-feed.log`、`render-completed.log`、`render-danmaku.log`。单元测试 `medal_selection` 11 passed/1 ignored、`medal_panel::tests` 20 passed、`medal::tests` 8 passed，日志 `unit-selection.log`、`unit-panel.log`、`unit-medal.log`。
+- 预览验证：用最终源码构建的 0.6.3 调试 EXE，以隔离 `LOCALAPPDATA` 与内存预览数据启动 `--preview`，通过无障碍点击进入勋章墙并切换浅深主题，进程保持存活响应，无网络或真实账号业务请求。最终浅色截图 `preview-light-v0.6.3.png`（侧栏显示 `v0.6.3`，顶部操作区紧凑、范围与弹幕同排、自动设置同行）；修复后另存 `preview-light.png`、`preview-dark.png` 供深浅主题对照，均位于 `.shared/medal-compact-20261218/`。预览进程已关闭。
+- 未验证/边界：未运行全量默认测试、Release 构建、安装包打包或安装行为验证；预览模式禁用真实点赞、查询任务和弹幕发送，真实账号任务执行路径不在本次验证范围。工作区原有大量未提交改动未纳入本次记录或宣称验收。
+- 发布状态：仅源码与调试构建验证，未构建或发布新的 Release EXE/安装包，未提交 Git、创建标签或上传。

@@ -1,9 +1,10 @@
 //! 将账本记录转换为界面分组、计数和文案的纯展示逻辑。
 //!
 //! 调用方传入时间；展示层不写账本，也不会因经过开奖时间就推断中奖或未中奖。
-//! 只为当前页面构建拥有数据的行，同时返回下一次确实需要刷新显示的时间边界。
+//! 内存列表只为当前页构建展示行。数据库分页返回的行单独计时，分组计数和可见文案各自决定刷新时间。
 use crate::ledger::Record;
 use crate::lottery_info::battery_value;
+use crate::model::host_name;
 use std::{collections::HashSet, fmt::Write, rc::Rc};
 
 /// 计数覆盖全部去重记录，每个文本列表最多包含 limit 行；仅供测试兼容旧文本接口。
@@ -28,7 +29,7 @@ pub struct RecordRow {
 }
 
 impl RecordRow {
-    /// 账号只参与内部去重，不出现在记录或剪贴板文本中。
+    /// 复制文本保留抽奖编号、原始状态码和完整说明。记录中的账号和房间编号不单独拼入文本。
     pub fn display_line(&self) -> String {
         let row = &self.record;
         let mut line = format!(
@@ -50,20 +51,24 @@ impl RecordRow {
         line
     }
 
-    /// 列表和卡片只展示有值的来源和条件，编号仍在详情和复制文本里。
+    /// 主播名缺失时显示“未知主播”，发包人、参与条件和天选的额外参与方式有值才追加。
+    /// 抽奖编号留在详情和复制文本中。
     pub fn summary(&self) -> String {
         let info = &self.record.info;
-        let mut line = format!("主播 {}", host_name(info.host.trim()));
+        let mut line = crate::model::host_label(&info.host);
         if self.record.kind == "red" && !info.sender.trim().is_empty() {
             let _ = write!(line, " · 发包人 {}", info.sender.trim());
         }
         if !info.requirement.trim().is_empty() {
             let _ = write!(line, " · 条件 {}", info.requirement.trim());
         }
+        if self.record.kind == "anchor" && !info.method.trim().is_empty() {
+            let _ = write!(line, " · 方式 {}", info.method.trim());
+        }
         line
     }
 
-    /// 总价始终标明属于奖池。本人所得只从已确认的中奖说明展示。
+    /// 只汇总红包奖池。明确的零价也要显示，未知价格则省略。本人所得由中奖说明单独展示。
     pub fn prize_summary(&self) -> Option<String> {
         let info = &self.record.info;
         if self.record.kind != "red" {
@@ -132,13 +137,17 @@ impl RecordRow {
         } else if !info.awards.is_empty() {
             fields.push(("奖品数量", info.awards.clone()));
         }
-        fields.push(("主播", info.host.clone()));
+        fields.push(("主播", host_name(&info.host).to_owned()));
         fields.push(("开奖时间", local_time(self.record.end).unwrap_or_default()));
         fields.push(("参与条件", info.requirement.clone()));
+        // 旧记录没有参与方式，显示时省略该行，不用“未记录”占位。
+        if !info.method.trim().is_empty() {
+            fields.push(("参与方式", info.method.clone()));
+        }
         fields
     }
 
-    /// 浮层和详情窗口共用快照，使用绝对开奖时间，避免悬停期间倒计时停住。
+    /// 详情窗口使用记录快照，显示绝对开奖时间。
     pub fn detail_fields(&self) -> Vec<(&'static str, String)> {
         let mut fields = self.extra_fields();
         fields.insert(0, ("抽奖编号", self.record.id.to_string()));
@@ -157,16 +166,12 @@ impl RecordRow {
     }
 }
 
-fn host_name(host: &str) -> &str {
-    if host.trim().is_empty() { "未知主播" } else { host }
-}
-
 fn terminal(row: &Record) -> bool {
-    matches!(row.status.as_str(), "win" | "lose" | "result_unknown" | "ended")
+    row.terminal()
 }
 
 pub(crate) fn ended(row: &Record, now: u64) -> bool {
-    terminal(row) || (row.end > 0 && row.end <= now) || (row.awaiting_result() && row.end == 0)
+    row.ended(now)
 }
 
 fn local_time(unix_seconds: u64) -> Option<String> {
@@ -177,7 +182,7 @@ fn local_time(unix_seconds: u64) -> Option<String> {
     if unix_seconds == 0 {
         return None;
     }
-    // FILETIME 使用从 1601 年起的 100ns 计数。异常时间戳不应导致渲染溢出。
+    // 从 Unix 秒换算为自 1601 年起的百纳秒数。加纪元差或换算单位溢出时，按时间未知处理。
     let ticks = unix_seconds
         .checked_add(11_644_473_600)?
         .checked_mul(10_000_000)?;
@@ -214,7 +219,42 @@ fn monitor_only(row: &Record) -> bool {
     row.status == "skipped" && row.detail == crate::ledger::MONITOR_ONLY
 }
 
-/// 计数覆盖全部去重记录，每个展示列表最多包含 limit 行。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordGroup {
+    Pending(PendingFilter),
+    Active,
+    Ended,
+}
+
+/// 记录页分组及待参与筛选的唯一规则；界面分组与通知点击都从这里判断。
+pub(crate) fn record_group(row: &Record, now: u64) -> Option<RecordGroup> {
+    if ended(row, now) {
+        Some(RecordGroup::Ended)
+    } else if row.awaiting_result() {
+        Some(RecordGroup::Active)
+    } else if matches!(row.status.as_str(), "found" | "skipped" | "rejected") {
+        let filter = if matches!(row.status.as_str(), "skipped" | "rejected") && !monitor_only(row) {
+            PendingFilter::Skipped
+        } else {
+            PendingFilter::Unjoined
+        };
+        Some(RecordGroup::Pending(filter))
+    } else {
+        None
+    }
+}
+
+/// 通知点击时的目标页与该记录实际出现的分组一致；未能归入三个状态页时使用全部记录。
+pub(crate) fn record_destination(row: &Record, now: u64) -> RecordPage {
+    match record_group(row, now) {
+        Some(RecordGroup::Pending(filter)) => RecordPage::Pending(filter),
+        Some(RecordGroup::Active) => RecordPage::Active,
+        Some(RecordGroup::Ended) => RecordPage::Ended,
+        None => RecordPage::History,
+    }
+}
+
+/// 分组计数覆盖传入的整个工作集，显示上限只限制构建的行数。界面另把移出工作集的记录计入历史和已结束。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecordPanels {
     pub pending: Vec<Rc<RecordRow>>,
@@ -285,13 +325,15 @@ pub fn page_panels(
     RecordSnapshot::new(0, rows.to_vec()).panels(now, limit, page)
 }
 
-/// 每个账本版本只做一次稳定排序和去重，倒计时仅更新分组和文案。
+/// 在内存列表中复用同一账本版本的排序结果。跨过开奖时刻只需重新分组和计算时间文案。
 pub struct RecordSnapshot {
     pub revision: u64,
     rows: Vec<Record>,
 }
 
 impl RecordSnapshot {
+    // 先稳定地按更新时间倒序排列，再按账号、房间、类别和抽奖编号保留首项。
+    // 同一身份有多条同秒更新时，输入中靠前的记录优先，不能按状态猜测哪条更新。
     pub fn new(revision: u64, mut rows: Vec<Record>) -> Self {
         rows.sort_by_key(|row| std::cmp::Reverse(row.updated));
         let mut seen = HashSet::with_capacity(rows.len());
@@ -299,12 +341,18 @@ impl RecordSnapshot {
         Self { revision, rows }
     }
 
+    /// 先保留每场最新状态，再稳定排序，同一开奖时刻仍按更新时间倒序。
+    pub fn soon_first(&mut self) {
+        self.rows.sort_by_key(|r| (r.end == 0, r.end));
+    }
+
     pub fn panels(&self, now: u64, limit: usize, page: RecordPage) -> (RecordPanels, Option<u64>) {
         ordered_panels(&self.rows, now, limit, page)
     }
 }
 
-/// SQLite 已按更新时间和序号排序，并通过唯一索引保证身份不重复。
+/// 沿用输入顺序，要求调用方保证身份唯一。构建列表时由快照预先排序，只计数时可直接传账本工作集。
+/// 返回的刷新时间取所有分组变动和当前页计时更新中最早的一项，没有时间驱动的变化时返回空值。
 pub fn ordered_panels(rows: &[Record], now: u64, limit: usize, page: RecordPage) -> (RecordPanels, Option<u64>) {
     let mut result = RecordPanels::default();
     let mut next_refresh = None;
@@ -317,35 +365,45 @@ pub fn ordered_panels(rows: &[Record], now: u64, limit: usize, page: RecordPage)
     for row in rows {
         let terminal = terminal(row);
         result.history_count += 1;
-        // 先按开奖时刻归档。参与待确认可能已提交，不能算作尚未参与。
-        let group = if ended(row, now) {
-            result.ended_count += 1;
-            Some((RecordPage::Ended, &mut result.ended))
-        } else if row.awaiting_result() {
-            result.active_count += 1;
-            Some((RecordPage::Active, &mut result.active))
-        } else if matches!(row.status.as_str(), "found" | "skipped" | "rejected") {
-            result.pending_count += 1;
-            let filter = if matches!(row.status.as_str(), "skipped" | "rejected") && !monitor_only(row) {
-                result.skipped_count += 1;
-                PendingFilter::Skipped
-            } else {
-                PendingFilter::Unjoined
-            };
-            Some((RecordPage::Pending(filter), &mut result.pending))
-        } else {
-            None
+        // 先按账本规则归入“已结束”，包括缺少开奖时间的待确认记录和过期的发现提示。
+        // 仍未开奖的待确认记录可能已经提交，和已参与记录一起计入“正在参与”。
+        let group = match record_group(row, now) {
+            Some(RecordGroup::Ended) => {
+                result.ended_count += 1;
+                Some((RecordPage::Ended, &mut result.ended))
+            }
+            Some(RecordGroup::Active) => {
+                result.active_count += 1;
+                Some((RecordPage::Active, &mut result.active))
+            }
+            Some(RecordGroup::Pending(filter)) => {
+                result.pending_count += 1;
+                // “仅监控”归到未参与。其余跳过和被拒绝的记录归到已跳过，便于集中查看原因。
+                if filter == PendingFilter::Skipped { result.skipped_count += 1; }
+                Some((RecordPage::Pending(filter), &mut result.pending))
+            }
+            None => None,
         };
-        // 即使当前页不显示记录，未来的开奖时刻也会改变全局分组计数。
+        // 屏幕外的记录也会改变分组计数。无开奖时间的发现提示另按自己的保留期限安排刷新。
         if row.end > now && !terminal {
             next_refresh = Some(next_refresh.map_or(row.end, |old: u64| old.min(row.end)));
+        }
+        if planned_due(row, now).is_some() && matches!(group, Some((RecordPage::Pending(_), _))) {
+            // Recheck once per second while a plan is pending. The scheduler can shorten or
+            // cancel a plan without changing records_revision, so waiting only until the old due
+            // second would leave a cached GUI snapshot with stale timing text.
+            let refresh = now.saturating_add(1);
+            next_refresh = Some(next_refresh.map_or(refresh, |old| old.min(refresh)));
+        }
+        if let Some(deadline) = row.hint_archive_at().filter(|&deadline| deadline > now) {
+            next_refresh = Some(next_refresh.map_or(deadline, |old| old.min(deadline)));
         }
         // 先过滤再应用显示上限，避免较早的跳过记录被其他状态挤出页面。
         let group = group.filter(|(target, rows)| show(*target) && rows.len() < limit);
         let history_row = show(RecordPage::History) && result.history.len() < limit;
         if history_row || group.is_some() {
-            // 可见倒计时或已过秒数每秒更新；超期和终态文案保持稳定，无需逐秒重建。
-            if row.end != 0 && !terminal && !row.result_expired(now) {
+            // 仅等待结果的可见记录需要逐秒更新。未参与记录只在上面的分组边界刷新。
+            if ticking(row, now) {
                 let boundary = now.saturating_add(1);
                 next_refresh = Some(next_refresh.map_or(boundary, |old| old.min(boundary)));
             }
@@ -363,6 +421,10 @@ pub fn ordered_panels(rows: &[Record], now: u64, limit: usize, page: RecordPage)
 
 /// 中文标签解释原始状态，时间文案独立计算；未知状态不宣称已经参与。
 pub(crate) fn record_row(row: &Record, now: u64) -> RecordRow {
+    owned_row(row.clone(), now)
+}
+
+fn owned_row(row: Record, now: u64) -> RecordRow {
     let kind = match row.kind.as_str() {
         "anchor" => "天选",
         "red" => "红包",
@@ -377,34 +439,90 @@ pub(crate) fn record_row(row: &Record, now: u64) -> RecordRow {
         "result_unknown" => "结果未知",
         "ended" => "已结束",
         "found" => "已发现（未参与）",
-        "skipped" if monitor_only(row) => "未参与（仅监控）",
+        "skipped" if monitor_only(&row) => "未参与（仅监控）",
         "skipped" => "已跳过（未参与）",
         _ => "未知状态（未确认参与）",
     };
-    let terminal = terminal(row);
-    let pending = row.awaiting_result();
-    let timing = if row.end == 0 {
-        "开奖时间未知".to_string()
-    } else if row.result_expired(now) || row.status == "result_unknown" {
-        "已停止补查 · 结果未知".to_string()
-    } else if pending && row.end <= now {
-        format!("开奖后等待补查（已过 {}）", crate::duration_format::format_seconds(now - row.end))
-    } else if terminal {
-        "已结束".to_string()
-    } else if row.end <= now {
-        format!("已过开奖时间 {}", crate::duration_format::format_seconds(now - row.end))
-    } else {
-        format!("剩余 {}", crate::duration_format::format_seconds(row.end - now))
-    };
     RecordRow {
-        record: row.clone(),
+        timing: timing(&row, now),
         kind_label: kind.to_string(),
         status_label: status,
-        timing,
+        record: row,
     }
 }
 
-/// 只解析文本开头的房间字段，避免从奖品或说明中误取形似房间号的文本。
+// 开奖前显示剩余时间，开奖后显示已等待时长。两者都要逐秒更新，直到补查截止或记录结案。
+fn ticking(row: &Record, now: u64) -> bool {
+    row.awaiting_result() && !row.result_expired(now)
+}
+
+fn timing(row: &Record, now: u64) -> String {
+    if row.end == 0 {
+        "开奖时间未知".to_string()
+    } else if row.result_expired(now) || row.status == "result_unknown" {
+        "已停止补查 · 结果未知".to_string()
+    } else if terminal(row) {
+        "已结束".to_string()
+    } else if let Some(due) = planned_due(row, now) {
+        local_time(due)
+            .map_or_else(|| "待参与".into(), |time| format!("计划参与 {time}"))
+    } else if !row.awaiting_result() {
+        local_time(row.end).map_or_else(|| "开奖时间未知".into(), |time| format!("开奖 {time}"))
+    } else if row.end <= now {
+        format!("开奖后等待补查（已过 {}）", crate::duration_format::format_seconds(now - row.end))
+    } else {
+        format!("剩余 {}", crate::duration_format::format_seconds(row.end - now))
+    }
+}
+
+/// Planned participation is user-visible only while the record is still an actionable discovery.
+/// Skipped/rejected/terminal rows may retain an old in-memory key briefly during cleanup, but
+/// must never claim that a future participation is still scheduled.
+fn planned_due(row: &Record, now: u64) -> Option<u64> {
+    (row.status == "found" && row.end > now)
+        .then(|| row.planned_time())
+        .flatten()
+        .filter(|&due| due > now)
+}
+
+/// 历史和已结束页由数据库筛选，按更新时间倒序、同秒按序号升序分页。
+/// 每次装入新页都重建计时行下标，逐秒刷新时保持原有顺序，无需重新查询整页。
+#[derive(Default)]
+pub(crate) struct HistoryClock(Vec<usize>);
+
+impl HistoryClock {
+    pub fn load(&mut self, rows: Vec<Record>, now: u64) -> Vec<Rc<RecordRow>> {
+        self.0.clear();
+        rows.into_iter().enumerate().map(|(index, row)| {
+            if ticking(&row, now) { self.0.push(index); }
+            Rc::new(owned_row(row, now))
+        }).collect()
+    }
+
+    // 先写入截止秒的最终文案，再移除对应下标。只在文案变化时按需复制共享行，静态行可一直复用。
+    pub fn tick(&mut self, rows: &mut [Rc<RecordRow>], now: u64) -> bool {
+        let mut changed = false;
+        self.0.retain(|&index| {
+            let Some(entry) = rows.get_mut(index) else { return false; };
+            let text = timing(&entry.record, now);
+            if entry.timing != text {
+                Rc::make_mut(entry).timing = text;
+                changed = true;
+            }
+            ticking(&entry.record, now)
+        });
+        changed
+    }
+
+    pub fn schedule(&self, next: &mut Option<u64>, now: u64) {
+        if !self.0.is_empty() {
+            let tick = now.saturating_add(1);
+            *next = Some(next.unwrap_or(tick).min(tick));
+        }
+    }
+}
+
+/// 测试用的旧格式解析器只接受行首房间字段。当前复制文本以类型开头，奖品或说明里的房间号不能用于跳转。
 #[cfg(test)]
 pub fn room_from_line(line: &str) -> Option<u64> {
     let rest = line.strip_prefix("房间 ")?;
@@ -436,6 +554,55 @@ mod tests {
             updated,
             info: Default::default(),
         }
+    }
+
+    #[test]
+    fn soon_first_deduplicates_before_sort_and_limits_after_sort() {
+        let mut snap = RecordSnapshot::new(1, vec![record("found", 105, 1, 1), record("found", 300, 4, 1),
+            record("found", 120, 2, 2), record("found", 120, 3, 3), record("found", 0, 7, 4)]);
+        snap.soon_first();
+        assert_eq!(snap.rows.iter().map(|r| r.id).collect::<Vec<_>>(), [3,2,1,4]);
+        let (panels, _) = snap.panels(100, 1, RecordPage::Pending(PendingFilter::All));
+        assert_eq!(panels.pending[0].record.id, 3);
+    }
+
+    #[test]
+    fn unjoined_rows_only_refresh_counts_at_draw_time() {
+        for status in ["rejected", "found", "skipped"] {
+            let rows = [record(status, 200, 1, 1)];
+            let (before, next) = page_panels(&rows, 100, 10, RecordPage::Pending(PendingFilter::All));
+            assert_eq!(next, Some(200));
+            let (after, next) = page_panels(&rows, 200, 10, RecordPage::Ended);
+            assert_eq!(next, None);
+            assert_eq!(after.ended[0], before.pending[0]);
+            assert_eq!(after.ended[0].draw_label(), format!("开奖 {}", local_time(200).unwrap()));
+            assert_eq!(after.ended[0].record, rows[0]);
+            let mut clock = HistoryClock::default();
+            let mut page = clock.load(rows.to_vec(), 100);
+            assert!(clock.0.is_empty());
+            assert!(!clock.tick(&mut page, 626));
+            assert_eq!(page, after.ended);
+        }
+    }
+
+    // 静态行即使内容相等也可能被重复构建，因此检查共享指针是否保持不变，并验证最后一行何时停止计时。
+    #[test]
+    fn history_clock_keeps_static_rows_and_expires_the_last_countdown() {
+        let mut clock = HistoryClock::default();
+        let mut rows: Vec<_> = (1..300).map(|i| record("win", 1, i, i)).collect();
+        rows.push(record("joined", 130, 300, 300));
+        let mut page = clock.load(rows, 100);
+        let original = page.clone();
+        for now in 101..=160 {
+            assert!(clock.tick(&mut page, now));
+            assert_eq!(clock.0, [299]);
+            assert!(page[..299].iter().zip(&original).all(|(a,b)| Rc::ptr_eq(a,b)));
+        }
+        assert!(page[299].timing.contains("等待补查"));
+        assert!(clock.tick(&mut page, 130 + crate::ledger::RESULT_RECOVERY_SECONDS));
+        assert!(page[299].timing.contains("已停止补查"));
+        assert!(clock.0.is_empty());
+        assert!(clock.load(vec![], 200).is_empty());
     }
 
     #[test]
@@ -497,7 +664,7 @@ mod tests {
                         && panels.active.is_empty()
                         && panels.ended.is_empty()
                 );
-                assert_eq!(deadline, Some(if limit == 0 { 150 } else { 101 }));
+                assert_eq!(deadline, Some(150));
             }
         }
         let (counts, deadline) = page_panels(&rows, 100, 10, RecordPage::Counts);
@@ -517,6 +684,47 @@ mod tests {
         assert_eq!(result.pending[0].status_label, "未参与（仅监控）");
         assert_eq!(result.ended[1].status_label, "已跳过（未参与）");
         assert_eq!(record_panels(&rows, 200, 10).ended_count, 6);
+    }
+
+    #[test]
+    fn notice_destinations_match_grouping_filters_and_time_boundaries() {
+        use RecordPage::*;
+        let cases = [
+            ("found", 200, 1, 100, Pending(PendingFilter::Unjoined)),
+            ("skipped", 200, 1, 100, Pending(PendingFilter::Skipped)),
+            ("rejected", 200, 1, 100, Pending(PendingFilter::Skipped)),
+            ("joined", 200, 1, 100, Active),
+            ("uncertain", 200, 1, 100, Active),
+            ("win", 500, 1, 100, Ended),
+            ("lose", 500, 1, 100, Ended),
+            ("ended", 500, 1, 100, Ended),
+            ("result_unknown", 500, 1, 100, Ended),
+            ("joined", 100, 1, 100, Ended),
+            ("uncertain", 0, 1, 100, Ended),
+            ("found", 0, 1, 1 + crate::ledger::HINT_RETENTION_SECONDS, Ended),
+            ("unclassified", 200, 1, 100, History),
+        ];
+        for (status, end, updated, now, expected) in cases {
+            let row = record(status, end, updated, 1);
+            let destination = record_destination(&row, now);
+            assert_eq!(destination, expected, "{status} end={end} now={now}");
+            let (panels, _) = page_panels(std::slice::from_ref(&row), now, 10, destination);
+            let listed = match destination {
+                Pending(_) => panels.pending.iter().any(|entry| entry.record == row),
+                Active => panels.active.iter().any(|entry| entry.record == row),
+                Ended => panels.ended.iter().any(|entry| entry.record == row),
+                History => panels.history.iter().any(|entry| entry.record == row),
+                _ => false,
+            };
+            assert!(listed, "{status} 应出现在通知所选页面");
+        }
+        let monitor = Record {
+            detail: crate::ledger::MONITOR_ONLY.into(),
+            ..record("skipped", 200, 1, 1)
+        };
+        assert_eq!(record_destination(&monitor, 100), Pending(PendingFilter::Unjoined));
+        let before_archive = 1 + crate::ledger::HINT_RETENTION_SECONDS - 1;
+        assert_eq!(record_destination(&record("found", 0, 1, 1), before_archive), Pending(PendingFilter::Unjoined));
     }
 
     #[test]
@@ -600,6 +808,43 @@ mod tests {
     }
 
     #[test]
+    fn anchor_detail_shows_reservation_method_beside_known_condition() {
+        let raw = serde_json::json!({
+            "id": 16674128, "join_type": 2, "require_type": 1, "require_value": 0,
+            "require_text": "关注主播", "join_type_text": "用户在本直播间预约当前挂载游戏",
+            "award_name": "bilibili限定周边（随机", "award_num": 1, "gift_num": 0
+        });
+        let mut row = record("skipped", 200, 150, 16674128);
+        row.title = "bilibili限定周边（随机".into();
+        row.detail = crate::policy::anchor_free(&raw).unwrap_err().to_string();
+        row.info = crate::lottery_info::LotteryInfo::capture("anchor", "弥月Mizuki", &raw);
+        let entry = record_row(&row, 160);
+        assert_eq!(
+            entry.summary(),
+            "主播 弥月Mizuki · 条件 关注主播 · 方式 用户在本直播间预约当前挂载游戏"
+        );
+        let fields = entry.detail_fields();
+        for (key, value) in [
+            ("参与条件", "关注主播"),
+            ("参与方式", "用户在本直播间预约当前挂载游戏"),
+            ("跳过原因", "需预约当前挂载的游戏，暂不支持自动参与，已跳过"),
+        ] {
+            assert!(fields.contains(&(key, value.to_owned())),"{key} 应显示为 {value}");
+        }
+        assert!(!fields.iter().any(|(_, value)| value.contains("需要礼物或参与方式未知")));
+        let copied = entry.display_line();
+        for line in ["参与条件：关注主播", "参与方式：用户在本直播间预约当前挂载游戏"] {
+            assert_eq!(copied.lines().filter(|text| *text == line).count(), 1, "{line}");
+        }
+        // 旧快照或普通天选没有额外方式时，摘要、详情和复制文本都不新增占位内容。
+        row.info.method.clear();
+        let legacy = record_row(&row, 160);
+        assert_eq!(legacy.summary(), "主播 弥月Mizuki · 条件 关注主播");
+        assert!(!legacy.detail_fields().iter().any(|(key, _)| *key == "参与方式"));
+        assert!(legacy.display_line().lines().all(|line| !line.starts_with("参与方式：")));
+    }
+
+    #[test]
     fn compact_records_keep_reasons_and_hide_empty_or_redundant_lines() {
         let mut row = record("joined", 120, 99, 9);
         row.info.awards = "3 份".into();
@@ -624,6 +869,25 @@ mod tests {
             row.status = status.into();
             assert_eq!(record_row(&row, 150).visible_detail(), Some(row.detail.as_str()));
         }
+    }
+
+    #[test]
+    fn planned_participation_time_is_visible_only_for_actionable_discoveries() {
+        let mut found = record("found", 300, 100, 8_765_432_101);
+        found.kind = "red".into();
+        let key = crate::record::RecordId::new(&found);
+        crate::record::set_planned_time(key, Some(200));
+        let scheduled = record_row(&found, 100);
+        assert_eq!(scheduled.draw_label(), format!("计划参与 {}", local_time(200).unwrap()));
+        assert!(scheduled.timing.contains("计划参与"));
+
+        for status in ["skipped", "rejected"] {
+            let mut row = found.clone();
+            row.status = status.into();
+            assert!(!record_row(&row, 100).timing.contains("计划参与"));
+        }
+        assert!(!record_row(&found, 200).timing.contains("计划参与"));
+        crate::record::set_planned_time(key, None);
     }
 
     #[test]
@@ -759,6 +1023,7 @@ mod tests {
         assert_eq!(panels(&[], 100, 10), Panels::default());
     }
 
+    // 用一次构建全部分组的结果作对照，覆盖开奖和补查截止的边界秒，以及显示上限为零的纯计数场景。
     #[test]
     fn one_open_page_preserves_order_counts_and_raw_records_at_draw_and_expiry() {
         let rows = [
@@ -928,6 +1193,11 @@ mod tests {
             (serde_json::json!({"rp_type":3,"awards":[{"gift_name":"亲密度"}]}), "电池红包"),
             (serde_json::json!({"rp_type":4,"awards":[{"gift_name":"电池"}]}), "亲密度红包"),
             (serde_json::json!({"rp_type":4}), "亲密度红包"),
+            (serde_json::json!({"awards":[{"gift_name":"0.1折上舰","num":5}],"total_price":980500}), "舰长红包"),
+            (serde_json::json!({"awardList":[{"giftName":"1折上舰"},{"giftName":"舰长"}]}), "舰长红包"),
+            (serde_json::json!({"rp_type":3,"awards":[{"gift_name":"0.1折上舰"}]}), "电池红包"),
+            (serde_json::json!({"awards":[{"gift_name":"上舰提醒"}]}), "人气红包"),
+            (serde_json::json!({"awards":[{"gift_name":"0.1折上舰"},{"gift_name":"人气票"}]}), "人气红包"),
             (serde_json::json!({"awards":[{"gift_name":"人气票"}],"total_price":100000}), "人气红包"),
             (serde_json::json!({"awards":[{"gift_name":"电池"},{"gift_name":"人气票"}]}), "人气红包"),
         ] {

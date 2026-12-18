@@ -1,0 +1,111 @@
+//! 独立真实绘制/输入测试；只使用临时目录与本机回环服务。
+use super::{LotteryApp,Plan,Theme,theme_mode,apply_theme};
+use crate::ui::{Page,LedgerRestore};
+use gpui_kit::{App,AppContext,Bounds,Entity,Pixels,Point,Window,WindowBounds,WindowOptions,point,px,size};
+use gpui_kit::component::WindowExt as _;
+use std::{cell::{Cell,RefCell},collections::BTreeMap,rc::Rc,time::Duration};
+
+thread_local!{static BOUNDS:RefCell<BTreeMap<&'static str,Bounds<Pixels>>>=const{RefCell::new(BTreeMap::new())};}
+pub(super) fn record(name:&'static str,bounds:Bounds<Pixels>){BOUNDS.with(|m|{m.borrow_mut().insert(name,bounds);});}
+fn draw(window:&mut Window,cx:&mut App){window.refresh();window.draw(cx).clear(cx);}
+fn target(name:&'static str,app:&Entity<LotteryApp>,window:&mut Window,cx:&mut App)->Bounds<Pixels>{
+    draw(window,cx);let initial=BOUNDS.with(|m|m.borrow()[name]);let scroll=app.read(cx).account_scroll.clone();
+    let viewport=scroll.bounds();let offset=scroll.offset();scroll.set_offset(point(offset.x,offset.y-(initial.center().y-viewport.center().y)));
+    for _ in 0..3{draw(window,cx);}
+    let b=BOUNDS.with(|m|m.borrow()[name]);
+    assert!(b.top()>=viewport.top() && b.bottom()<=viewport.bottom() && b.left()>=viewport.left() && b.right()<=viewport.right(),"{name}未能滚入真实视口：{b:?}/{viewport:?}");
+    assert!(b.right()<=window.viewport_size().width && b.bottom()<=window.viewport_size().height);b
+}
+fn click(position:Point<Pixels>,window:&mut Window,cx:&mut App){
+    use gpui_kit::{PlatformInput,MouseMoveEvent,MouseDownEvent,MouseUpEvent,MouseButton};
+    for e in [PlatformInput::MouseMove(MouseMoveEvent{position,..Default::default()}),PlatformInput::MouseDown(MouseDownEvent{position,button:MouseButton::Left,click_count:1,..Default::default()}),PlatformInput::MouseUp(MouseUpEvent{position,button:MouseButton::Left,click_count:1,..Default::default()})]{window.dispatch_event(e,cx);draw(window,cx);}
+}
+#[test]
+fn backup_sync_http_warning_covers_authenticated_and_anonymous_saved_endpoints(){
+    let mut config=crate::webdav::Config{directory:"http://example.invalid/backups/".into(),username:"fixture".into(),password:"fixture-secret".into(),automatic:false};
+    let warning=super::http_warning(Some(&config)).unwrap();assert!(warning.contains("用户名、密码") && warning.contains("网络功能已停用") && warning.contains("HTTPS"));assert!(!warning.contains(&config.password));
+    config.username.clear();config.password.clear();
+    let warning=super::http_warning(Some(&config)).unwrap();assert!(warning.contains("网络功能已停用") && warning.contains("HTTPS"));
+    config.directory="https://example.invalid/backups/".into();assert!(super::http_warning(Some(&config)).is_none());
+    config.directory="http://127.0.0.1/backups/".into();assert!(super::http_warning(Some(&config)).is_some_and(|warning|warning.contains("回环 IP") && warning.contains("绕过代理") && warning.contains("仍未加密") && warning.contains("凭据和数据以明文传输") && warning.contains("敏感数据建议使用可信本机服务")));
+    assert!(super::http_warning(None).is_none());
+}
+#[test]
+#[ignore="需要Windows图形环境，临时数据/回环服务；单独 --ignored --test-threads=1"]
+fn hidden_backup_sync_options_package_preview_merge_conflicts_and_close(){
+    use gpui_kit::{KeyDownEvent,Keystroke,PlatformInput,ScrollDelta,ScrollEvent};
+    let previous=std::env::var_os("LOCALAPPDATA");let sandbox=crate::webdav::tests::Sandbox::new();std::env::set_var("LOCALAPPDATA",&sandbox.0);
+    let dir=crate::store::dir();drop(crate::database::open(&dir).unwrap());
+    let result=Rc::new(RefCell::new(None::<String>));let report=result.clone();let finished=Rc::new(Cell::new(false));let finish=finished.clone();let completed=Rc::new(Cell::new(0));let count=completed.clone();
+    super::super::render_tests::WEBDAV_MINIMUM_VIEWPORT.set(true);
+    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move|cx|{
+        gpui_kit::init(cx);cx.spawn(async move|cx|{
+            let mut opened=None;
+            let check:anyhow::Result<()>=async{
+                let options=WindowOptions{show:false,focus:false,window_bounds:Some(WindowBounds::Windowed(Bounds::new(point(px(0.),px(0.)),size(px(960.),px(640.))))),..Default::default()};
+                let (handle,app)=cx.update(|cx|gpui_kit::open_window(options,cx,|window,cx|cx.new(|cx|{
+                    let(mut config,shared,_)=crate::ui::preview::sample();config.ui_font_size=18;config.auto_start_monitor=false;
+                    let mut ui=LotteryApp::new(config,shared,None,true,None,window,cx);ui.native=None;ui.preview=false;ui
+                }))).await?;opened=Some(handle);
+                handle.update(cx,|_,w,_|w.resize(size(px(960.),px(640.))))?;
+                cx.background_executor().timer(Duration::from_millis(60)).await;
+                for mode in ["light","dark"]{
+                    let fixture=crate::webdav_sync::tests::Fixture::new();let config=fixture.config.clone();
+                    handle.update(cx,|_,window,cx|{
+                        app.update(cx,|ui,cx|{
+                            ui.restore=LedgerRestore::Done;ui.config.ui_font_size=18;ui.config.theme_mode=mode.into();crate::store::save(&ui.config).unwrap();Theme::change(theme_mode(&ui.config,window.appearance()),Some(window),cx);apply_theme(&ui.config,cx);
+                            ui.backup_sync.draft.preferences=false;ui.backup_sync.saved=Some(ui.backup_sync.draft.clone());
+                            ui.navigate(Page::Account,window,cx);
+                            ui.webdav.directory.update(cx,|s,cx|s.set_value(config.directory.clone(),window,cx));ui.webdav.username.update(cx,|s,cx|s.set_value(config.username.clone(),window,cx));ui.webdav.password.update(cx,|s,cx|s.set_value(config.password.clone(),window,cx));ui.save_webdav(cx);
+                        });
+                        let b=target("http-warning",&app,window,cx);assert!(b.size.height>px(0.));
+                        app.update(cx,|ui,cx|ui.webdav.directory.update(cx,|s,cx|s.set_value("https://example.invalid/",window,cx)));
+                        assert!(super::http_warning(app.read(cx).webdav.saved.as_ref().map(|saved|&saved.config)).is_some(),"未保存HTTPS草稿不能隐藏实际HTTP连接的警示");
+                        app.update(cx,|ui,cx|ui.webdav.directory.update(cx,|s,cx|s.set_value(config.directory.clone(),window,cx)));
+                        let b=target("preferences",&app,window,cx);click(b.center(),window,cx);
+                        assert!(app.read(cx).backup_sync.draft.preferences);assert!(!app.read(cx).backup_sync.saved.as_ref().unwrap().preferences);
+                        let b=target("save",&app,window,cx);click(b.center(),window,cx);
+                        assert!(crate::backup_bundle::Options::load(&crate::store::dir()).unwrap().preferences);
+                        let b=target("create",&app,window,cx);click(b.center(),window,cx);assert!(app.read(cx).backup_sync.busy);
+                        assert!(app.read(cx).data_directory_gate(cx).blocks_exit());
+                    })?;
+                    for _ in 0..800{if cx.update(|cx|!app.read(cx).backup_sync.busy){break;}cx.background_executor().timer(Duration::from_millis(20)).await;}
+                    handle.update(cx,|_,window,cx|{
+                        assert!(!app.read(cx).backup_sync.busy && !app.read(cx).backup_sync.failed,"{}",app.read(cx).backup_sync.message);
+                        let path=app.read(cx).backup_sync.last_path.clone();let loaded=crate::backup_bundle::read(std::path::Path::new(&path)).unwrap();assert!(loaded.values.contains_key("preferences"));
+                        app.update(cx,|ui,cx|ui.backup_sync.local.update(cx,|s,cx|s.set_value(format!("{path}x"),window,cx)));
+                        let b=target("local",&app,window,cx);click(b.center(),window,cx);assert!(app.read(cx).backup_sync.local.read(cx).presentation().focus_handle().is_focused(window));
+                        for key in ["end","backspace"]{window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent{keystroke:Keystroke::parse(key).unwrap(),is_held:false,prefer_character_input:false}),cx);draw(window,cx);}
+                        assert_eq!(app.read(cx).backup_sync.local.read(cx).value().as_str(),path);
+                        let b=target("preview",&app,window,cx);click(b.center(),window,cx);
+                    })?;
+                    for _ in 0..800{if cx.update(|cx|!app.read(cx).backup_sync.busy){break;}cx.background_executor().timer(Duration::from_millis(20)).await;}
+                    handle.update(cx,|_,window,cx|{
+                        assert!(matches!(app.read(cx).backup_sync.prepared,Some(Plan::Bundle(_))));
+                        let b=target("apply",&app,window,cx);click(b.center(),window,cx);assert!(app.read(cx).restore_busy);
+                        app.update(cx,|ui,cx|ui.advance_backup_sync(window,cx));
+                    })?;
+                    for _ in 0..1000{if cx.update(|cx|!app.read(cx).restore_busy){break;}cx.background_executor().timer(Duration::from_millis(20)).await;}
+                    handle.update(cx,|_,window,cx|{
+                        assert!(!app.read(cx).restore_busy && !app.read(cx).backup_sync.failed,"{}",app.read(cx).backup_sync.message);
+                        assert!(app.read(cx).runner.is_none());
+                        let b=target("prepare",&app,window,cx);click(b.center(),window,cx);assert!(app.read(cx).backup_sync.busy);
+                    })?;
+                    for _ in 0..1000{if cx.update(|cx|!app.read(cx).backup_sync.busy){break;}cx.background_executor().timer(Duration::from_millis(20)).await;}
+                    handle.update(cx,|_,window,cx|{
+                        assert!(matches!(app.read(cx).backup_sync.prepared,Some(Plan::Sync(_))),"{}",app.read(cx).backup_sync.message);
+                        let b=target("cancel",&app,window,cx);click(b.center(),window,cx);assert!(app.read(cx).backup_sync.prepared.is_none());
+                        let scroll=app.read(cx).account_scroll.clone();scroll.set_offset(point(px(0.),px(0.)));draw(window,cx);window.dispatch_event(PlatformInput::Scroll(ScrollEvent{position:scroll.bounds().center(),delta:ScrollDelta::Pixels(point(px(0.),px(-180.))),..Default::default()}),cx);draw(window,cx);assert!(scroll.offset().y<px(0.));
+                        app.update(cx,|ui,cx|{ui.json_dirty=true;ui.confirm_exit(window,cx);});assert!(window.has_active_dialog(cx),"存在草稿时关闭必须进入确认");window.close_dialog(cx);app.update(cx,|ui,_|ui.json_dirty=false);
+                    })?;
+                    count.set(count.get()+1);eprintln!("backup-sync {mode} 960x640 font18: 真实选项/保存/包/键盘预览/暂停合并/远端计划/取消/滚动/关闭通过");
+                }
+                Ok(())
+            }.await;
+            if let Err(error)=check{*report.borrow_mut()=Some(format!("{error:#}"));}finish.set(true);if let Some(handle)=opened{let _=handle.update(cx,|_,w,_|w.remove_window());}cx.update(|cx|cx.quit());
+        }).detach();
+    });
+    super::super::render_tests::WEBDAV_MINIMUM_VIEWPORT.set(false);
+    if let Some(value)=previous{std::env::set_var("LOCALAPPDATA",value);}else{std::env::remove_var("LOCALAPPDATA");}
+    assert!(finished.get(),"异步验证未返回，事件循环提前退出");let error=result.borrow_mut().take();assert!(error.is_none(),"{}",error.unwrap_or_default());assert_eq!(completed.get(),2,"浅深主题都必须完成");
+}

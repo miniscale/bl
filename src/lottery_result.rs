@@ -1,12 +1,18 @@
-//! 共用 HTTP、弹幕及已结束列表的开奖判定。只提取本人的奖项，不保存整份名单。
+//! 接口查询、弹幕推送、已结束列表和天选中奖历史共用判奖规则。调用方负责将响应绑定到房间和场次。
+//! 命中本人即可确认中奖。要确认未中，必须先确认参与，再核对整份名单。名单日志独立于账本结论。
 use crate::api::text;
 use crate::ledger::Record;
-use crate::lottery_info::{battery_value, bounded, PrizeQuality};
+use crate::lottery_info::{battery_value, bounded, LotteryInfo, PersonalAmount, PrizeQuality};
 use serde_json::Value;
 use std::collections::HashSet;
 
+// 上限针对一份响应里所有候选名单的行数之和。超限时整份跳过，不能截取前几千人再判断本人是否在内。
 const MAX_WINNERS: usize = 5000;
 
+#[path = "winner_list.rs"]
+pub(crate) mod winner_list;
+
+/// 引擎在结果落盘后只为首次中奖发送提醒。后续补齐个人奖品只更新明细，避免重复通知。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
     Won,
@@ -14,7 +20,7 @@ pub enum Change {
     Lost,
 }
 
-// 只接受可精确表示的十进制整数，拒绝布尔、浮点、负数和超大值。
+// 同时接收无符号整数和去掉首尾空白的十进制数字串，统一限制在 2 的 53 次方减一以内，避免编号精度丢失。
 fn integer(value: &Value) -> Option<u64> {
     value
         .as_u64()
@@ -32,9 +38,9 @@ pub(crate) fn positive(value: &Value) -> Option<u64> {
     integer(value).filter(|n| *n > 0)
 }
 
+// 两种格式都优先采用嵌套资料中的有效账号。找到后即停止，不能把同一行里冲突的编号算作两名获奖者。
 fn winner_uid(user: &Value) -> Option<u64> {
     if user.is_array() {
-        // 数组优先使用嵌套资料，缺失资料时回退到第一列 UID。
         positive(&user[8]["uid"]).or_else(|| positive(&user[0]))
     } else {
         positive(&user["uinfo"]["uid"])
@@ -57,7 +63,48 @@ fn award_name(v: &Value) -> Option<&str> {
     .find(|s| !s.is_empty())
 }
 
-fn personal_prize(user: &Value, raw: &Value, intimacy: bool) -> Option<(PrizeQuality, String)> {
+struct PersonalPrize {
+    quality: PrizeQuality,
+    label: String,
+    amount: Option<PersonalAmount>,
+    pending_count: Option<u64>,
+}
+
+impl PersonalPrize {
+    fn named(label: String) -> Self {
+        Self { quality: PrizeQuality::Name, label, amount: None, pending_count: None }
+    }
+
+    fn counted(name: String, count: u64) -> Self {
+        let (label, amount) = match name.as_str() {
+            "电池" | "电池红包" => (battery_value(count), PersonalAmount::Battery(count)),
+            "亲密度" | "亲密度红包" => (format!("{count}亲密度"), PersonalAmount::Intimacy(count)),
+            _ if count > 1 => (format!("{name} ×{count}"), PersonalAmount::Gift(count)),
+            _ => (name, PersonalAmount::Gift(count)),
+        };
+        Self { quality: PrizeQuality::Amount, label, amount: Some(amount), pending_count: None }
+    }
+
+    // 只用于本人或名单中的无奖名零号礼物。类型先到和后到使用相同的数量与单位转换。
+    fn from_packet(count: u64, info: &LotteryInfo) -> Self {
+        let intimacy = info.red_title() == Some("亲密度红包");
+        if info.explicit_red_type {
+            return Self::counted(if intimacy { "亲密度" } else { "电池" }.into(), count);
+        }
+        if intimacy {
+            return Self { pending_count: Some(count), ..Self::counted("亲密度".into(), count) };
+        }
+        Self {
+            quality: PrizeQuality::InferredBattery,
+            label: battery_value(count),
+            amount: None,
+            pending_count: Some(count),
+        }
+    }
+}
+
+// 解析一名红包获奖者的奖品。奖池字典只按礼物编号补名称，个人数量必须来自该获奖行或它的内嵌奖项。
+fn personal_prize(user: &Value, raw: &Value, info: &LotteryInfo) -> Option<PersonalPrize> {
     let tuple = user.is_array();
     let gift_id = if tuple {
         integer(&user[3])
@@ -73,20 +120,23 @@ fn personal_prize(user: &Value, raw: &Value, intimacy: bool) -> Option<(PrizeQua
         })
         .unwrap_or_default();
 
-    // 数组第六列仅在 gift_id 为 0 时代表个人金额或亲密度。普通礼物只取名称。
+    // 只在礼物编号为零时解释数组第六列。奖品名称优先于红包类型，缺少名称和亲密度线索时暂按电池展示。
     if tuple && gift_id == Some(0) {
         let amount = positive(&user[5]);
-        if matches!(name, "亲密度" | "亲密度红包") || (name.is_empty() && intimacy) {
-            return Some(match amount {
-                Some(n) => (PrizeQuality::Amount, format!("{n}亲密度")),
-                None => (PrizeQuality::Name, "亲密度".into()),
+        if name.is_empty() {
+            return amount.map(|n| PersonalPrize::from_packet(n, info)).or_else(|| {
+                (info.red_title() == Some("亲密度红包")).then(|| PersonalPrize::named("亲密度".into()))
             });
         }
-        if let Some(n) = amount {
-            match name {
-                "" => return Some((PrizeQuality::InferredBattery, battery_value(n))),
-                "电池" | "电池红包" => return Some((PrizeQuality::Amount, battery_value(n))),
-                _ => {}
+        if matches!(name, "亲密度" | "亲密度红包") {
+            return Some(match amount {
+                Some(n) => PersonalPrize::counted("亲密度".into(), n),
+                None => PersonalPrize::named("亲密度".into()),
+            });
+        }
+        if matches!(name, "电池" | "电池红包") {
+            if let Some(n) = amount {
+                return Some(PersonalPrize::counted(name.into(), n));
             }
         }
     }
@@ -94,21 +144,16 @@ fn personal_prize(user: &Value, raw: &Value, intimacy: bool) -> Option<(PrizeQua
     if name.is_empty() {
         return None;
     }
+    // 按字段优先级只验证首个非 null 值。即使它是空字符串或格式无效，也不再挑选其他字段猜测数量。
     let count = [user, award]
         .into_iter()
         .flat_map(|part| ["gift_num", "num", "count"].map(|key| &part[key]))
         .find(|value| !value.is_null())
         .and_then(positive);
-    let Some(count) = count else {
-        return Some((PrizeQuality::Name, name));
-    };
-    let prize = match name.as_str() {
-        "电池" | "电池红包" => battery_value(count),
-        "亲密度" | "亲密度红包" => format!("{count}亲密度"),
-        _ if count > 1 => format!("{name} ×{count}"),
-        _ => name,
-    };
-    Some((PrizeQuality::Amount, prize))
+    Some(match count {
+        Some(n) => PersonalPrize::counted(name, n),
+        None => PersonalPrize::named(name),
+    })
 }
 
 fn lists<'a>(kind: &str, raw: &'a Value) -> impl Iterator<Item = &'a Vec<Value>> + Clone {
@@ -120,11 +165,62 @@ fn lists<'a>(kind: &str, raw: &'a Value) -> impl Iterator<Item = &'a Vec<Value>>
     keys.iter().filter_map(move |key| raw[*key].as_array())
 }
 
+/// 这里只检测非空名单，让引擎转入结果处理。名单可能残缺，仍需判奖流程逐项验证。
 pub fn has_winners(kind: &str, raw: &Value) -> bool {
     lists(kind, raw).any(|users| !users.is_empty())
 }
 
-/// 返回状态变化，调用方先持久化，只在第一次中奖时通知。上游已核对房间及抽奖 ID。
+// 红包实际获奖人数可少于奖池容量，不能多于容量。天选同时给出两个有效人数时必须一致。
+// 只有一个名单字段为数组、人数吻合且没有后续页或残缺标记时才可能完整，随后还要检查账号有效且唯一。
+fn consistent_count(kind: &str, raw: &Value, total: usize) -> bool {
+    let actual = positive(&raw["award_num"]);
+    let capacity = positive(&raw["total_num"]);
+    let expected = match (actual, capacity) {
+        (Some(a), Some(b)) if kind != "red" && a != b => None,
+        (Some(a), Some(b)) if a > b => None,
+        _ => actual.or(capacity),
+    };
+    lists(kind, raw).count() == 1 && expected == Some(total as u64)
+        && matches!(raw.get("proof_complete"), None | Some(Value::Bool(true)))
+        && raw.get("has_more").is_none_or(|v| *v == false || *v == 0 || *v == "0")
+}
+
+fn nickname(user: &Value) -> &str {
+    let profile = if user.is_array() { &user[8] } else { &user["uinfo"] };
+    [&profile["base"]["name"], &profile["uname"], &profile["name"], &user["uname"],
+        &user["user_name"], &user["nickname"], &user["name"], &user[1]]
+        .into_iter().filter_map(Value::as_str).map(str::trim).find(|s| !s.is_empty()).unwrap_or("")
+}
+
+/// 仅处理已绑定房间和场次的结果。部分名单也有查看价值，与本人是否命中分开判断。
+pub(crate) fn log_draw(row: &Record, raw: &Value, view: &crate::model::Shared) {
+    let users = lists(&row.kind, raw);
+    let total = users.clone().map(Vec::len).sum::<usize>();
+    if !(1..=MAX_WINNERS).contains(&total) { return; }
+    let Some(limit) = view.lock().unwrap().winner_log_limit() else { return; };
+    let mut seen = HashSet::with_capacity(total);
+    let mut names = Vec::with_capacity(total);
+    let mut complete = consistent_count(&row.kind, raw, total);
+    // 重复账号仅展示一次。缺少账号但有昵称的行仍可供查看，两种情况都会把日志标为部分名单。
+    for user in users.flatten() {
+        let uid = winner_uid(user);
+        let name = nickname(user);
+        match uid {
+            Some(id) if seen.insert(id) => (),
+            Some(_) => { complete = false; continue; }
+            None => {
+                complete = false;
+                if name.is_empty() { continue; }
+            }
+        };
+        let prize = if row.kind == "red" { personal_prize(user, raw, &row.info) } else { None };
+        names.push(winner_list::entry(uid, row.uid, name, prize.as_ref().map(|p|p.label.as_str())));
+    }
+    winner_list::write(row, view, names, complete, limit);
+}
+
+/// 对已核对身份的账本副本应用开奖证据，返回需要提交的结果变化。
+/// 没有结果变化时也可能补齐红包信息，调用方仍需比较快照。日志和持久化由引擎分别处理。
 pub fn apply(row: &mut Record, raw: &Value) -> Option<Change> {
     let red = row.kind == "red";
     let lists = lists(&row.kind, raw);
@@ -134,32 +230,16 @@ pub fn apply(row: &mut Record, raw: &Value) -> Option<Change> {
     }
     // 身份已核对。只有类型的后续列表也可补充展示信息，不能据此判定中奖或未中。
     if red {
-        row.info.fill_missing(&crate::lottery_info::LotteryInfo::capture("red", "", raw));
+        row.info.fill_missing(&LotteryInfo::capture("red", "", raw));
     }
-    if total == 0 {
-        return None;
-    }
-    // 红包的奖池名额可能未发完。天选 Check 有时仅提供 award_num，两个口径不一致则保留待确认。
-    let actual = positive(&raw["award_num"]);
-    let capacity = positive(&raw["total_num"]);
-    let expected = match (actual, capacity) {
-        (Some(a), Some(b)) if !red && a != b => None,
-        (Some(a), Some(b)) if a > b => None,
-        _ => actual.or(capacity),
-    };
-    // 多个别名同时出现可能互相矛盾。允许采信明确中奖，禁止据此推断未中。
-    let mut complete = lists.clone().count() == 1
-        && expected == Some(total as u64)
-        && matches!(raw.get("proof_complete"), None | Some(Value::Bool(true)))
-        && raw
-            .get("has_more")
-            .is_none_or(|v| *v == false || *v == 0 || *v == "0")
+    // 只有已确认参与，或过期前已确认参与的记录，才可能据名单中的缺席判定未中。
+    // 下方一旦遇到缺失或重复的账号就放弃这一结论，仍继续寻找本人中奖证据。
+    let mut complete = total > 0 && consistent_count(&row.kind, raw, total)
         && (row.status == "joined"
             || (row.status == "result_unknown" && row.info.joined_before_expiry));
     let mut seen = HashSet::with_capacity(if complete { total } else { 0 });
     let mut won = false;
-    let mut prize = None;
-    let intimacy = red && row.info.red_title() == Some("亲密度红包");
+    let mut prize: Option<PersonalPrize> = None;
     for user in lists.flatten() {
         let Some(uid) = winner_uid(user) else {
             complete = false;
@@ -171,10 +251,11 @@ pub fn apply(row: &mut Record, raw: &Value) -> Option<Change> {
             if !red {
                 break;
             }
-            if let Some(candidate) = personal_prize(user, raw, intimacy) {
+            // 同一响应可能有多个兼容名单。红包继续查找更强的本人奖品证据，证据同级时保留第一项。
+            if let Some(candidate) = personal_prize(user, raw, &row.info) {
                 if prize
                     .as_ref()
-                    .is_none_or(|(quality, _)| candidate.0 > *quality)
+                    .is_none_or(|previous| candidate.quality > previous.quality)
                 {
                     prize = Some(candidate);
                 }
@@ -184,13 +265,27 @@ pub fn apply(row: &mut Record, raw: &Value) -> Option<Change> {
             complete = false;
         }
     }
-    if won {
+    // 类型补发可能完全不带名单，也可能只带其他人的行。只纠正先前已命中的本人原数值。
+    if red && row.status == "win" && row.info.explicit_red_type {
+        if let Some(count) = row.info.pending_prize_count {
+            if prize.as_ref().is_none_or(|p| p.amount.is_none()) {
+                prize = Some(PersonalPrize::from_packet(count, &row.info));
+            }
+        }
+    }
+    if won || prize.is_some() {
         let first = row.status != "win";
-        if let Some((quality, name)) =
-            prize.filter(|(quality, _)| *quality > row.info.prize_quality)
-        {
-            row.info.prize_quality = quality;
-            row.detail = format!("本人获得 {name}，请核对官方到账记录");
+        if let Some(prize) = prize.filter(|p| {
+            p.quality > row.info.prize_quality
+                || (row.info.pending_prize_count.is_some() && p.pending_count.is_none() && p.amount.is_some())
+                // 旧中奖记录再次收到相同奖品时，可用本次证据补齐单位，不改写相冲突的结果。
+                || (p.amount.is_some() && row.info.personal_amount.is_none()
+                    && row.detail == format!("本人获得 {}，请核对官方到账记录", p.label))
+        }) {
+            row.info.prize_quality = prize.quality;
+            row.info.personal_amount = prize.amount;
+            row.info.pending_prize_count = prize.pending_count;
+            row.detail = format!("本人获得 {}，请核对官方到账记录", prize.label);
         } else if first {
             row.detail = "收到本人中奖证据，实际奖品请核对官方记录".into();
         } else {
@@ -214,7 +309,6 @@ pub fn apply(row: &mut Record, raw: &Value) -> Option<Change> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lottery_info::LotteryInfo;
     use serde_json::json;
 
     fn red() -> Record {
@@ -230,6 +324,58 @@ mod tests {
             updated: 1,
             info: LotteryInfo::default(),
         }
+    }
+
+    #[test]
+    fn draw_details_respect_limits_and_ignore_replays_and_private_fields() {
+        use crate::model::{Config, Shared};
+        let view = Shared::default();
+        let row = red();
+        let mut cfg = Config { log_detail_limit: 256, log_winners: false, ..Default::default() };
+        let users: Vec<_> = (1..=100).map(|uid| json!([uid, "匿名", 0, 0, false, 600, null, null,
+            {"uid":uid,"base":{"name":format!("观众{uid}")},"extra":"未授权字段"}])).collect();
+        let raw = json!({"winner_info":users,"award_num":100});
+        view.lock().unwrap().configure_logs(cfg.clone().into());
+        log_draw(&row, &raw, &view);
+        assert!(view.lock().unwrap().logs.is_empty());
+        cfg.log_winners = true;
+        view.lock().unwrap().configure_logs(cfg.into());
+        log_draw(&row, &raw, &view);
+        log_draw(&row, &raw, &view);
+        let locked = view.lock().unwrap();
+        let logs = &locked.logs;
+        assert!(logs.len() > 1);
+        let mut lines = Vec::new();
+        for entry in logs.iter() {
+            let (_, body) = entry.split_once("] ").unwrap();
+            assert!(body.chars().count() <= 256);
+            assert!(body.contains("完整名单 100 人") && body.contains("段"));
+            assert!(!body.contains("未授权字段") && !body.contains('…'));
+            lines.extend(body.lines().skip(1));
+        }
+        assert_eq!(lines.len(), 100);
+        assert_eq!(lines[98], "UID 99（本人） · 观众99 · 6 电池");
+        assert_eq!(lines[99], "UID 100 · 观众100 · 6 电池");
+    }
+
+    #[test]
+    fn incomplete_and_invalid_draws_do_not_prove_loss_or_leak_unrelated_data() {
+        let view = crate::model::Shared::default();
+        let mut row = red();
+        for raw in [json!({"winners":[]}), json!({"winners":[null,{}]}),
+            json!({"winners":vec![json!([9]);5001]})] {
+            log_draw(&row, &raw, &view);
+        }
+        assert!(view.lock().unwrap().logs.is_empty());
+        let raw = json!({"winner_list":[{"uid":2,"uname":"https://example.org"}, {"uid":2},
+            {"user_id":"3","user_name":"小三"}],"award_num":3});
+        log_draw(&row, &raw, &view);
+        let v = view.lock().unwrap();
+        assert_eq!(v.logs.len(), 1);
+        assert!(v.logs[0].contains("部分名单 2 人") && v.logs[0].contains("小三"));
+        assert!(!v.logs[0].contains("example.org"));
+        assert_eq!(apply(&mut row, &raw), None);
+        assert_eq!(row.status, "joined");
     }
 
     #[test]
@@ -294,6 +440,7 @@ mod tests {
         );
     }
 
+    // 过期前已确认参与的标记须能跨重启保留。后到的本人中奖证据可纠正未中，反向重放不能抹去中奖。
     #[test]
     fn negative_evidence_requires_actual_participation_even_after_restart() {
         let raw = json!({"total_num":1,"winners":[[2]]});
@@ -443,6 +590,62 @@ mod tests {
             assert_eq!(apply(&mut row, &raw), Some(Change::Won));
             let restored: Record = serde_json::from_value(json!(row)).unwrap();
             assert_eq!(restored.display_title(), expected);
+        }
+    }
+
+    #[test]
+    fn packet_type_and_personal_count_can_arrive_in_either_order_across_restarts() {
+        let draw = json!({"winner_info":[[99,"",0,0,false,12]]});
+        for (rp_type, title, label, amount) in [
+            (4, "亲密度红包", "12亲密度", PersonalAmount::Intimacy(12)),
+            (3, "电池红包", "0.12 电池", PersonalAmount::Battery(12)),
+        ] {
+            let packet = json!({"rp_type":rp_type});
+            let mut row = red();
+            assert_eq!(apply(&mut row, &draw), Some(Change::Won));
+            assert_eq!(row.info.pending_prize_count, Some(12));
+            assert_eq!(row.info.personal_amount, None);
+            assert_eq!(apply(&mut row, &json!({"rp_type":0})), None);
+            let mut restored: Record = serde_json::from_value(json!(row)).unwrap();
+            assert_eq!(apply(&mut restored, &packet), Some(Change::PrizeUpdated));
+            assert_eq!(restored.status, "win");
+            assert_eq!(restored.display_title(), title);
+            assert_eq!(restored.detail, format!("本人获得 {label}，请核对官方到账记录"));
+            assert_eq!(restored.info.prize_quality, PrizeQuality::Amount);
+            assert_eq!(restored.info.personal_amount, Some(amount));
+            assert_eq!(restored.info.pending_prize_count, None);
+            assert_eq!(apply(&mut restored, &packet), None);
+            assert_eq!(apply(&mut restored, &draw), None);
+
+            let mut early = red();
+            assert_eq!(apply(&mut early, &packet), None);
+            let mut early: Record = serde_json::from_value(json!(early)).unwrap();
+            assert_eq!(apply(&mut early, &draw), Some(Change::Won));
+            assert_eq!(early, restored);
+        }
+    }
+
+    #[test]
+    fn late_type_uses_only_unlabelled_personal_counts_and_preserves_explicit_prizes() {
+        let mut row = red();
+        let draw = json!({"intimacy_desc":"亲密度", "winners":[[99,"",0,0,false,12]]});
+        assert_eq!(apply(&mut row, &draw), Some(Change::Won));
+        assert!(row.detail.contains("12亲密度"));
+        let other = json!({"rp_type":3,"award_num":1,"winners":[[8,"",0,0,false,800]]});
+        assert_eq!(apply(&mut row, &other), Some(Change::PrizeUpdated));
+        assert_eq!(row.info.personal_amount, Some(PersonalAmount::Battery(12)));
+        assert!(row.detail.contains("0.12 电池"));
+
+        for user in [
+            json!({"uid":99,"award_name":"电池","num":200}),
+            json!({"uid":99,"gift_name":"棒棒糖","num":3}),
+        ] {
+            let mut row = red();
+            assert_eq!(apply(&mut row, &json!({"winners":[user]})), Some(Change::Won));
+            let previous = row.clone();
+            assert_eq!(apply(&mut row, &json!({"rp_type":4})), None);
+            assert_eq!(row.detail, previous.detail);
+            assert_eq!(row.info.personal_amount, previous.info.personal_amount);
         }
     }
 

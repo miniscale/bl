@@ -1,15 +1,34 @@
-//! 保存有界展示文案和开奖所需的最少上下文，不保存原始名单或其他获奖者的资料。
-//! 参与资格、费用和防重始终由原始响应及账本状态判定。
+//! 为账本提取限长的展示文案、红包类型和本人的判奖依据。原始名单与其他获奖者资料不写入此快照。
+//! 参与时另取本轮奖品名做关键词筛选，资格和费用仍须核对接口数据，不能从展示文案还原。
 use crate::api::{num, text};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+const INTIMACY_TITLE: &str = "亲密度红包";
+const BATTERY_TITLE: &str = "电池红包";
+const CAPTAIN_TITLE: &str = "舰长红包";
+
+fn captain_gift(name: &str) -> bool {
+    if matches!(name, "舰长" | CAPTAIN_TITLE | "上舰") {
+        return true;
+    }
+    // 只识别完整的折扣奖名，避免把“上舰提醒”等普通礼物当作舰长红包。
+    let Some(discount) = name.strip_suffix("折上舰") else { return false };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match discount.split_once('.') {
+        Some((whole, fraction)) => digits(whole) && digits(fraction),
+        None => digits(discount),
+    }
+}
+
+/// 声明顺序就是判奖时比较的证据强度。同一人多次出现时优先保留强证据，旧账本缺省为未知。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrizeQuality {
     #[default]
     Unknown,
     Name,
+    // 只知道数值，暂按电池格式显示。后续明确单位可纠正，汇总时不计入已知电池所得。
     InferredBattery,
     Amount,
 }
@@ -18,6 +37,15 @@ impl PrizeQuality {
     pub fn is_unknown(&self) -> bool {
         *self == Self::Unknown
     }
+}
+
+/// 仅来自本人获奖项。电池按百分之一计，亲密度和普通礼物各按原数量计。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonalAmount {
+    Battery(u64),
+    Intimacy(u64),
+    Gift(u64),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,12 +57,18 @@ pub struct LotteryInfo {
     /// 红包整个奖池的价值，单位为百分之一电池，非参与费用或本人所得。
     pub total_price: Option<u64>,
     pub requirement: String,
-    /// 零礼物 ID 的数组既可能表示亲密度，也可能表示电池。
+    /// 接口给出的参与方式，如预约当前挂载的游戏；与 require_type 表示的资格条件分开保存。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub method: String,
+    /// 接口明确给出 join_type=0 且无额外提示。直接参与没有额外方式，也不能从旧快照继承预约提示。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub direct_join: bool,
+    /// 获奖数组中礼物编号为零时可能表示亲密度或电池，需要结合红包类型解释数值。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub intimacy: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub battery: bool,
-    /// 仅 rp_type 为 3/4 时置位，防止后续稀疏响应的名称或描述覆盖明确类型。
+    /// 接口用 `rp_type` 明确指定电池或亲密度时置位，合并时优先于名称和描述推断的类型。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub explicit_red_type: bool,
     /// 过期后 joined 和 uncertain 均显示为结果未知，只有前者能据完整名单确认未中。
@@ -43,8 +77,15 @@ pub struct LotteryInfo {
     /// 个人奖品文案在 Record.detail 中，记录证据强度以防稀疏重放覆盖已知数量。
     #[serde(skip_serializing_if = "PrizeQuality::is_unknown")]
     pub prize_quality: PrizeQuality,
+    /// 旧账本缺失此字段，只有名称或推断单位时也不写入明确数量。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub personal_amount: Option<PersonalAmount>,
+    /// 本人零号礼物行缺少奖名且红包类型未确认时保留原数值，供后到的 rp_type 纠正单位。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_prize_count: Option<u64>,
 }
 
+// 去掉首尾空白和控制字符后按字符数截取，省略号另占一个字符。日志分段还需为它留出空间。
 pub(crate) fn bounded(value: &str, limit: usize) -> String {
     let mut chars = value.trim().chars().filter(|c| !c.is_control());
     let mut s: String = chars.by_ref().take(limit).collect();
@@ -54,6 +95,7 @@ pub(crate) fn bounded(value: &str, limit: usize) -> String {
     s
 }
 
+// 奖池总价与本人电池数共用百分之一电池的整数单位。直接拆出小数部分，避免浮点舍入影响旧文案核对。
 pub(crate) fn battery_value(price: u64) -> String {
     let (whole, fraction) = (price / 100, price % 100);
     match fraction {
@@ -78,7 +120,23 @@ fn red_gifts(v: &Value) -> Option<&Vec<Value>> {
         .find(|a| !a.is_empty())
 }
 
-/// 仅用于本次业务判断，不把未裁剪文案写入历史。
+/// 参与核对只使用当前接口的完整奖池，不从历史标题或截断过的展示文案反推。
+pub(crate) fn captain_pool(v: &Value) -> Option<&[Value]> {
+    let gifts = red_gifts(v)?;
+    let consistent = ["awards", "award_list", "awardList"].iter().all(|key| {
+        let raw = &v[*key];
+        raw.is_null() || raw.as_array().is_some_and(|pool| pool.is_empty() || pool == gifts)
+    });
+    let captain = gifts.iter().all(|gift| {
+        let a = text(&gift["gift_name"]).trim();
+        let b = text(&gift["giftName"]).trim();
+        (a.is_empty() || b.is_empty() || a == b) && captain_gift(if a.is_empty() { b } else { a })
+    });
+    (consistent && captain).then_some(gifts.as_slice())
+}
+
+/// 供引擎筛选本轮奖品，保留所选列表中全部非空名称。即使关键词在展示摘要之外，也要参与匹配。
+/// 多个列表或名称字段是否冲突由参与前的复核流程另行判断。
 pub(crate) fn filter_awards(v: &Value) -> String {
     let names = red_gifts(v).into_iter().flatten()
         .map(|gift| first(&[&gift["gift_name"], &gift["giftName"]]))
@@ -86,6 +144,7 @@ pub(crate) fn filter_awards(v: &Value) -> String {
     if names.is_empty() { text(&v["intimacy_desc"]).trim().into() } else { names.join("、") }
 }
 
+// 历史摘要只查看前十二项，分别限制单个名称和整段文字的长度。没有可用奖品名时改用亲密度说明。
 fn red_awards(v: &Value) -> String {
     let awards = red_gifts(v);
     let mut items = Vec::new();
@@ -120,6 +179,7 @@ fn requirement(kind: &str, v: &Value) -> String {
         &v["join_requirement_text"],
     ]);
     if kind == "red" && v["join_requirement"] == 2 && v["receive_type"] != 1 {
+        // 引擎写入的空值表示本轮未能确认本人资格。旧数据没有该字段时，只描述活动要求。
         let label = match v["_fans"] {
             Value::Bool(true) => "粉丝团资格已满足（接口确认）",
             Value::Bool(false) => "粉丝团资格未满足（接口确认）",
@@ -154,15 +214,37 @@ fn requirement(kind: &str, v: &Value) -> String {
     label.into()
 }
 
+/// 天选的参与方式以 join_type_text 为准；缺失时只为可确定的已知类型提供简短说明。
+/// 直接参与（0）没有额外文案时只记明确状态，不写入无信息量的展示标签。
+fn method(kind: &str, v: &Value) -> (String, bool) {
+    if kind != "anchor" {
+        return (String::new(), false);
+    }
+    let hint = first(&[&v["join_type_text"]]);
+    if !hint.is_empty() {
+        return (bounded(hint, 96), false);
+    }
+    match v["join_type"].as_u64() {
+        Some(0) => (String::new(), true),
+        Some(1) => ("赠送礼物".into(), false),
+        Some(2) => ("预约当前挂载的游戏".into(), false),
+        _ => (String::new(), false),
+    }
+}
+
 impl LotteryInfo {
     pub fn is_empty(&self) -> bool {
         self == &Self::default()
     }
 
+    /// 从单次响应提取展示字段。天选记录奖品份数，红包另记发包人、奖池和类型，个人奖项留给判奖流程填写。
     pub fn capture(kind: &str, host: &str, v: &Value) -> Self {
+        let (method, direct_join) = method(kind, v);
         let mut info = Self {
             host: bounded(host, 40),
             requirement: requirement(kind, v),
+            method,
+            direct_join,
             ..Self::default()
         };
         if kind == "red" {
@@ -198,24 +280,40 @@ impl LotteryInfo {
         info
     }
 
-    /// 旧账本可能只有奖池文案。混合奖池、截断或不完整的数量均不推断类型。
+    pub(crate) fn can_match_red_title(search: &str) -> bool {
+        [INTIMACY_TITLE, BATTERY_TITLE, CAPTAIN_TITLE].iter().any(|title| title.contains(search))
+    }
+
+    /// 自定义标题继续按原文展示。历史搜索与卡片使用相同的推断条件。
+    pub(crate) fn derived_red_title(&self, original: &str) -> Option<&'static str> {
+        match original {
+            "" | "人气红包" | "红包" => self.red_title(),
+            _ => None,
+        }
+    }
+
+    /// 优先使用已记录的类型线索。旧账本只剩奖池文案时，所有分项须指向同一类型才能据此推断。
+    /// 省略数量的名称可以识别，带乘号时则必须能解析完整的整数，截断标记会让匹配失败。
     pub fn red_title(&self) -> Option<&'static str> {
-        let pool_is = |names: [&str; 2]| {
+        let pool_is = |matches: fn(&str) -> bool| {
             self.awards.split('、').all(|part| {
                 let (name, count) = part.split_once('×').unwrap_or((part, "1"));
-                names.contains(&name.trim()) && count.parse::<u64>().is_ok()
+                matches(name.trim()) && count.parse::<u64>().is_ok()
             })
         };
-        if self.intimacy || (!self.battery && pool_is(["亲密度", "亲密度红包"])) {
-            Some("亲密度红包")
-        } else if self.battery || pool_is(["电池", "电池红包"]) {
-            Some("电池红包")
+        if self.intimacy || (!self.battery && pool_is(|s| matches!(s, "亲密度" | INTIMACY_TITLE))) {
+            Some(INTIMACY_TITLE)
+        } else if self.battery || pool_is(|s| matches!(s, "电池" | BATTERY_TITLE)) {
+            Some(BATTERY_TITLE)
+        } else if pool_is(captain_gift) {
+            Some(CAPTAIN_TITLE)
         } else {
             None
         }
     }
 
-    /// 同一抽奖的列表、详情和后续推送可能各缺一部分字段，明确的零价也要保留。
+    /// 同一场次的列表、详情和推送可能互缺字段。保留接收方已有的文案和明确零价，补齐其余展示信息。
+    /// 明确的红包类型可替换推断值，双方都只提供线索时才合并线索。参与和本人中奖证据由账本及判奖流程维护。
     pub fn fill_missing(&mut self, other: &Self) {
         if !self.explicit_red_type {
             if other.explicit_red_type {
@@ -242,6 +340,10 @@ impl LotteryInfo {
         if self.requirement.is_empty() {
             self.requirement.clone_from(&other.requirement);
         }
+        if self.method.is_empty() && !self.direct_join {
+            self.method.clone_from(&other.method);
+            self.direct_join = other.direct_join;
+        }
     }
 }
 
@@ -250,6 +352,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    // 既检查旧记录的读写兼容性，也固定证据强弱顺序，防止重排枚举后改变重复判奖的结果。
     #[test]
     fn prize_quality_preserves_legacy_encoding_and_order() {
         use PrizeQuality::*;
@@ -316,5 +419,81 @@ mod tests {
         assert_eq!(anchor.awards, "3 份");
         assert_eq!(anchor.requirement, "需要关注主播");
         assert!(anchor.sender.is_empty() && anchor.total_price.is_none());
+    }
+
+    // 取自真实天选响应：资格是关注主播，但参与方式还要求预约当前挂载的游戏。
+    #[test]
+    fn anchor_method_is_kept_apart_from_qualification() {
+        let raw = json!({
+            "id": 16674128, "join_type": 2, "require_type": 1, "require_value": 0,
+            "require_text": "关注主播", "join_type_text": "用户在本直播间预约当前挂载游戏",
+            "award_name": "bilibili限定周边（随机", "award_num": 1, "gift_num": 0
+        });
+        let info = LotteryInfo::capture("anchor", "弥月Mizuki", &raw);
+        assert_eq!(info.requirement, "关注主播");
+        assert_eq!(info.method, "用户在本直播间预约当前挂载游戏");
+        assert_eq!(info.awards, "1 份");
+
+        let reserve = LotteryInfo::capture("anchor", "", &json!({"join_type": 2, "require_type": 1}));
+        assert_eq!(reserve.requirement, "需要关注主播");
+        assert_eq!(reserve.method, "预约当前挂载的游戏");
+        let gift = LotteryInfo::capture("anchor", "", &json!({"join_type": 1, "require_type": 1}));
+        assert_eq!(gift.method, "赠送礼物");
+        let direct = LotteryInfo::capture("anchor", "", &json!({"join_type": 0, "require_type": 1}));
+        assert!(direct.method.is_empty());
+
+        // 旧账本没有 method/direct_join 字段；新账本保留已经记录的方式，不被稀疏响应覆盖。
+        let legacy: LotteryInfo = serde_json::from_str("{}").unwrap();
+        assert!(legacy.method.is_empty() && !legacy.direct_join);
+
+        // require_type 自带的兜底资格已非空，合并只补真正缺失的字段。
+        let mut sparse = LotteryInfo::capture("anchor", "", &json!({"require_type": 1}));
+        assert!(sparse.method.is_empty());
+        sparse.fill_missing(&info);
+        assert_eq!(sparse.requirement, "需要关注主播");
+        assert_eq!(sparse.method, info.method);
+        let mut missing = LotteryInfo::capture("anchor", "", &json!({}));
+        assert!(missing.requirement.is_empty());
+        missing.fill_missing(&info);
+        assert_eq!(missing.requirement, "关注主播");
+        assert_eq!(missing.method, info.method);
+
+        // 明确直接参与没有额外方式，不能从旧预约快照回填提示。
+        let mut changed = LotteryInfo::capture("anchor", "", &json!({"join_type": 0, "require_type": 1}));
+        assert!(changed.method.is_empty());
+        changed.fill_missing(&info);
+        assert_eq!(changed.requirement, "需要关注主播");
+        assert!(changed.method.is_empty());
+        let restored_direct: LotteryInfo =
+            serde_json::from_slice(&serde_json::to_vec(&changed).unwrap()).unwrap();
+        let mut sparse_again = LotteryInfo::capture("anchor", "", &json!({"require_type": 1}));
+        sparse_again.fill_missing(&restored_direct);
+        assert!(sparse_again.method.is_empty());
+
+        // 带 method 但无新标记的旧记录仍可补全稀疏响应；未证实的别名不当作参与方式。
+        let old_reserved: LotteryInfo =
+            serde_json::from_str(r#"{"method":"用户在本直播间预约当前挂载游戏"}"#).unwrap();
+        let mut from_legacy = LotteryInfo::capture("anchor", "", &json!({"require_type": 1}));
+        from_legacy.fill_missing(&old_reserved);
+        assert_eq!(from_legacy.method, old_reserved.method);
+        let unverified = LotteryInfo::capture(
+            "anchor",
+            "",
+            &json!({"joinType_text": "预约", "joinTypeText": "预约"}),
+        );
+        assert!(unverified.method.is_empty() && !unverified.direct_join);
+
+        // 空的展示方式和默认标记不写入旧记录，明确的直接参与状态能随快照保存。
+        let encoded = serde_json::to_value(&info).unwrap();
+        assert_eq!(encoded["method"].as_str(), Some(info.method.as_str()));
+        assert!(encoded.get("direct_join").is_none());
+        let encoded_direct = serde_json::to_value(&restored_direct).unwrap();
+        assert!(encoded_direct.get("method").is_none());
+        assert_eq!(encoded_direct["direct_join"].as_bool(), Some(true));
+        let round_trip: LotteryInfo = serde_json::from_slice(&serde_json::to_vec(&info).unwrap()).unwrap();
+        assert_eq!(round_trip, info);
+
+        let long = LotteryInfo::capture("anchor", "", &json!({"join_type_text": "预".repeat(500)}));
+        assert_eq!(long.method.chars().count(), 97);
     }
 }

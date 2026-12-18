@@ -6,6 +6,7 @@ use anyhow::{bail, ensure, Result};
 use serde::Deserialize;
 use serde_json::Value;
 use std::io::Read;
+// 原始单批和每层输入最多 4 MiB，嵌套各层展开的字节还要累计扣减同一个预算。
 const MAX: usize = 4 * 1024 * 1024;
 
 /// 按大端顺序写入 16 字节包头：总长度、头长度、协议版本、操作码和序号。
@@ -21,6 +22,7 @@ pub fn encode(op: u32, body: &[u8]) -> Vec<u8> {
 }
 
 /// 解码一次收到的字节批次；所有嵌套压缩包共享解压预算和包计数。
+/// 任一子包解析失败就丢弃整批结果，调用方不会收到错误位置之前的部分事件。
 pub fn decode(bytes: &[u8]) -> Result<Vec<(u32, Value)>> {
     let mut out = Vec::new();
     let mut budget = MAX;
@@ -28,6 +30,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<(u32, Value)>> {
     parse(bytes, 0, &mut budget, &mut packets, &mut out)?;
     Ok(out)
 }
+// 非业务弹幕只取命令名，未出现 cmd 按空串处理；无效 JSON 仍使本批失败，不静默吞掉协议损坏。
 #[derive(Deserialize)]
 struct Command { #[serde(default)] cmd: String }
 fn parse(bytes: &[u8], depth: usize, budget: &mut usize, packets: &mut usize, out: &mut Vec<(u32, Value)>) -> Result<()> {
@@ -43,6 +46,7 @@ fn parse(bytes: &[u8], depth: usize, budget: &mut usize, packets: &mut usize, ou
         let header = u16::from_be_bytes(b[4..6].try_into()?);
         let ver = u16::from_be_bytes(b[6..8].try_into()?);
         let op = u32::from_be_bytes(b[8..12].try_into()?);
+        // 固定字段只占前 16 字节。按声明的头长跳过扩展字段，总长则决定下一包的起点。
         ensure!(header >= 16 && size >= header as usize && size <= b.len(), "数据包长度非法");
         let data = &b[header as usize..size];
         if ver == 2 || ver == 3 {
@@ -54,12 +58,13 @@ fn parse(bytes: &[u8], depth: usize, budget: &mut usize, packets: &mut usize, ou
             // 多读一个字节用于判定超限，不能让解码器无界构建解压结果。
             reader.take((*budget + 1) as u64).read_to_end(&mut inflated)?;
             ensure!(inflated.len() <= *budget, "解压总量超过限制");
+            // 外层展开出的内层压缩包本身已计入预算，递归再扣其展开量，不能借嵌套重新获得 4 MiB 额度。
             *budget -= inflated.len();
             parse(&inflated, depth + 1, budget, packets, out)?;
         } else if ver > 3 { bail!("未知协议版本"); }
         else if op == 3 || op == 8 { push_event(op, data, out)?; }
         else if op == 5 {
-            // 普通聊天只读取命令字段，不为聊天正文构建和保存JSON树。
+            // 先只反序列化命令名，命中抽奖或红包后才为整条消息构建 JSON 树。
             let command: Command = serde_json::from_slice(data)?;
             if command.cmd.contains("ANCHOR_LOT") || command.cmd.contains("RED_POCKET") {
                 push_event(op, data, out)?;
@@ -84,6 +89,7 @@ fn push_event(op: u32, data: &[u8], out: &mut Vec<(u32, Value)>) -> Result<()> {
     #[test] fn roundtrip() { let b = encode(5, br#"{"cmd":"ANCHOR_LOT_START"}"#); assert_eq!(decode(&b).unwrap()[0].1["cmd"], "ANCHOR_LOT_START"); }
     #[test] fn discard_chat() { assert!(decode(&encode(5, br#"{"cmd":"DANMU_MSG","info":[1,2]}"#)).unwrap().is_empty()); }
     #[test] fn malformed() { let mut b = encode(5, b"{}"); b[3] = 255; assert!(decode(&b).is_err()); assert!(decode(&[0; 5]).is_err()); }
+    // 心跳也占输出名额，这批数据会先触发事件数限制，不能单独验证协议包计数上限。
     #[test] fn packet_limit() { let b = encode(3, &[]).repeat(4097); assert!(decode(&b).is_err()); }
     #[test] fn binary_heartbeat_replies_share_the_event_limit() {
         let ack = encode(3, &42u32.to_be_bytes());
@@ -101,6 +107,7 @@ fn push_event(op: u32, data: &[u8], out: &mut Vec<(u32, Value)>) -> Result<()> {
         let oversized = serde_json::json!({"code":0,"message":"a".repeat(64 * 1024)}).to_string();
         assert!(decode(&encode(8, oversized.as_bytes())).is_err());
     }
+    // 两种排列都超过同一批 64 项上限，防止认证或业务事件在某一顺序下绕过累计限制。
     #[test] fn mixed_authentication_and_lottery_responses_share_event_limit() {
         let mut packets = encode(8, br#"{"code":0}"#).repeat(64);
         packets.extend(encode(5, br#"{"cmd":"ANCHOR_LOT_START"}"#));

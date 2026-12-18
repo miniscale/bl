@@ -11,7 +11,7 @@ use gpui_kit::{
     rgb, App, Div, Hsla, ParentElement, Styled, Window,
 };
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path, rc::Rc};
+use std::{collections::BTreeMap, fs, path::Path, rc::Rc};
 
 /// 主窗口、勋章墙和浮层共用。主题色始终取自当前已应用的设置。
 #[derive(Clone, Copy)]
@@ -32,26 +32,31 @@ pub(crate) struct Palette {
 }
 
 impl Palette {
+    // 主色和选中衬底取运行中主题，其余中性色按当前深浅模式配对，避免读尚未保存的表单值。
     pub fn new(cx: &App) -> Self {
-        let dark = cx.theme().mode == ThemeMode::Dark;
+        Self::for_mode(cx.theme().mode == ThemeMode::Dark, cx.theme().primary, cx.theme().selection)
+    }
+
+    pub fn for_mode(dark: bool, accent: Hsla, tint: Hsla) -> Self {
         let tone = |light, night| rgb(if dark { night } else { light }).into();
         Self {
-            bg: tone(0xf3f5fa, 0x10141e),
-            panel: tone(0xffffff, 0x1a202e),
-            soft: tone(0xf4f6fa, 0x242c3d),
-            ink: tone(0x19243c, 0xeff3fc),
-            muted: tone(0x56657e, 0xb2bfd4),
-            line: tone(0xdfe5ef, 0x333e53),
-            accent: cx.theme().primary,
-            tint: cx.theme().selection,
+            bg: tone(0xf4f6fb, 0x10131b),
+            panel: tone(0xffffff, 0x191e2b),
+            soft: tone(0xf3f5fa, 0x242c3d),
+            ink: tone(0x18223a, 0xf1f4fc),
+            muted: tone(0x515f78, 0xbac5db),
+            line: tone(0xdce2ee, 0x38435a),
+            accent,
+            tint,
             green: tone(0x106a50, 0x69dfb5),
             amber: tone(0x925008, 0xffc47b),
-            blue: tone(0x245bb5, 0x8bbcff),
+            blue: tone(0x2057ac, 0x8bbcff),
             purple: tone(0x7041be, 0xc8aaff),
             danger: tone(0xb42349, 0xff9da9),
         }
     }
 
+    /// 中性标签和强调标签沿用主题背景，其他状态色降低不透明度后用作标签衬底。
     pub fn wash(self, color: Hsla) -> Hsla {
         if color == self.muted {
             self.soft
@@ -68,10 +73,12 @@ pub fn sidebar_width(collapsed: bool) -> f32 {
     if collapsed { 64. } else { 188. }
 }
 
+/// 先将窗口宽度折回默认字号，再扣除当前侧栏和两侧留白，避免字号缩放被计算两次。
 pub fn content_width(width: f32, scale: f32, collapsed: bool) -> f32 {
     (width / scale - sidebar_width(collapsed) - 40.).max(0.)
 }
 
+// 枚举按小写下划线格式保存。记录页默认使用列表，勋章墙在偏好默认值中单独指定卡片模式。
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewMode {
@@ -80,16 +87,77 @@ pub enum ViewMode {
     Cards,
 }
 
-/// 每个数据页独立记忆展示模式；缺失字段使用默认值，兼容较早的偏好文件。
+/// 趋势图的两项指标共用此偏好。新版模式在旧版本中回退为柱状图，保留其余偏好。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TrendChartMode {
+    Line,
+    #[default]
+    #[serde(other)]
+    Bar,
+}
+
+// 勋章筛选属于界面偏好，不改勋章任务的实际选择；highlights 记录边框高亮条件，可同时启用多项。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MedalFilters {
+    pub filter: crate::medal::Filter,
+    pub search: String,
+    pub highlights: Vec<crate::medal::Filter>,
+    pub show_task_details: bool,
+    pub hide_completed_task_progress: bool,
+}
+
+impl Default for MedalFilters {
+    fn default() -> Self {
+        Self {
+            filter: Default::default(),
+            search: String::new(),
+            highlights: Vec::new(),
+            show_task_details: true,
+            hide_completed_task_progress: false,
+        }
+    }
+}
+
+/// 仅用于本机展示，以添加时的房间号为键。移除后保留，撤销或重新添加时可恢复。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RoomLabel {
+    pub group: String,
+    pub note: String,
+    pub pinned: bool,
+}
+
+/// 内置条件与用户自定义的同名分组可以同时存在。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomGroup {
+    Pinned,
+    Ungrouped,
+    Named(String),
+}
+
+/// 各记录页和勋章墙分别保存展示模式，旧版偏好文件缺失字段取默认值。
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Preferences {
+    // 侧栏、页面模式、筛选与房间标记共用一个本地偏好文件，与 Config 的草稿/保存流程独立。
     pub sidebar_collapsed: bool,
     pub pending: ViewMode,
     pub active: ViewMode,
     pub ended: ViewMode,
     pub history: ViewMode,
     pub medals: ViewMode,
+    pub room_filter: crate::room_filter::RoomFilter,
+    pub room_filter_open: bool,
+    pub room_search: String,
+    pub room_group: Option<RoomGroup>,
+    pub room_labels: BTreeMap<u64, RoomLabel>,
+    pub soon_first: bool,
+    pub daily_backup: bool,
+    pub medal_filters: MedalFilters,
+    pub trends_chart_mode: TrendChartMode,
 }
 
 impl Default for Preferences {
@@ -101,22 +169,44 @@ impl Default for Preferences {
             ended: ViewMode::List,
             history: ViewMode::List,
             medals: ViewMode::Cards,
+            room_filter: Default::default(),
+            room_filter_open: false,
+            room_search: String::new(),
+            room_group: None,
+            room_labels: BTreeMap::new(),
+            soon_first: false,
+            daily_backup: false,
+            medal_filters: Default::default(),
+            trends_chart_mode: TrendChartMode::Bar,
         }
     }
 }
 
 impl Preferences {
+    // source 始终是配置中的原始房间号；未保存标记的房间也属于未分组，不能要求先有标签。
+    pub fn matches_group(&self, source: u64) -> bool {
+        match &self.room_group {
+            None => true,
+            Some(RoomGroup::Pinned) => self.room_labels.get(&source).is_some_and(|r| r.pinned),
+            Some(RoomGroup::Ungrouped) => self.room_labels.get(&source).is_none_or(|r| r.group.is_empty()),
+            Some(RoomGroup::Named(name)) => self.room_labels.get(&source).is_some_and(|r| &r.group == name),
+        }
+    }
+
+    /// 首次使用时文件可以不存在。读取失败或格式错误要交给调用方提示，避免将损坏误判为首次启动。
     pub fn load(directory: &Path) -> Result<Self> {
         let path = directory.join("ui-preferences.json");
-        match fs::read(&path) {
-            Ok(data) => serde_json::from_slice(&data).context("界面显示偏好格式无效"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error).context("读取界面显示偏好失败"),
-        }
+        let Some(data) = crate::store::read_limited(&path, 2 * 1024 * 1024)
+            .context("读取界面显示偏好失败")?
+        else {
+            return Ok(Self::default());
+        };
+        serde_json::from_slice(&data).context("界面显示偏好格式无效")
     }
 
     pub fn save(&self, directory: &Path) -> Result<()> {
         // 通过临时文件替换，避免直接截断旧偏好；保存不触及监控配置。
+        // 临时路径固定，调用方应串行保存；错误向上传递，由页面决定保留旧状态或稍后重试。
         fs::create_dir_all(directory).context("创建界面偏好目录失败")?;
         let temporary = directory.join("ui-preferences.tmp");
         fs::write(&temporary, serde_json::to_vec_pretty(self)?).context("写入界面显示偏好失败")?;
@@ -126,12 +216,15 @@ impl Preferences {
 
 /// 同时计入卡片间距和字体缩放，计算可读列数，并保证结果落在 1 到 maximum 的范围内。
 pub fn card_columns(width: f32, scale: f32, minimum: f32, maximum: u16) -> u16 {
+    // minimum 是默认字号下的目标卡宽；与默认间距一同缩放后再和可用逻辑像素宽度比较。
     let scale = scale.max(0.5);
     card_columns_with_gap(width, minimum * scale, 12. * scale, maximum)
 }
 
 /// 返回列数和按默认字号折算的卡宽。配置的卡间距不随字体缩放。
 pub fn record_grid(width: f32, scale: f32, gap: f32) -> (u16, f32) {
+    // width 已是实际可用宽度，scale 来自已校验的正字号；列数选好后反算单卡的默认字号宽度。
+    // 先加一个 gap 再平均，等价于只在相邻卡片间扣除间距，末列右侧不多扣一份。
     let columns = card_columns_with_gap(width, 304. * scale, gap, 6);
     let card_width = ((width + gap) / columns as f32 - gap).max(0.) / scale;
     (columns, card_width)
@@ -139,6 +232,7 @@ pub fn record_grid(width: f32, scale: f32, gap: f32) -> (u16, f32) {
 
 /// 宽度和间距均为逻辑像素；计算时只扣除相邻卡片间的 N - 1 个间距。
 pub fn card_columns_with_gap(width: f32, minimum: f32, gap: f32, maximum: u16) -> u16 {
+    // N 列需要 N * minimum + (N - 1) * gap；整理为此商后向下取整，再限制上下界。
     (((width.max(0.) + gap) / (minimum + gap)).floor() as u16)
         .clamp(1, maximum.max(1))
 }
@@ -150,6 +244,7 @@ pub fn view_switch(
     cx: &App,
     on_change: impl Fn(&ViewMode, &mut Window, &mut App) + 'static,
 ) -> Div {
+    // 控件本身不改偏好；共享回调由父页面持有保存与回滚策略，同组按钮以模式区分元素身份。
     let on_change = Rc::new(on_change);
     let p = Palette::new(cx);
     div()
@@ -196,6 +291,9 @@ mod tests {
 
     #[test]
     fn display_preferences_roundtrip_without_monitoring_config() {
+        use crate::medal::Filter;
+        use crate::room_filter::{Connection, Live, RoomFilter};
+
         let directory = std::env::temp_dir().join(format!(
             "bili-ui-preferences-{}-{}",
             std::process::id(),
@@ -213,10 +311,51 @@ mod tests {
             pending: ViewMode::Cards,
             active: ViewMode::List,
             medals: ViewMode::List,
+            room_filter: RoomFilter {
+                live: Some(Live::Streaming),
+                connection: Some(Connection::Listening),
+            },
+            room_filter_open: true,
+            room_search: "直播标题 123".into(),
+            room_group: Some(RoomGroup::Named("常看".into())),
+            room_labels: BTreeMap::from([(
+                123,
+                RoomLabel {
+                    group: "常看".into(),
+                    note: "周末开播".into(),
+                    pinned: true,
+                },
+            )]),
+            soon_first: true,
+            daily_backup: true,
+            trends_chart_mode: TrendChartMode::Line,
+            medal_filters: MedalFilters {
+                filter: Filter::Selected,
+                search: "勋章名".into(),
+                highlights: vec![Filter::Live, Filter::NoFeed, Filter::Lit],
+                show_task_details: false,
+                hide_completed_task_progress: true,
+            },
             ..Preferences::default()
         };
         preferences.save(&directory).unwrap();
         assert_eq!(Preferences::load(&directory).unwrap(), preferences);
+        let cleared = Preferences {
+            room_filter: Default::default(),
+            room_search: String::new(),
+            room_group: None,
+            medal_filters: MedalFilters {
+                highlights: preferences.medal_filters.highlights.clone(),
+                show_task_details: preferences.medal_filters.show_task_details,
+                hide_completed_task_progress: preferences.medal_filters.hide_completed_task_progress,
+                ..Default::default()
+            },
+            ..preferences
+        };
+        cleared.save(&directory).unwrap();
+        assert_eq!(Preferences::load(&directory).unwrap(), cleared);
+        assert!(!cleared.medal_filters.show_task_details);
+        assert!(cleared.medal_filters.hide_completed_task_progress);
         assert!(!directory.join("config.json").exists());
         fs::write(
             directory.join("ui-preferences.json"),
@@ -236,14 +375,125 @@ mod tests {
     }
 
     #[test]
+    fn old_room_filter_json_keeps_all_enum_names_and_optional_defaults() {
+        use crate::room_filter::{Connection, Live, RoomFilter};
+
+        for (live, live_name) in [
+            (None, None),
+            (Some(Live::Streaming), Some("streaming")),
+            (Some(Live::Replay), Some("replay")),
+            (Some(Live::Offline), Some("offline")),
+            (Some(Live::Unknown), Some("unknown")),
+        ] {
+            for (connection, connection_name) in [
+                (None, None),
+                (Some(Connection::Listening), Some("listening")),
+                (Some(Connection::Polling), Some("polling")),
+                (Some(Connection::Pending), Some("pending")),
+                (Some(Connection::Paused), Some("paused")),
+            ] {
+                let legacy = serde_json::json!({
+                    "room_filter": {"live": live_name, "connection": connection_name},
+                    "room_filter_open": true,
+                    "room_search": "旧查询",
+                });
+                let preferences: Preferences = serde_json::from_value(legacy.clone()).unwrap();
+                assert_eq!(preferences.room_filter, RoomFilter { live, connection });
+                assert!(preferences.room_filter_open);
+                assert_eq!(preferences.room_search, "旧查询");
+                let saved = serde_json::to_value(&preferences).unwrap();
+                assert_eq!(saved["room_filter"], legacy["room_filter"]);
+                assert_eq!(serde_json::from_value::<Preferences>(saved).unwrap(), preferences);
+            }
+        }
+        for (json, expected) in [
+            (r#"{}"#, RoomFilter::default()),
+            (r#"{"room_filter":{}}"#, RoomFilter::default()),
+            (r#"{"room_filter":{"live":null,"connection":null}}"#, RoomFilter::default()),
+            (r#"{"room_filter":{"live":"streaming"}}"#, RoomFilter { live: Some(Live::Streaming), connection: None }),
+            (r#"{"room_filter":{"connection":"paused"}}"#, RoomFilter { live: None, connection: Some(Connection::Paused) }),
+        ] {
+            let preferences: Preferences = serde_json::from_str(json).unwrap();
+            assert_eq!(preferences.room_filter, expected);
+            let saved = serde_json::to_string(&preferences).unwrap();
+            assert_eq!(serde_json::from_str::<Preferences>(&saved).unwrap(), preferences);
+        }
+    }
+
+    #[test]
+    fn old_medal_filters_keep_details_visible_and_preserve_filters() {
+        let preferences: Preferences = serde_json::from_str(
+            r#"{"medal_filters":{"filter":"selected","search":"保留","highlights":["live"]}}"#,
+        ).unwrap();
+        assert!(preferences.medal_filters.show_task_details);
+        assert_eq!(preferences.medal_filters.filter, crate::medal::Filter::Selected);
+        assert_eq!(preferences.medal_filters.search, "保留");
+        assert_eq!(preferences.medal_filters.highlights, [crate::medal::Filter::Live]);
+        assert!(!preferences.medal_filters.hide_completed_task_progress);
+    }
+
+    #[test]
+    fn preferences_load_bounds_file_size_without_treating_it_as_missing() {
+        let directory = std::env::temp_dir().join(format!(
+            "bili-ui-preferences-limit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("ui-preferences.json");
+        let mut data = br#"{"sidebar_collapsed":true}"#.to_vec();
+        data.resize(2 * 1024 * 1024, b' ');
+        fs::write(&path, &data).unwrap();
+        assert_eq!(
+            Preferences::load(&directory).unwrap(),
+            Preferences {
+                sidebar_collapsed: true,
+                ..Preferences::default()
+            }
+        );
+        data.push(b' ');
+        fs::write(&path, &data).unwrap();
+        let error = Preferences::load(&directory).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("读取界面显示偏好失败") && message.contains("2097152"),
+            "{message}"
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn trends_chart_preference_is_backward_and_forward_compatible() {
+        for (json, expected) in [
+            (r#"{"sidebar_collapsed":true,"room_search":"保留"}"#, TrendChartMode::Bar),
+            (r#"{"sidebar_collapsed":true,"room_search":"保留","trends_chart_mode":"future-mode"}"#, TrendChartMode::Bar),
+            (r#"{"sidebar_collapsed":true,"room_search":"保留","trends_chart_mode":"line"}"#, TrendChartMode::Line),
+        ] {
+            let preferences: Preferences = serde_json::from_str(json).unwrap();
+            assert_eq!(preferences.trends_chart_mode, expected);
+            assert!(preferences.sidebar_collapsed);
+            assert_eq!(preferences.room_search, "保留");
+            let saved = serde_json::to_string(&preferences).unwrap();
+            assert!(saved.contains(if expected == TrendChartMode::Line {
+                "\"trends_chart_mode\":\"line\""
+            } else { "\"trends_chart_mode\":\"bar\"" }));
+            assert_eq!(serde_json::from_str::<Preferences>(&saved).unwrap(), preferences);
+        }
+    }
+
+    #[test]
     fn page_width_tracks_sidebar_and_scaled_fonts() {
         assert_eq!(content_width(1200., 1., false), 972.);
         assert_eq!(content_width(1200., 1., true), 1096.);
-        let scale = 18. / 14.;
-        let width = content_width(960., scale, false);
+        let scale = crate::model::MAX_UI_FONT_SIZE as f32 / 14.;
+        let minimum = crate::model::MIN_WINDOW_WIDTH as f32;
+        let width = content_width(minimum, scale, false);
         assert!((510.0..530.0).contains(&width));
         assert_eq!(record_grid((width - 12.) * scale, scale, 8.).0, 1);
-        assert_eq!(record_grid((content_width(960., scale, true) - 12.) * scale, scale, 8.).0, 2);
+        assert_eq!(record_grid((content_width(minimum, scale, true) - 12.) * scale, scale, 8.).0, 2);
         assert_eq!(content_width(100., scale, false), 0.);
     }
 
@@ -252,7 +502,7 @@ mod tests {
         assert_eq!(record_grid(948., 1., 8.), (3, 932. / 3.));
         assert_eq!(record_grid(948., 1., 24.), (2, 462.));
         assert_eq!(record_grid(708., 1., 8.), (2, 350.));
-        assert_eq!(record_grid(636., 18. / 14., 8.).0, 1);
+        assert_eq!(record_grid(636., crate::model::MAX_UI_FONT_SIZE as f32 / 14., 8.).0, 1);
         assert_eq!(record_grid(1668., 1., 8.).0, 5);
         assert_eq!(record_grid(0., 1., 8.), (1, 0.));
     }

@@ -1,41 +1,191 @@
 //! GPUI 主窗口渲染树：导航、工作台、参与记录、账号及设置表单。
 //!
-//! 只读取展示快照并绑定交互，配置持久化、线程停止等状态变更统一调用父模块的方法。
-use super::room_filter::{Connection, Live, RoomFilter};
+//! 按展示快照组织页面，处理导航、滚动位置和弹窗交互。配置保存与监控启停交给主窗口的状态管理方法。
+use crate::room_filter::{self, Connection, Live, RoomFilter};
 use super::*;
 use gpui_kit::{
     assets::IconName,
+    component::checkbox::Checkbox,
     component::menu::{DropdownMenu, PopupMenuItem},
     component::{tooltip::Tooltip, WindowExt as _},
 };
 
 use crate::ui_layout::{self, Palette};
+use crate::ui_scroll::{dialog_scroll_area, scroll_area};
+
+#[path = "ui_log_center.rs"]
+pub(super) mod log_center;
+#[path = "ui_convenience.rs"]
+mod convenience;
+#[path = "ui_room_groups.rs"]
+mod room_groups;
+#[path = "ui_history_tools.rs"]
+mod history_tools;
+#[path = "ui_claims.rs"]
+pub(super) mod claims;
+#[path = "ui_trends.rs"]
+mod trends;
+#[path = "ui_presets.rs"]
+mod presets;
+#[path = "ui_backups.rs"]
+pub(super) mod backups;
+#[path = "ui_webdav.rs"]
+pub(super) mod webdav;
+#[path = "ui_backup_sync.rs"]
+pub(super) mod backup_sync;
+#[path = "ui_inbox.rs"]
+pub(super) mod inbox;
+#[path = "ui_import.rs"]
+pub(super) mod import;
+#[path = "ui_storage.rs"]
+mod storage;
+#[path = "ui_shortcuts.rs"]
+mod shortcuts;
+#[path = "ui_about.rs"]
+mod about;
 
 #[cfg(test)]
 #[path = "ui_render_tests.rs"]
 mod render_tests;
 
+#[cfg(test)]
+#[path = "ui_live_time_tests.rs"]
+mod live_time_tests;
+
 #[track_caller]
-fn text(value: impl Into<SharedString>) -> Stateful<Div> {
+pub(super) fn text(value: impl Into<SharedString>) -> Stateful<Div> {
     let value = value.into();
     let caller = std::panic::Location::caller();
     // 辅助函数可能在没有独立键值父元素的环境中生成多个标签。
     // 将调用位置和文本一起纳入元素身份，降低不同无障碍标签共用身份的风险。
     let id: SharedString = format!("label:{}:{}:{}", caller.file(), caller.line(), value).into();
+    selectable_label(id, value)
+}
+
+fn selectable_label(id: impl Into<ElementId>, value: SharedString) -> Stateful<Div> {
     div()
         .id(id)
         .role(Role::Label)
         .aria_value(value.clone())
-        .child(value)
+        .cursor_text()
+        .child(gpui_kit::base::SelectableText::new("content", value))
 }
 fn icon(name: IconName) -> Icon {
     Icon::new(name).size_4()
 }
-fn row() -> Div {
+pub(super) fn row() -> Div {
     div().flex().items_center().gap_3()
 }
 fn col() -> Div {
     div().flex().flex_col().gap_3()
+}
+fn room_time_text(label: String, p: Palette) -> Div {
+    // 开播时间始终位于独立列并保持单行；列宽按字号缩放，不折行占用相邻列。
+    #[cfg(test)]
+    let sample = label.clone();
+    let label = div().whitespace_nowrap().child(text(label).text_xs().text_color(p.muted));
+    #[cfg(test)]
+    let label = label.on_children_prepainted(move |bounds, _, _| {
+        if live_time_tests::ACTIVE.get() {
+            live_time_tests::TEXT.with_borrow_mut(|samples| samples.push((sample.clone(), bounds)));
+        }
+    });
+    label
+}
+
+fn room_title_text(label: String, p: Palette) -> Div {
+    #[cfg(test)]
+    let sample = label.clone();
+    let label = div().flex_1().min_w_0()
+        .child(text(label).truncate().flex_1().min_w_0().text_color(p.ink));
+    #[cfg(test)]
+    let label = label.on_children_prepainted(move |bounds, _, _| {
+        if live_time_tests::ACTIVE.get() {
+            live_time_tests::TEXT.with_borrow_mut(|samples| samples.push((sample.clone(), bounds)));
+        }
+    });
+    label
+}
+
+fn room_header_row(header: Div) -> Div {
+    #[cfg(test)]
+    let header = header.on_children_prepainted(|bounds, _, _| {
+        if live_time_tests::ACTIVE.get() {
+            live_time_tests::HEADER.with_borrow_mut(|samples| *samples = bounds);
+        }
+    });
+    header
+}
+
+/// 直播间表格列宽，单位 rem（随字号缩放）。
+/// 标题与开播时间始终各占独立列；可用宽度不足时只压缩列宽，不把标题和时间并回同一格。
+#[derive(Clone, Copy)]
+struct RoomColumns {
+    host: f32,
+    time: f32,
+    live: f32,
+    connection: f32,
+    ops: f32,
+    row_height: f32,
+    toolbar_labels: bool,
+}
+
+impl RoomColumns {
+    /// 顶部栏标签与完整列宽需要约 48rem；最小窗口配合最大字号时可用宽度约 40rem，此时只压缩列宽。
+    fn for_available(available_rem: f32, compact_layout: bool) -> Self {
+        let row_height = if compact_layout { 2.5 } else { 3. };
+        if available_rem >= 48. {
+            Self {
+                host: 10.,
+                time: 11.,
+                live: 4.25,
+                connection: 3.25,
+                ops: 8.5,
+                row_height,
+                toolbar_labels: true,
+            }
+        } else {
+            Self {
+                host: 7.5,
+                time: 9.5,
+                live: 3.75,
+                connection: 2.75,
+                ops: 8.25,
+                row_height,
+                toolbar_labels: false,
+            }
+        }
+    }
+
+    /// 扣除行内左右留白（px_3 + pr_5 共 2rem）和 5 个 gap_2 后，标题列还能分到的宽度。
+    #[cfg(test)]
+    fn title_width(self, available_rem: f32) -> f32 {
+        available_rem - (self.host + self.time + self.live + self.connection + self.ops) - 2. - 5. * 0.5
+    }
+}
+const RECORD_MISSING_MESSAGE: &str = "当前记录中找不到这场抽奖，已打开全部记录";
+fn feedback_action(target: Option<crate::notification::Target>) -> &'static str {
+    match target {
+        Some(target) => inbox::notice_action_label(target),
+        None => "全屏查看运行动态",
+    }
+}
+/// 使用点击时的账本快照定位记录。待参与筛选与目标不一致时改为全部，确保目标可见。
+fn resolve_record_notice(
+    key: crate::notification::RecordId,
+    rows: &[crate::ledger::Record],
+    now: u64,
+    current_filter: PendingFilter,
+) -> (Option<crate::ledger::Record>, RecordPage, PendingFilter) {
+    let Some(row) = key.find(rows) else {
+        return (None, RecordPage::History, current_filter);
+    };
+    let page = crate::lottery_display::record_destination(row, now);
+    let filter = match page {
+        RecordPage::Pending(target) if target != current_filter => PendingFilter::All,
+        _ => current_filter,
+    };
+    (Some(row.clone()), page, filter)
 }
 fn card(p: Palette) -> Div {
     col()
@@ -52,9 +202,10 @@ fn badge(label: impl Into<SharedString>, color: Hsla, p: Palette) -> Div {
         .whitespace_nowrap()
         .px_2()
         .py(px(2.))
-        .rounded_md()
+        .rounded_full()
         .bg(p.wash(color))
         .text_color(color)
+        .font_weight(FontWeight::MEDIUM)
         .text_xs()
         .child(text(label))
 }
@@ -78,8 +229,7 @@ fn empty(title: &'static str, body: &'static str, name: IconName, p: Palette) ->
         .child(div().font_weight(FontWeight::SEMIBOLD).child(text(title)))
         .child(div().text_sm().text_color(p.muted).child(text(body)))
 }
-/// 悬停时限制长文本行数，打开详情后保留完整内容和独立滚动区。
-fn detail_body(entry: &RecordRow, p: Palette, compact: bool) -> Div {
+fn detail_body(entry: &RecordRow, p: Palette) -> Div {
     let title = entry.record.display_title();
     let title = if title.is_empty() { entry.kind_label.clone() } else { title.to_owned() };
     col()
@@ -88,45 +238,156 @@ fn detail_body(entry: &RecordRow, p: Palette, compact: bool) -> Div {
         .text_sm()
         .text_color(p.ink)
         .child(
-            row().p_3().mb_1().bg(p.soft).rounded_lg()
+            row().p_3().mb_1().bg(p.soft).rounded_lg().items_start()
                 .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD)
-                    .child(text(title).when(compact, |t| t.line_clamp(2))))
+                    .child(text(title)))
                 .child(badge(entry.status_label, LotteryApp::record_color(entry, p), p)),
         )
         .children(entry.detail_fields().into_iter().map(|(label, value)| {
-            row().id(label).items_start().gap_2().px_2().flex_shrink_0().when(!compact, |r| r.py_1())
+            row().id(label).items_start().gap_2().px_2().py_1().flex_shrink_0().rounded_md()
+                .hover(move |s| s.bg(p.soft))
                 .child(div().w(rems(5.)).flex_shrink_0().text_color(p.muted).child(text(label)))
-                .child(div().flex_1().min_w_0().child(text(value).when(compact, |t| t.line_clamp(2))))
+                .child(div().flex_1().min_w_0().child(text(value)))
         }))
 }
 
-fn show_record(item: Rc<RecordRow>, window: &mut Window, cx: &mut App) {
+fn log_detail_row(
+    item: Stateful<Div>,
+    p: Palette,
+    button: Button,
+    open: impl Fn(&mut Window, &mut App) + Clone + 'static,
+) -> Stateful<Div> {
+    let button_open = open.clone();
+    item.cursor_pointer()
+        .hover(|style| style.bg(p.soft))
+        .on_click(move |_, window, cx| {
+            // 松开鼠标也可能是在结束拖选，保留选区供复制。
+            if !gpui_kit::base::TextSelection::has_selection(window, cx) {
+                open(window, cx);
+            }
+        })
+        .child(button.on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            button_open(window, cx);
+        }))
+}
+
+// 列表可能只显示筛选后的部分事件。拼接详情时回到完整的实时快照，才能找到同次请求的其他阶段。
+fn show_log_detail(selected: &LogEntry, owner: &Entity<LotteryApp>, window: &mut Window, cx: &mut App) {
+    let rows = &owner.read(cx).logs;
+    let detail: SharedString = if selected.request.is_none() {
+        data::live_log(selected, &owner.read(cx).shared).into_owned().into()
+    } else { data::log_detail(selected, rows).into() };
+    let response = data::log_response(selected, rows).map(|json| SharedString::from(json.to_owned()));
+    let title = if selected.request.is_some() { "请求详情" } else { "运行动态详情" };
+    open_log_dialog(title, detail, response, None, window, cx);
+}
+
+fn open_log_dialog(title: &'static str, detail: SharedString, response: Option<SharedString>,
+    archived: Option<(crate::log_archive::Archive, i64)>, window: &mut Window, cx: &mut App) {
+    // 归档正文异步读取，先预留显示宽度。完整正文用于复制，弹窗只渲染限制长度后的预览。
+    let wide = response.is_some() || archived.is_some();
+    let content = Rc::new(RefCell::new((response.map(|json| {
+        let preview = SharedString::from(data::response_preview(&json));
+        (json, preview)
+    }), archived.as_ref().map(|_| SharedString::from("正在读取已保存的响应…")))));
+    if let Some((archive, seq)) = archived {
+        // 只更新发起查询的弹窗，关闭后即使查询返回也不会重新弹出。
+        let target = Rc::downgrade(&content);
+        let task = cx.background_executor().spawn(async move {
+            archive.response(seq).map(|body| body.map(|json| {
+                let preview = data::response_preview(&json);
+                (json, preview)
+            }))
+        });
+        window.spawn(cx, async move |cx| {
+            let result = task.await;
+            let Some(target) = target.upgrade() else { return };
+            let mut state = target.borrow_mut();
+            *state = match result {
+                Ok(Some((json, preview))) => (Some((json.into(), preview.into())), None),
+                Ok(None) => (None, Some("此请求暂无已保存的正文。请确认已开启「保存响应正文」，并在收到有效 JSON 后重新打开详情。".into())),
+                Err(e) => (None, Some(format!("读取响应正文失败，请重新打开详情。{e:#}").into())),
+            };
+            drop(state);
+            let _ = cx.update(|window, _| window.refresh());
+        }).detach();
+    }
+    let feedback = Rc::new(std::cell::Cell::new(""));
+    let scroll = ScrollHandle::new();
     window.open_dialog(cx, move |dialog, window, cx| {
-        dialog.title(format!("{}详情", item.kind_label))
-            .width((cx.theme().font_size * 32.).min(window.viewport_size().width * 0.9))
-            .child(div().id("record-detail-scroll").overflow_y_scroll()
-                .max_h(window.viewport_size().height * 0.65)
-                .child(detail_body(&item, Palette::new(cx), false)))
+        let (body, status) = content.borrow().clone();
+        let (response, preview) = body.unzip();
+        #[cfg(test)]
+        if LOG_TEST_ACTUAL_VIEWPORT.get() {
+            LOG_TEST_RESPONSE.set(response.as_ref().map(|json| json.to_string()));
+            LOG_TEST_DETAIL.set(detail.to_string());
+        }
+        let p = Palette::new(cx);
+        let copy_button = |id: &'static str, label: &'static str, success: &'static str, content: SharedString| {
+            let feedback = feedback.clone();
+            Button::new(id).small().icon(IconName::Copy).label(label).accessibility_label(label)
+                .on_click(move |_, window, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(content.to_string()));
+                    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+                    feedback.set(if copied.as_deref() == Some(content.as_ref()) { success } else { "复制未确认，请重试" });
+                    window.refresh();
+                })
+        };
+        // 隐藏窗口测试同步派发下一次点击，避免尚未退出的遮罩拦截列表事件。
+        #[cfg(test)]
+        let dialog = dialog.entrance(gpui_kit::component::dialog::DialogEntrance::None);
+        let actions = row().mt_2().flex_wrap().justify_end()
+            .child(div().flex_1().text_xs().text_color(p.muted).child(if feedback.get().is_empty() { "拖选文字后按 Ctrl+C 复制" } else { feedback.get() }))
+            .child(copy_button("copy-log-detail", "复制详情", "已复制详情", detail.clone())
+                .tooltip("复制当前日志详情"))
+            .when_some(response.clone(), |actions, json| actions.child(
+                copy_button("copy-log-response", "复制响应", "已复制响应", json).primary()
+                    .tooltip("复制完整响应 JSON；脱敏由采集时设置决定，分享前请检查凭据和个人信息")));
+        #[cfg(test)]
+        let actions = actions.on_children_prepainted(|cells, _, _| {
+            if LOG_TEST_ACTUAL_VIEWPORT.get() { LOG_TEST_ACTIONS.set(cells); }
+        });
+        dialog.title(title)
+            .width((cx.theme().font_size * if wide { 46. } else { 36. }).min(window.viewport_size().width * 0.9))
+            .child(dialog_scroll_area(
+                "log-detail-scroll", &scroll, window.viewport_size().height * 0.55,
+                div().rounded_lg().p_3().bg(p.soft).text_color(p.ink).text_sm()
+                    .child(selectable_label("log-detail-body", detail.clone()))
+                    .when_some(status, |area, msg| area.child(text(msg).mt_3().text_color(p.muted)))
+                    .when_some(preview.clone(), |area, json| area
+                        .child(div().mt_3().pt_3().mb_2().border_t_1().border_color(p.line)
+                            .font_weight(FontWeight::SEMIBOLD).child(text("响应正文")))
+                        .child(selectable_label("log-response-json", json).min_w_0())),
+            ))
+            .child(actions)
     });
 }
 
-fn record_hover(target: Stateful<Div>, entry: &Rc<RecordRow>, p: Palette) -> Stateful<Div> {
-    let entry = entry.clone();
-    target.tooltip_show_delay(Duration::from_millis(400)).hoverable_tooltip(move |window, cx| {
-        let entry = entry.clone();
-        Tooltip::element(move |window, cx| {
-            let width = (cx.theme().font_size * 26.).min(window.viewport_size().width * 0.85);
-            col().w(width).gap_2().p_2()
-                .child(detail_body(&entry, p, true).max_h(window.viewport_size().height * 0.75).overflow_hidden())
-                .child(div().text_xs().text_color(p.accent).child(text("点击记录上的详情按钮可查看完整内容")))
-        }).bg(p.panel).border_color(p.line).rounded_lg().build(window, cx)
-    })
+#[cfg(test)]
+thread_local! {
+    static LOG_TEST_ACTUAL_VIEWPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOG_TEST_RESPONSE: RefCell<Option<String>> = const { RefCell::new(None) };
+    static LOG_TEST_DETAIL: RefCell<String> = const { RefCell::new(String::new()) };
+    static LOG_TEST_ACTIONS: std::cell::Cell<Vec<Bounds<Pixels>>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
+#[path = "ui_record_detail.rs"]
+mod record_detail;
+use record_detail::show_record;
+
 impl Page {
+    fn log_center_entry(self) -> Self {
+        match self {
+            Self::Dashboard => Self::LogArchive,
+            _ => Self::LogCenter,
+        }
+    }
+
     fn help(self) -> &'static str {
         match self {
             Self::Dashboard => "工作台 · 管理监控房间，查看直播状态和运行日志。",
+            Self::LogCenter | Self::LogArchive => "日志中心 · 查看运行动态，查询、导出或清理历史日志。",
             Self::Pending => "待参与 · 尚未开奖的未参与和已跳过活动。打开列表不会提交参与。",
             Self::Active => "正在参与 · 查看已参与或提交后仍待确认的活动。",
             Self::Ended => "已结束 · 查看开奖结果和补查状态。结果未知时请核对官方记录。",
@@ -158,18 +419,18 @@ impl LotteryApp {
                         div()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(text(if self.preview {
+                            .child(if self.preview {
                                 "B站直播抽奖助手 · 示例预览"
                             } else {
                                 "B站直播抽奖助手"
-                            })),
+                            }),
                     ),
             )
     }
     pub(super) fn activate_notice(&mut self, target: crate::notification::Target, window: &mut Window, cx: &mut Context<Self>) {
         use crate::notification::Target;
         if self.exiting || self.preview { return; }
-        // 兼容托盘通知由助手打开网页，成功时保持原有窗口显隐状态。
+        // 直播间由统一入口按当前播放器设置打开；成功时保持原有窗口显隐状态。
         if let Target::Room(room) = target {
             if self.open_room(room, cx) { return; }
         }
@@ -177,32 +438,39 @@ impl LotteryApp {
         self.sync_visibility(window, cx);
         match target {
             Target::Room(_) => self.navigate(Page::Dashboard, window, cx),
+            Target::Account => {
+                self.account_scroll.set_offset(point(px(0.), px(0.)));
+                self.navigate(Page::Account, window, cx);
+            }
             Target::Settings => {
+                self.reset_setting_search(window, cx);
                 self.setting_group = "系统通知";
                 self.settings_scroll.set_offset(point(px(0.), px(0.)));
                 self.navigate(Page::Settings, window, cx);
             }
-            Target::Logs => {
-                self.navigate(Page::Dashboard, window, cx);
-                if self.expanded_panel != Some(DashboardPanel::Logs) {
-                    self.toggle_panel(DashboardPanel::Logs, window, cx);
-                }
-                self.resume_log_following(cx);
-            }
+            Target::Log(id) => self.locate_notice_log(id, window, cx),
             Target::Record(key) => {
-                let row = key.find(&self.shared.lock().unwrap().records).cloned();
+                // 通知可能比内存中的活动记录保留得更久。按点击时的状态选页，快照里找不到就引导到全部记录。
                 let now = crate::model::now();
-                let page = match &row {
-                    Some(r) if crate::lottery_display::ended(r, now) => Page::Ended,
-                    Some(r) if r.awaiting_result() => Page::Active,
-                    Some(r) if r.status == "rejected" => Page::Pending,
+                let (row, destination, filter) = {
+                    let state = self.shared.lock().unwrap();
+                    resolve_record_notice(key, &state.records, now, self.pending_filter)
+                };
+                if filter != self.pending_filter {
+                    self.pending_filter = filter;
+                    self.record_scroll.top();
+                }
+                let page = match destination {
+                    RecordPage::Pending(_) => Page::Pending,
+                    RecordPage::Active => Page::Active,
+                    RecordPage::Ended => Page::Ended,
                     _ => Page::History,
                 };
                 self.navigate(page, window, cx);
                 if let Some(row) = row {
-                    show_record(Rc::new(crate::lottery_display::record_row(&row, now)), window, cx);
+                    show_record(Rc::new(crate::lottery_display::record_row(&row, now)), &self.shared, window, cx);
                 } else {
-                    self.report(Err(anyhow::anyhow!("当前记录中找不到这场抽奖，已打开全部记录")), "", cx);
+                    self.report(Err(anyhow::anyhow!(RECORD_MISSING_MESSAGE)), "", cx);
                 }
             }
         }
@@ -210,21 +478,60 @@ impl LotteryApp {
 
     /// 切页释放离开页的展示资源并刷新目标页；不销毁设置输入实体或停止后台业务。
     fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate_with_history(page, None, window, cx);
+    }
+
+    // 定向历史入口在恢复目标页状态之后、首次刷新之前替换筛选，避免旧条件覆盖或先发一次旧查询。
+    fn navigate_with_history(&mut self, page: Page, history: Option<crate::database::Query>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restore_busy && page == Page::Medals { return; }
+        // 重复点击当前勋章页仍可刷新显示，但不重复触发进页任务。
         let entering_medals = self.page != page && page == Page::Medals;
+        let entering_account = self.page != page && page == Page::Account;
         if self.page != page {
-            self.record_scroll = Default::default();
+            if self.page == Page::Account { self.sign_in = None; }
+            // 全屏只属于当前工作台，跨页后再返回应能直接使用侧栏和监控按钮。
+            self.expanded_panel = None;
+            gpui_kit::base::TextSelection::clear(window, cx);
+            if self.paged() {
+                self.remember_record_position();
+                self.record_scroll.suspend();
+                self.saved_history[usize::from(self.page == Page::Ended)] = (
+                    std::mem::take(&mut self.history_query), self.history_search.read(cx).value().to_string(),
+                    std::mem::take(&mut self.record_scroll));
+            } else { self.record_scroll = Default::default(); }
             self.clear_history();
-            self.history_query.page=0;
-            self.pending_filter = PendingFilter::All;
-            if self.page == Page::Dashboard {
-                self.release_dashboard_view();
+            self.record_snapshot = None;
+            if !self.preview && matches!(page, Page::History | Page::Ended) {
+                let (query, draft, scroll) = std::mem::take(&mut self.saved_history[usize::from(page == Page::Ended)]);
+                self.history_query = query;
+                self.history_search.update(cx, |s, cx| s.set_value(draft, window, cx));
+                self.record_scroll = scroll;
+                self.last_record_page = None;
+            }
+            if self.page.shows_live_logs() {
+                self.release_live_view();
+            } else if self.page == Page::LogArchive {
+                self.log_center.release_page();
             }
         }
+        if let Some(query) = history {
+            self.clear_history();
+            self.history_query = query;
+            self.history_search.update(cx, |input, cx| input.set_value("", window, cx));
+            self.record_scroll = Default::default();
+            self.last_record_page = None;
+        }
         self.page = page;
-        self.last_revision = u64::MAX;
+        if entering_account {
+            feature_host::reload_restores(self, cx);
+        }
+        if page == Page::LogArchive {
+            self.search_logs(cx);
+        }
+        self.last_rooms_revision = None;
         self.medal_panel.update(cx, |panel, cx| {
             if entering_medals {
-                panel.on_enter(self.config.request_gap_ms, cx);
+                panel.on_enter(cx);
             }
             panel.tick(window, cx, page == Page::Medals && !self.ui_suspended);
         });
@@ -232,7 +539,7 @@ impl LotteryApp {
         cx.notify();
     }
     /// 收起时保留图标、计数、无障碍名称和提示；侧栏折叠偏好单独持久化。
-    fn sidebar(&self, p: Palette, short: bool, cx: &mut Context<Self>) -> Div {
+    fn sidebar(&self, p: Palette, short: bool, room_count: usize, cx: &mut Context<Self>) -> Div {
         let collapsed = self.ui_preferences.sidebar_collapsed;
         let scale = self.config.ui_font_size as f32 / 14.;
         let pages = [
@@ -242,12 +549,16 @@ impl LotteryApp {
             (Page::Ended, IconName::CircleCheck, "已结束"),
             (Page::History, IconName::List, "全部记录"),
             (Page::Medals, IconName::Gift, "勋章墙"),
+            (Page::LogCenter, IconName::Activity, "日志中心"),
             (Page::Account, IconName::UserRound, "账号与数据"),
             (Page::Settings, IconName::Settings2, "偏好设置"),
         ];
         let nav = pages.into_iter().map(|(page, name, label)| {
-            let selected = self.page == page;
+            let selected = self.page == page || (page == Page::LogCenter && self.page == Page::LogArchive);
+            // 从侧栏进入日志中心时打开运行动态，工作台的历史入口直达归档。
+            let pending_edit = (page == Page::Settings && self.dirty) || (page == Page::Account && self.json_dirty);
             let count = match page {
+                Page::Dashboard => Some(room_count),
                 Page::Pending => Some(self.panels.pending_count),
                 Page::Active => Some(self.panels.active_count),
                 Page::Ended => Some(self.panels.ended_count),
@@ -256,14 +567,14 @@ impl LotteryApp {
             };
             Button::new(("nav", page as usize))
                 .ghost()
-                .accessibility_label(label)
+                .accessibility_label(if pending_edit { format!("{label}，有未保存的修改") } else { label.to_owned() })
                 .toggled(selected)
                 .w_full()
                 .px(if collapsed { px(0.) } else { px(12. * scale) })
-                .h(px(if short { 34. } else if collapsed { 38. } else { 42. } * scale))
+                .h(px(if short { 32. } else if collapsed { 38. } else { 42. } * scale))
                 .rounded_lg()
-                .bg(if selected { p.tint } else { p.panel })
-                .text_color(if selected { p.accent } else { p.muted })
+                .bg(if selected { p.accent } else { p.panel })
+                .text_color(if selected { cx.theme().primary_foreground } else { p.muted })
                 .tooltip(page.help())
                 .tooltip_placement(gpui_kit::component::Placement::Right)
                 .when(collapsed, |button| button.tooltip_show_delay(Duration::from_millis(250)))
@@ -275,11 +586,13 @@ impl LotteryApp {
                         .h_full()
                         .when(collapsed, |row| row.justify_center())
                         .child(Icon::new(name).size_5())
+                        .when(pending_edit, |r| r.child(div().absolute().right_0().top_1().size_2()
+                            .rounded_full().bg(if selected { cx.theme().primary_foreground } else { p.amber })))
                         .when(!collapsed, |row| {
                             row.gap_2().child(div().flex_1().min_w_0().text_base()
-                                .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD)).child(text(label)))
+                                .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD)).child(label))
                                 .children(count.map(|n| div().text_xs().px_1().min_w(rems(1.5)).text_center()
-                                    .rounded_md().bg(if selected { p.panel } else { p.soft }).child(text(n.to_string()))))
+                                    .rounded_full().bg(if selected { cx.theme().primary_foreground.opacity(0.16) } else { p.soft }).child(n.to_string())))
                         })
                         .when(collapsed, |row| {
                             row.children(count.map(|n| {
@@ -290,10 +603,10 @@ impl LotteryApp {
                                     .min_w(px(16. * scale))
                                     .px_1()
                                     .rounded_full()
-                                    .bg(if selected { p.panel } else { p.soft })
+                                    .bg(if selected { p.panel } else { p.soft }).text_color(if selected { p.accent } else { p.muted })
                                     .text_center()
                                     .text_size(px(9. * scale))
-                                    .child(text(if n > 99 { "99+".into() } else { n.to_string() }))
+                                    .child(if n > 99 { "99+".into() } else { n.to_string() })
                             }))
                         }),
                 )
@@ -305,7 +618,7 @@ impl LotteryApp {
             .overflow_hidden()
             .flex_shrink_0()
             .gap_0()
-            .py(if collapsed {
+            .py(if short { px(4. * scale) } else if collapsed {
                 px(8. * scale)
             } else {
                 px(12. * scale)
@@ -318,14 +631,14 @@ impl LotteryApp {
             .bg(p.panel)
             .border_r_1()
             .border_color(p.line)
-            .child(
+            .when(!short, |sidebar| sidebar.child(
                 row()
-                    .py(if collapsed || short {
+                    .py(if collapsed {
                         px(4. * scale)
                     } else {
                         px(12. * scale)
                     })
-                    .mb(if collapsed || short {
+                    .mb(if collapsed {
                         px(8. * scale)
                     } else {
                         px(12. * scale)
@@ -350,32 +663,42 @@ impl LotteryApp {
                                 .child(text("直播抽奖助手")),
                         )
                     }),
-            )
-            .child(
-                col()
-                    .id("sidebar-navigation")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .gap_1()
+            ))
+            .child(scroll_area(
+                "sidebar-navigation", &self.sidebar_scroll,
+                col().gap_1()
                     .children(nav.enumerate().map(|(i, button)| {
                         col().gap_0().flex_shrink_0()
-                            .when(!short && (i == 5 || i == 6), |d| d.mt_2().pt_2().border_t_1().border_color(p.line))
+                            .when(!short && (i == 5 || i == 7), |d| d.mt_2().pt_2().border_t_1().border_color(p.line))
                             .child(button)
                     })),
-            )
+            ))
             .child(
-                row().id("free-activities").justify_center().gap_2().text_xs().mb_2().py_1()
+                row().id("free-activities").justify_center().gap_2().text_xs().py_1()
+                    .when(!short, |r| r.mb_2())
                     .rounded_lg().bg(p.wash(p.green)).text_color(p.green)
                     .child(icon(IconName::ShieldCheck))
                     .when(!collapsed, |r| r.child(text("仅参与免费活动")))
                     .tooltip(|window, cx| Tooltip::new("仅参与免费活动。自动参与天选和红包需在偏好设置中分别开启。").build(window, cx)),
             )
             .child(
+                Button::new("about-version")
+                    .ghost()
+                    .w_full()
+                    .flex_shrink_0()
+                    .when(collapsed || short, |button| button.h(px(28. * scale)))
+                    .icon(IconName::Info)
+                    .accessibility_label(format!("当前版本 v{}，查看更新日志", crate::app_info::VERSION))
+                    .tooltip(format!("当前版本 v{} · 版本与更新日志", crate::app_info::VERSION))
+                    .tooltip_placement(gpui_kit::component::Placement::Right)
+                    .when(!collapsed, |button| button.label(format!("v{} · 更新日志", crate::app_info::VERSION)))
+                    .on_click(|_, window, cx| about::show_about(window, cx)),
+            )
+            .child(
                 Button::new("hide-tray")
                     .ghost()
                     .w_full()
-                    .when(collapsed, |button| button.h(px(26. * scale)))
+                    .when(collapsed || short, |button| button.h(px(28. * scale)))
                     .icon(IconName::ArrowDownToLine)
                     .accessibility_label("隐藏到托盘")
                     .tooltip("隐藏到托盘后，监控和勋章任务继续运行。可从托盘恢复窗口。")
@@ -388,7 +711,7 @@ impl LotteryApp {
                 Button::new("quit")
                     .ghost()
                     .w_full()
-                    .when(collapsed, |button| button.h(px(26. * scale)))
+                    .when(collapsed || short, |button| button.h(px(28. * scale)))
                     .icon(IconName::LogOut)
                     .accessibility_label("退出程序")
                     .tooltip("停止监控和勋章任务，等待后台请求结束后退出程序。")
@@ -401,10 +724,10 @@ impl LotteryApp {
                         })
                     })
                     .disabled(self.exiting)
-                    .on_click(cx.listener(|ui, _, _, cx| ui.request_exit(cx))),
+                    .on_click(cx.listener(|ui, _, window, cx| ui.confirm_exit(window, cx))),
             )
     }
-    fn header(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn header(&self, p: Palette, narrow: bool, cx: &mut Context<Self>) -> Div {
         let running = self.runner.is_some();
         let sidebar_action = if self.ui_preferences.sidebar_collapsed {
             "展开侧边栏"
@@ -424,27 +747,32 @@ impl LotteryApp {
                         IconName::PanelLeftClose
                     })
                     .accessibility_label(sidebar_action)
-                    .tooltip(sidebar_action)
+                    .tooltip(format!("{sidebar_action}  Ctrl+B"))
                     .aria_expanded(!self.ui_preferences.sidebar_collapsed)
                     .on_click(cx.listener(|ui, _, _, cx| ui.toggle_sidebar(cx))),
             )
             .child(
                 col().gap_1().flex_1().min_w_0().child(
                     div()
-                        .text_xl()
+                        .when(narrow, |title| title.text_lg())
+                        .when(!narrow, |title| title.text_xl())
+                        .whitespace_nowrap()
                         .font_weight(FontWeight::BOLD)
                         .child(text(self.page.title())),
                 ),
             )
+            .child(self.inbox_button(p, cx))
             .when(self.page == Page::Dashboard, |header| header.child(
                 Button::new("quick-medal-like")
                     .small()
-                    .label("快捷点赞")
+                    .accessibility_label("快捷点赞")
+                    .icon(IconName::ThumbsUp)
+                    .when(!narrow, |b| b.label("快捷点赞"))
                     .tooltip("打开勋章墙，用本账号已保存的名单点赞正在直播的主播。临时勾选不参与。")
                     .disabled(self.preview || self.exiting || self.stopping || self.medal_panel.read(cx).busy())
                     .on_click(cx.listener(|ui, _, window, cx| {
                         if ui.exiting || ui.stopping || ui.preview || ui.medal_panel.read(cx).busy() { return; }
-                        ui.medal_panel.update(cx, |panel, cx| panel.quick_like(ui.config.request_gap_ms, cx));
+                        ui.medal_panel.update(cx, |panel, cx| panel.quick_like(cx));
                         ui.navigate(Page::Medals, window, cx);
                     }))
             ))
@@ -465,19 +793,24 @@ impl LotteryApp {
                     .disabled(self.exiting || self.stopping || self.json_dirty)
                     .on_click(cx.listener(|ui, _, window, cx| ui.toggle_theme(window, cx))),
             )
-            .child(badge(
-                if self.restoring {
+            .child(row().gap_1().flex_shrink_0().text_xs().text_color(p.muted)
+                .child(div().size_2().rounded_full().bg(
+                    if self.exiting || self.stopping || self.restore.pending() { p.amber } else if running { p.green } else { p.muted }))
+                .child(text(
+                if self.exiting {
+                    "正在退出"
+                } else if self.restore.pending() {
                     "正在恢复记录"
                 } else if self.stopping {
                     "正在暂停"
+                } else if self.resume_at.is_some() {
+                    "定时暂停中"
                 } else if running {
                     "监控运行中"
                 } else {
                     "监控已暂停"
                 },
-                if self.stopping { p.amber } else if running { p.green } else { p.muted },
-                p,
-            ))
+            )))
             .child(
                 Button::new("run-control")
                     .primary()
@@ -494,13 +827,17 @@ impl LotteryApp {
                     .tooltip(if self.preview {
                         "示例预览不连接账号，无法启动监控。"
                     } else if running {
-                        "结束本轮监控和勋章任务，等待已发送的请求返回。\n如需保留勋章队列，请用勋章墙内的「暂停」。"
+                        "仅暂停房间监控，勋章任务继续。可在托盘选择定时暂停。"
                     } else if self.dirty || self.json_dirty {
                         "请先处理未保存的设置和 JSON 修改，再启动监控。"
+                    } else if self.config.rooms.is_empty() {
+                        "请先在工作台添加直播间。"
                     } else {
                         "验证账号并监控所有已添加房间。是否自动参与取决于已保存的设置。"
                     })
-                    .disabled(self.preview || self.restoring || self.stopping || self.exiting)
+                    .disabled(self.preview || self.restore.pending() || self.stopping || self.exiting
+                        || self.restore_busy
+                        || (!running && (self.dirty || self.json_dirty || self.config.rooms.is_empty())))
                     .on_click(cx.listener(move |ui, _, _, cx| {
                         if running {
                             ui.stop(cx);
@@ -510,6 +847,14 @@ impl LotteryApp {
                     })),
             )
     }
+    fn open_metric(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if page == Page::Dashboard {
+            self.toggle_panel(DashboardPanel::Rooms, window, cx);
+        } else {
+            self.navigate(page, window, cx);
+        }
+    }
+
     fn stats(&self, p: Palette, window: &Window, cx: &mut Context<Self>) -> Div {
         let narrow = self.content_width(window) < 770.;
         let dense = self.config.compact_layout || window.viewport_size().height < window.rem_size() * 46.;
@@ -517,7 +862,7 @@ impl LotteryApp {
             (
                 "监控房间",
                 self.config.rooms.len(),
-                "已添加的直播间",
+                "全屏管理直播间",
                 IconName::Tv,
                 Page::Dashboard,
             ),
@@ -559,35 +904,52 @@ impl LotteryApp {
                     Page::History => p.muted,
                     _ => p.accent,
                 };
+                let help = if page == Page::Dashboard { "全屏管理直播间，按 Esc 返回工作台。" } else { page.help() };
                 card(p)
                     .id(("metric", index))
-                    .tooltip(move |window, cx| Tooltip::new(page.help()).build(window, cx))
+                    .role(Role::Button).focusable().tab_stop(true)
+                    .aria_label(format!("{title} {count}，{help}"))
+                    .tooltip(move |window, cx| Tooltip::new(help).build(window, cx))
                     .flex_1()
                     .min_w_0()
                     .p(px(if narrow || dense { 8. } else { 14. }))
-                    .gap_1()
-                    .when(index == 0, |tile| tile.bg(p.tint).border_color(p.accent.opacity(0.22)))
+                    .gap_1().when(dense, |d| d.gap_0().py_1())
+                    .relative()
+                    .when(!narrow, |d| d.child(
+                        div().absolute().right_3().top_3().p_2().rounded_lg()
+                            .when(dense, |tile| tile.top_2().right_2().p_1())
+                            .bg(p.wash(tone)).text_color(tone).child(Icon::new(name).size_5())))
                     .cursor_pointer()
-                    .hover(move |style| style.border_color(p.accent))
-                    .on_click(cx.listener(move |ui, _, window, cx| ui.navigate(page, window, cx)))
+                    .hover(move |style| style.border_color(tone).bg(p.wash(tone)))
+                    .focus_visible(move |style| style.border_color(p.accent).bg(p.tint))
+                    .on_key_down(cx.listener(move |ui, event: &KeyDownEvent, window, cx| {
+                        let key = &event.keystroke;
+                        if key.modifiers == Modifiers::default() && matches!(key.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            if !event.is_held { ui.open_metric(page, window, cx); }
+                        }
+                    }))
+                    .on_click(cx.listener(move |ui, _, window, cx| {
+                        if !gpui_kit::base::TextSelection::has_selection(window, cx) { ui.open_metric(page, window, cx); }
+                    }))
                     .child(
                         row()
                             .justify_between()
                             .text_color(p.muted)
                             .text_sm()
-                            .child(text(title))
-                            .when(!narrow, |row| row.child(div().rounded_md().p_1().bg(p.wash(tone)).text_color(tone).child(icon(name)))),
+                            .child(text(title).font_weight(FontWeight::MEDIUM)),
                     )
                     .child(
                         div()
-                            .when(dense, |d| d.text_xl())
-                            .when(!dense, |d| d.text_2xl())
-                            .when(index == 0, |d| d.text_color(p.accent))
+                            .truncate().text_color(if narrow { tone } else { p.ink })
+                            .when(dense || narrow, |d| d.text_xl())
+                            .when(!dense && !narrow, |d| d.text_2xl())
                             .font_weight(FontWeight::BOLD)
                             .child(text(count.to_string())),
                     )
                     .when(!narrow && !dense, |container| {
-                        container.child(div().text_xs().text_color(p.muted).child(text(hint)))
+                        container.child(div().text_xs().text_color(p.muted).child(text(hint).truncate()))
                     })
             },
         ))
@@ -616,7 +978,7 @@ impl LotteryApp {
                             .checked(choice == selected)
                             .on_click(move |_, _, cx| {
                                 let _ = app.update(cx, |ui, cx| {
-                                    set(&mut ui.room_filter, choice);
+                                    set(&mut ui.ui_preferences.room_filter, choice);
                                     ui.room_filter_changed(cx);
                                 });
                             }),
@@ -627,12 +989,13 @@ impl LotteryApp {
     }
     fn room_filter_bar(&self, active: bool, cx: &mut Context<Self>) -> Div {
         row()
+            .flex_wrap()
             .gap_2()
             .px_4()
             .pb_3()
             .flex_shrink_0()
             .child(
-                div().flex_1().min_w_0().child(
+                div().flex_1().min_w(rems(8.)).child(
                     Input::new(&self.room_search)
                         .small()
                         .prefix(icon(IconName::Search))
@@ -640,10 +1003,11 @@ impl LotteryApp {
                         .cleanable(true),
                 ),
             )
+            .child(self.room_group_menu(cx))
             .child(Self::room_status_menu(
                 "直播状态",
                 "按最近一次查询的开播状态筛选。待确认表示暂时没有直播状态。",
-                self.room_filter.live,
+                self.ui_preferences.room_filter.live,
                 Live::ALL,
                 Live::label,
                 |filter, value| filter.live = value,
@@ -652,7 +1016,7 @@ impl LotteryApp {
             .child(Self::room_status_menu(
                 "连接状态",
                 "监听中表示已连接弹幕。轮询中表示定时检查，仍在监控。",
-                self.room_filter.connection,
+                self.ui_preferences.room_filter.connection,
                 Connection::ALL,
                 Connection::label,
                 |filter, value| filter.connection = value,
@@ -663,7 +1027,7 @@ impl LotteryApp {
                     .small()
                     .ghost()
                     .label("清空筛选")
-                    .tooltip("清除搜索词和两项状态筛选，保留所有监控房间。")
+                    .tooltip("清除搜索词、房间分组和状态筛选，保留所有监控房间。")
                     .disabled(!active)
                     .on_click(cx.listener(|ui, _, window, cx| ui.clear_room_filter(window, cx))),
             )
@@ -671,22 +1035,31 @@ impl LotteryApp {
     fn room_rows(
         &self,
         entries: &[room_filter::RoomRow],
-        stacked: bool,
+        columns: RoomColumns,
         p: Palette,
         cx: &Context<Self>,
     ) -> Vec<Stateful<Div>> {
-        let disabled = self.stopping || self.exiting;
+        let disabled = self.stopping || self.exiting || self.json_dirty;
         entries.iter().map(|entry| {
             let snapshot = &self.rooms[entry.index];
             let room = snapshot.source;
-            let name = if snapshot.name.is_empty() { "正在读取" } else { &snapshot.name };
+            let name = crate::model::host_name(&snapshot.name);
             let title = if snapshot.title.is_empty() { "—" } else { &snapshot.title };
-            let full_title = format!("{name} · {title}");
-            row()
+            let title = self.room_group_title(room, title);
+            let live_time = if entry.live == Live::Streaming { snapshot.live_time.as_deref().unwrap_or("—") } else { "—" };
+            let full_title = format!("{name} · 房间 {room}\n{title}\n开播时间 {live_time}");
+            let rendered = row();
+            #[cfg(test)]
+            let rendered = rendered.on_children_prepainted(move |bounds, _, _| {
+                if live_time_tests::ACTIVE.get() {
+                    live_time_tests::ROWS.with_borrow_mut(|samples| samples.push((room, bounds)));
+                }
+            });
+            let rendered = rendered
                 .id(("room-row", room))
                 .w_full()
                 .min_w_0()
-                .h(rems(if stacked { 3.5 } else if self.config.compact_layout { 2.5 } else { 3. }))
+                .h(rems(columns.row_height))
                 .gap_2()
                 .flex_shrink_0()
                 .px_3()
@@ -695,23 +1068,27 @@ impl LotteryApp {
                 .border_b_1()
                 .border_color(p.line)
                 .hover(move |style| style.bg(p.soft))
-                .child(
-                    div()
-                        .w(rems(5.))
-                        .flex_shrink_0()
-                        .text_sm()
-                        .text_color(p.muted)
-                        .child(text(room.to_string()).truncate().tooltip(move |window, cx| Tooltip::new(format!("房间号 {room}")).build(window, cx))),
-                )
+                .when(self.room_batch_mode, |row| row.child(
+                    div().w(rems(1.5)).flex_shrink_0().flex().justify_center().child(
+                        Checkbox::new(("room-batch-select", room))
+                            .checked(self.room_batch_selection.contains(&room))
+                            .accessibility_label(format!("选择 {name} 房间 {room}"))
+                            .disabled(disabled)
+                            .on_change(cx.listener(move |ui, checked: &bool, _, cx| {
+                                ui.toggle_room_batch_selection(room, *checked, cx)
+                            }))
+                    )
+                ))
                 .child(row().id(("room-info",room)).flex_1().min_w_0().gap_2()
-                    .when(stacked, |r| r.flex_col().items_stretch().gap_0())
                     .tooltip(move |window, cx| Tooltip::new(full_title.clone()).build(window, cx))
-                    .child(text(name.to_owned()).truncate().font_weight(FontWeight::MEDIUM)
-                        .when(!stacked, |d| d.w(rems(8.5)).flex_shrink_0()))
-                    .child(text(title.to_owned()).truncate().text_color(p.muted)
-                        .when(stacked, |d| d.text_xs()).when(!stacked, |d| d.flex_1().min_w_0())),
+                    .child(row().gap_1().min_w_0()
+                        .w(rems(columns.host)).flex_shrink_0()
+                        .child(text(name.to_owned()).truncate().min_w_0().font_weight(FontWeight::SEMIBOLD))
+                        .child(text(format!("#{room}")).text_xs().text_color(p.muted).flex_shrink_0()))
+                    .child(room_title_text(title.to_owned(), p))
                 )
-                .child(div().flex().w(rems(4.25)).flex_shrink_0().child(badge(
+                .child(div().w(rems(columns.time)).flex_shrink_0().child(room_time_text(live_time.to_owned(),p)))
+                .child(div().flex().w(rems(columns.live)).flex_shrink_0().child(badge(
                     entry.live.label(),
                     if entry.live == Live::Streaming {
                         p.green
@@ -722,7 +1099,7 @@ impl LotteryApp {
                 )))
                 .child(
                     div()
-                        .w(rems(3.5))
+                        .w(rems(columns.connection))
                         .flex_shrink_0()
                         .text_xs()
                         .text_color(if entry.connection == Connection::Listening {
@@ -734,58 +1111,66 @@ impl LotteryApp {
                 )
                 .child(
                     row()
-                        .w(rems(6.5))
+                        .w(rems(columns.ops))
                         .flex_shrink_0()
                         .gap_0()
-                        .child(
+                        .when(!self.room_batch_mode, |ops| ops.child(self.room_group_button(room, p, cx)))
+                        .when(!self.room_batch_mode, |ops| ops.child(
                             Button::new(("live-notice",room)).ghost().small().icon(IconName::Bell)
-                                .accessibility_label(format!("房间 {room} 开播提醒"))
+                                .accessibility_label(format!("{name} 开播提醒"))
                                 .when(self.config.live_notice_rooms.contains(&room), |button| button.bg(p.tint).text_color(p.accent))
                                 .toggled(self.config.live_notice_rooms.contains(&room))
                                 .tooltip(if self.config.live_notice_rooms.contains(&room){"关闭开播提醒"}else{"开启开播提醒"})
                                 .disabled(disabled)
                                 .on_click(cx.listener(move |ui,_,window,cx|ui.toggle_live_notice(room,window,cx))),
-                        )
-                        .child(
+                        ))
+                        .when(!self.room_batch_mode, |ops| ops.child(
                             Button::new(("open-room", room))
                                 .ghost()
                                 .small()
                                 .icon(IconName::ExternalLink)
-                                .accessibility_label(format!("打开直播间 {room}"))
+                                .accessibility_label(format!("打开 {name} 的直播间"))
                                 .tooltip("打开直播间")
                                 .disabled(self.preview)
                                 .on_click(cx.listener(move |ui, _, _, cx| { ui.open_room(room, cx); })),
-                        )
-                        .child(
+                        ))
+                        .when(!self.room_batch_mode, |ops| ops.child(
                             Button::new(("remove-room", room))
                                 .ghost()
                                 .small()
+                                .when(!disabled, |b| b.text_color(p.danger))
                                 .icon(IconName::Trash)
-                                .accessibility_label(format!("移除房间 {room}"))
+                                .accessibility_label(format!("移除 {name} 的直播间"))
                                 .tooltip("从监控列表移除这个房间并保存。已有抽奖记录会保留。")
                                 .disabled(disabled)
                                 .on_click(cx.listener(move |ui, _, window, cx| {
                                     ui.remove_room(room, window, cx)
                                 })),
-                        ),
-                )
+                        )),
+                );
+            rendered
         }).collect()
     }
 
     /// 工作台中房间列表和日志分别滚动；短窗口压缩日志高度，给房间列表保留空间。
-    fn dashboard(&self, p: Palette, window: &Window, cx: &mut Context<Self>) -> Div {
-        let disabled = self.stopping || self.exiting;
+    fn dashboard(&self, visible: Vec<room_filter::RoomRow>, p: Palette, window: &Window, cx: &mut Context<Self>) -> Div {
+        let disabled = self.stopping || self.exiting || self.json_dirty;
         let short_window = window.viewport_size().height < window.rem_size() * 47.5;
         let expanded = self.expanded_panel == Some(DashboardPanel::Rooms);
-        let stacked = !expanded && self.content_width(window) < 680.;
-        let search = self.room_search.read(cx).value();
-        let filtering = self.room_filter != RoomFilter::default() || !search.trim().is_empty();
-        let visible = self.room_filter.rows(&self.rooms, self.runner.is_some() || self.preview, &search);
+        // 列宽以当前字号的 rem 折算：先扣侧栏和页面左右 px_5 留白，再决定压缩列宽还是保留顶部栏文字标签。
+        let rem = f32::from(window.rem_size()).max(1.);
+        let sidebar = if expanded { 0. } else { ui_layout::sidebar_width(self.ui_preferences.sidebar_collapsed) };
+        let available_rem = ((f32::from(window.viewport_size().width) - sidebar) / rem - 2.5).max(0.);
+        let columns = RoomColumns::for_available(available_rem, self.config.compact_layout);
+        let filter_open = self.ui_preferences.room_filter_open;
+        let filtering = self.ui_preferences.room_group.is_some() || self.ui_preferences.room_filter.active(&self.ui_preferences.room_search);
         let count = if filtering {
             badge(format!("{} / {}", visible.len(), self.rooms.len()), p.accent, p).bg(p.tint)
         } else {
             badge(self.rooms.len().to_string(), p.muted, p)
         };
+        let visible_ids = visible.iter().filter_map(|entry| self.rooms.get(entry.index).map(|room| room.source)).collect::<std::collections::BTreeSet<_>>();
+        let selected_visible = visible_ids.iter().filter(|id| self.room_batch_selection.contains(id)).count();
         let room_list = if visible.is_empty() {
             let placeholder = if self.rooms.is_empty() {
                 empty(
@@ -811,14 +1196,14 @@ impl LotteryApp {
                             })),
                     )
             };
-            div().id("empty-rooms").flex_1().min_h_0().overflow_y_scroll().child(placeholder)
+            scroll_area("empty-rooms", &self.empty_rooms_scroll, div().child(placeholder))
         } else {
             // 筛选结果只含快照下标和状态。固定行高使 GPUI 可以直接定位可见区间。
             let rooms = uniform_list(
                 "room-list",
                 visible.len(),
                 cx.processor(move |ui, range: std::ops::Range<usize>, _, cx| {
-                    ui.room_rows(&visible[range], stacked, p, cx)
+                    ui.room_rows(&visible[range], columns, p, cx)
                 }),
             )
             .size_full()
@@ -864,27 +1249,40 @@ impl LotteryApp {
                                     .primary()
                                     .icon(IconName::Plus)
                                     .accessibility_label("添加房间")
-                                    .when(!stacked, |b| b.label("添加"))
-                                    .tooltip("输入房间号或直播间链接后添加并保存。监控运行中也可添加。")
+                                    .when(columns.toolbar_labels, |b| b.label("添加"))
+                                    .tooltip(if self.json_dirty { "请在账号与数据中应用或重置 JSON。" } else { "输入房间号或直播间链接后添加并保存。监控运行中也可添加。" })
                                     .disabled(disabled)
                                     .on_click(
                                         cx.listener(|ui, _, window, cx| ui.add_room(window, cx)),
                                     ),
                             )
                             .child(
+                                Button::new("batch-add").small().label("批量")
+                                    .tooltip("粘贴多个房间号或链接，预览去重结果后添加")
+                                    .disabled(disabled).on_click(cx.listener(|ui, _, window, cx| ui.batch_rooms(window, cx))),
+                            )
+                            .child(Button::new("toggle-room-batch").small()
+                                .label(if self.room_batch_mode { "退出批量" } else { "批量管理" })
+                                .toggled(self.room_batch_mode)
+                                .accessibility_label(if self.room_batch_mode { "退出批量管理" } else { "批量管理直播间" })
+                                .tooltip("选择当前筛选结果后，可批量管理开播提醒或移除直播间")
+                                .disabled(disabled)
+                                .on_click(cx.listener(|ui, _, _, cx| ui.toggle_room_batch(cx))))
+                            .child(
                                 Button::new("toggle-room-filter")
                                     .icon(IconName::ListFilter)
                                     .accessibility_label("筛选直播间")
-                                    .aria_expanded(self.room_filter_open)
-                                    .when(!stacked, |b| b.label(if filtering { "已筛选" } else { "筛选" }))
-                                    .toggled(self.room_filter_open)
-                                    .tooltip(if self.room_filter_open { "收起筛选栏，保留条件。" } else { "按名称、房间号或状态筛选。隐藏的房间仍会被监控。" })
-                                    .when(filtering || self.room_filter_open, |button| {
+                                    .aria_expanded(filter_open)
+                                    .when(columns.toolbar_labels, |b| b.label(if filtering { "已筛选" } else { "筛选" }))
+                                    .toggled(filter_open)
+                                    .tooltip(if filter_open { "收起筛选栏，保留条件。Ctrl+F 聚焦搜索框。" } else { "按名称、房间号或状态筛选。隐藏的房间仍会被监控。Ctrl+F" })
+                                    .when(filtering || filter_open, |button| {
                                         button.bg(p.tint).text_color(p.accent)
                                     })
                                     .on_click(cx.listener(|ui, _, window, cx| {
-                                        ui.room_filter_open = !ui.room_filter_open;
-                                        if ui.room_filter_open {
+                                        ui.ui_preferences.room_filter_open = !ui.ui_preferences.room_filter_open;
+                                        ui.preference_write.dirty = true;
+                                        if ui.ui_preferences.room_filter_open {
                                             ui.room_search.read(cx).focus_handle(cx).focus(window, cx);
                                         }
                                         cx.notify();
@@ -905,11 +1303,40 @@ impl LotteryApp {
                                     })),
                             ),
                     )
-                    .when(self.room_filter_open, |panel| {
+                    .when(self.room_batch_mode, |panel| panel.child(
+                        row().px_4().pb_2().gap_2().flex_wrap().items_center()
+                            .child(text(format!("已选 {selected_visible} 个 / 当前 {} 个", visible_ids.len())).text_sm().text_color(p.muted))
+                            .child(Button::new("room-batch-select-visible").small().label("全选当前筛选")
+                                .disabled(disabled || visible_ids.is_empty())
+                                .on_click(cx.listener({ let ids = visible_ids.clone(); move |ui, _, _, cx| ui.set_room_batch_all(ids.iter().copied(), true, cx) })))
+                            .child(Button::new("room-batch-clear-visible").small().label("取消当前筛选")
+                                .disabled(disabled || selected_visible == 0)
+                                .on_click(cx.listener({ let ids = visible_ids.clone(); move |ui, _, _, cx| ui.set_room_batch_all(ids.iter().copied(), false, cx) })))
+                            .child(Button::new("room-batch-notice-on").small().label("开启提醒")
+                                .disabled(disabled || selected_visible == 0)
+                                .on_click(cx.listener(|ui, _, window, cx| ui.batch_update_room_notice(true, window, cx))))
+                            .child(Button::new("room-batch-notice-off").small().label("关闭提醒")
+                                .disabled(disabled || selected_visible == 0)
+                                .on_click(cx.listener(|ui, _, window, cx| ui.batch_update_room_notice(false, window, cx))))
+                            .child(Button::new("room-batch-remove").small().label("移除所选")
+                                .disabled(disabled || selected_visible == 0)
+                                .on_click(cx.listener(|ui, _, window, cx| ui.confirm_batch_remove(window, cx))))
+                    ))
+                    .when_some(self.removed_room, |panel, (id, _, _)| panel.child(
+                        row().px_4().pb_1().text_sm().text_color(p.muted)
+                            .child(text(format!("已移除房间 {id}")))
+                            .child(Button::new("undo-room").small().link().label("撤销移除")
+                                .disabled(disabled).tooltip("30 秒内恢复上次移除的房间及开播提醒")
+                                .on_click(cx.listener(move |ui, _, window, cx| ui.undo_room(id, window, cx))))))
+                    .when(self.json_dirty, |panel| panel.child(
+                        row().px_4().pb_2().gap_2().text_xs().text_color(p.amber)
+                            .child(icon(IconName::LockKeyhole))
+                            .child(text("房间设置已锁定，请在「账号与数据」中应用或重置 JSON。"))))
+                    .when(filter_open, |panel| {
                         panel.child(self.room_filter_bar(filtering, cx))
                     })
                     .child(
-                        row()
+                        room_header_row(row()
                             .h_8()
                             .px_3()
                             .gap_2()
@@ -917,13 +1344,15 @@ impl LotteryApp {
                             .pr_5()
                             .bg(p.soft)
                             .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(p.muted)
-                            .child(div().w(rems(5.)).flex_shrink_0().child(text("房间号")))
-                            .when(!stacked, |r| r.child(div().w(rems(8.5)).flex_shrink_0().child(text("主播"))))
-                            .child(div().flex_1().min_w_0().child(text(if stacked { "主播 / 直播间标题" } else { "直播间标题" })))
-                            .child(div().w(rems(4.25)).flex_shrink_0().child(text("直播状态")))
-                            .child(div().w(rems(3.5)).flex_shrink_0().child(text("连接")))
-                            .child(div().w(rems(6.5)).flex_shrink_0().child(text("操作"))),
+                            .when(self.room_batch_mode, |r| r.child(div().w(rems(1.5)).flex_shrink_0()))
+                            .child(div().w(rems(columns.host)).flex_shrink_0().child(text("主播 / 房间号")))
+                            .child(div().flex_1().min_w_0().child(text("直播间标题")))
+                            .child(div().w(rems(columns.time)).flex_shrink_0().child(text("开播时间")))
+                            .child(div().w(rems(columns.live)).flex_shrink_0().child(text("直播状态")))
+                            .child(div().w(rems(columns.connection)).flex_shrink_0().child(text("连接")))
+                            .child(div().w(rems(columns.ops)).flex_shrink_0().child(text("操作")))),
                     )
                     .child(room_list);
         if expanded {
@@ -934,15 +1363,32 @@ impl LotteryApp {
             .size_full()
             .min_h_0()
             .overflow_hidden()
+            .when(short_window, |d| d.gap_1())
             .child(div().flex_shrink_0().child(self.stats(p, window, cx)))
+            .child(self.monitor_summary(short_window, p, cx))
             .child(rooms)
             .child(self.log_panel(p, cx).flex_shrink_0().h(px(if short_window {
-                116.
+                106.
             } else if self.config.compact_layout {
                 166.
             } else {
                 196.
             })))
+    }
+
+    fn log_follow_control(&self, p: Palette, cx: &Context<Self>) -> AnyElement {
+        if self.log_following {
+            badge("自动跟随中", p.green, p).into_any_element()
+        } else {
+            Button::new("resume-log-following")
+                .small()
+                .ghost()
+                .label("恢复跟随")
+                .accessibility_label("恢复日志自动跟随")
+                .tooltip("点击后滚动到最新动态并继续跟随")
+                .on_click(cx.listener(|ui, _, _, cx| ui.resume_log_following(cx)))
+                .into_any_element()
+        }
     }
 
     fn log_panel(&self, p: Palette, cx: &Context<Self>) -> Div {
@@ -956,22 +1402,16 @@ impl LotteryApp {
             .gap_0()
             .overflow_hidden()
             .child(
-                row().px_4().h(px(42.)).flex_shrink_0()
+                row().px_3().gap_2().h(rems(2.625)).flex_shrink_0()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(text("运行动态")))
                     .child(badge(format!("{} / {} 条", self.logs.len(), self.config.log_limit), p.muted, p))
                     .child(div().flex_1())
-                    .child(if self.log_following {
-                        badge("自动跟随中", p.green, p).into_any_element()
-                    } else {
-                        Button::new("resume-log-following")
-                            .small()
-                            .ghost()
-                            .label("恢复跟随")
-                            .accessibility_label("恢复日志自动跟随")
-                            .tooltip("点击后滚动到最新动态并继续跟随")
-                            .on_click(cx.listener(|ui, _, _, cx| ui.resume_log_following(cx)))
-                            .into_any_element()
-                    })
+                    .child(self.log_follow_control(p, cx))
+                    .child(Button::new("open-log-center")
+                        .small().label("历史日志")
+                        .tooltip("打开历史日志")
+                        .disabled(self.exiting)
+                        .on_click(cx.listener(|ui, _, window, cx| ui.navigate(ui.page.log_center_entry(), window, cx))))
                     .child(Button::new("toggle-log-fullscreen")
                         .small().ghost().icon(icon)
                         .accessibility_label(label).tooltip(hint)
@@ -982,7 +1422,7 @@ impl LotteryApp {
             .child(self.logs(p, cx))
     }
     fn logs(&self, p: Palette, cx: &Context<Self>) -> Stateful<Div> {
-        if self.logs.is_empty() {
+        if self.visible_logs().is_empty() {
             return row().id("empty-logs").flex_1().min_h_0().justify_center().gap_2()
                 .text_sm().text_color(p.muted).child(icon(IconName::Activity))
                 .child(text("启动监控后，这里会显示连接状态和活动进展"));
@@ -996,13 +1436,20 @@ impl LotteryApp {
             .child(list(scroll.clone(), move |index, _, cx| {
                 let owner = ui.clone();
                 let ui = ui.read(cx);
-                let line = &ui.logs[index];
+                let Some(line) = ui.visible_logs().get(index) else {
+                    return div().into_any_element();
+                };
                 let selected = line.clone();
-                let (time, message) = data::log_fields(line);
-                // 工作台和底部只使用事件分类，避免把“失败 0”的汇总当作新警告。
+                let displayed = data::live_log(line, &ui.shared);
+                let (time, message) = data::log_fields(&displayed);
+                let message = if line.event == LogEvent::Winners {
+                    message.lines().next().unwrap_or_default()
+                } else { message };
+                // 按事件分类标记警告，避免把“失败 0”之类的汇总文字误判为新故障。
                 let (label, color) = match line.event {
                     LogEvent::Always => ("警告", p.danger),
                     LogEvent::Win => ("结果", p.green),
+                    LogEvent::Winners => ("开奖", p.purple),
                     LogEvent::Skipped => ("跳过", p.amber),
                     LogEvent::Medal => ("勋章", p.accent),
                     LogEvent::Monitor => ("动态", p.muted),
@@ -1016,8 +1463,9 @@ impl LotteryApp {
                     LogEvent::Start(_) | LogEvent::End(_) => ("请求", p.muted),
                     LogEvent::Response(_) => ("响应", p.muted),
                 };
-                row()
+                let item = row()
                     .id(("log", line.id))
+                    .when(ui.log_center.live_focus == Some(line.id), |row| row.bg(p.tint))
                     .w_full()
                     .min_w_0()
                     .min_h(row_height)
@@ -1042,34 +1490,14 @@ impl LotteryApp {
                             .min_w_0()
                             .text_sm()
                             .child(text(message.to_string())),
-                    )
-                    .child(Button::new(("log-details", line.id))
-                        .small().ghost().label("详情")
-                        .accessibility_label("查看运行动态详情")
-                        .tooltip("查看并复制已保留的日志详情，按 Esc 关闭")
-                        .on_click(move |_, window, cx| {
-                            let detail: SharedString = data::log_detail(&selected, &owner.read(cx).logs).into();
-                            let title = if selected.request.is_some() { "请求详情" } else { "运行动态详情" };
-                            let copied = Rc::new(std::cell::Cell::new(false));
-                            window.open_dialog(cx, move |dialog, window, cx| {
-                                let copy = detail.clone();
-                                let copied = copied.clone();
-                                dialog.title(title)
-                                    .width((cx.theme().font_size * 36.).min(window.viewport_size().width * 0.9))
-                                    .child(div().id("log-detail-scroll").overflow_y_scroll()
-                                        .max_h(window.viewport_size().height * 0.55)
-                                        .rounded_lg().p_3().bg(p.soft).text_color(p.ink)
-                                        .text_sm().child(text(detail.clone())))
-                                    .child(row().justify_end().child(Button::new("copy-log-detail")
-                                        .small().icon(IconName::Copy).label(if copied.get() { "已复制" } else { "复制详情" })
-                                        .on_click(move |_, window, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
-                                            copied.set(true);
-                                            window.refresh();
-                                        })))
-                            });
-                        }))
-                    .into_any_element()
+                    );
+                let button = Button::new(("log-details", line.id))
+                    .small().ghost().label("详情")
+                    .accessibility_label("查看运行动态详情")
+                    .tooltip("查看并复制已保留的日志详情，按 Esc 关闭");
+                log_detail_row(item, p, button, move |window, cx| {
+                    show_log_detail(&selected, &owner, window, cx);
+                }).into_any_element()
             }).size_full())
             .on_children_prepainted(move |_, _, _| {
                 // GPUI 首帧及宽度变化时会丢弃所有高度提示。补全屏外行，保留已测量的行高。
@@ -1101,6 +1529,7 @@ impl LotteryApp {
                     .tooltip("仅参与这一场。重新核实免费条件和筛选，按当前自动关注设置执行。请先启动监控。")
                     .disabled(self.preview||self.runner.is_none()||self.stopping||self.exiting)
                     .on_click(cx.listener(move |ui,_,_,cx|{
+                        cx.stop_propagation();
                         let result=ui.runner.as_ref().context("请先启动监控").and_then(|runner|runner.join_once(&join.record));
                         ui.report(result,"已安排单场核实，请查看记录或运行日志",cx);
                     })))
@@ -1111,9 +1540,12 @@ impl LotteryApp {
                     .small()
                     .icon(IconName::Info)
                     .accessibility_label("查看抽奖详情")
-                    .tooltip("打开完整抽奖详情，可滚动查看。按 Esc 关闭。")
+                    .tooltip("查看抽奖详情和获奖名单。按 Esc 关闭。")
                     .when(labels, |button| button.label("详情"))
-                    .on_click(move |_, window, cx| show_record(details.clone(), window, cx)),
+                    .on_click(cx.listener(move |ui, _, window, cx| {
+                        cx.stop_propagation();
+                        show_record(details.clone(), &ui.shared, window, cx);
+                    })),
             )
             .child(
                 Button::new(format!("copy-record-{key}"))
@@ -1124,6 +1556,7 @@ impl LotteryApp {
                     .tooltip("将这条抽奖记录的完整详情复制到剪贴板。")
                     .when(labels, |button| button.label("复制"))
                     .on_click(cx.listener(move |ui, _, _, cx| {
+                        cx.stop_propagation();
                         cx.write_to_clipboard(ClipboardItem::new_string(copy.display_line()));
                         ui.report(Ok(()), "完整记录已复制", cx);
                     })),
@@ -1137,7 +1570,10 @@ impl LotteryApp {
                     .tooltip("打开直播间")
                     .when(labels, |button| button.label("打开直播间"))
                     .disabled(self.preview)
-                    .on_click(cx.listener(move |ui, _, _, cx| { ui.open_room(room, cx); })),
+                    .on_click(cx.listener(move |ui, _, _, cx| {
+                        cx.stop_propagation();
+                        ui.open_room(room, cx);
+                    })),
             )
     }
     fn record_color(entry: &RecordRow, p: Palette) -> Hsla {
@@ -1162,7 +1598,8 @@ impl LotteryApp {
         #[cfg(test)]
         crate::ui_scroll::BUILT_ITEMS.with(|count| count.set(count.get() + 1));
         let is_card = mode == ViewMode::Cards;
-        let inline = !is_card && width >= 650.;
+        // 待参与操作和较长的开奖日期会挤压标题，小窗口将操作放在独立一行。
+        let inline = !is_card && width >= if self.page == Page::Pending { 760. } else { 680. };
         let compact = self.config.compact_layout;
         let color = Self::record_color(entry, p);
         let key: SharedString = entry.record.key().into();
@@ -1170,13 +1607,15 @@ impl LotteryApp {
             card(p).id(key)
                 .px(if compact { rems(0.625) } else { rems(0.875) })
                 .py(if compact { rems(0.375) } else { rems(0.625) })
-                .hover(move |style| style.border_color(p.accent))
+                .when(entry.record.status == "win", |d| d.border_color(p.green))
+                .hover(move |style| style.border_color(p.accent).bg(p.soft))
         } else {
             col().id(key)
                 .px_3()
                 .py(px(if compact { 8. } else { 12. }))
                 .border_b_1()
                 .border_color(p.line)
+                .when(entry.record.status == "win", |d| d.bg(p.wash(p.green)))
                 .hover(move |style| style.bg(p.soft))
         };
         let actions = row()
@@ -1186,12 +1625,15 @@ impl LotteryApp {
             .when(is_card, |bar| bar.mt_auto())
             .when(!inline, |bar| bar.flex_wrap().justify_between().pt_1().border_t_1().border_color(p.line))
             .child(
-                row().gap_1().text_xs().text_color(color)
+                row().gap_1().text_xs().text_color(match entry.record.end.saturating_sub(crate::model::now()) {
+                    0 => p.muted, 1..=60 if !entry.record.terminal() => p.danger,
+                    61..=300 if !entry.record.terminal() => p.amber, _ => color,
+                })
                     .child(icon(IconName::Clock))
                     .child(text(entry.draw_label())),
             )
             .child(
-                self.record_actions(entry, is_card && width >= 520., cx)
+                self.record_actions(entry, !inline && width >= 520., cx)
                     .when(is_card, |buttons| buttons.ml_auto()),
             );
         let mut heading = row()
@@ -1207,18 +1649,25 @@ impl LotteryApp {
         } else {
             Some(actions)
         };
-        record_hover(container, entry, p)
+        let details = entry.clone();
+        container
+            .cursor_pointer()
+            .on_click(cx.listener(move |ui, _, window, cx| {
+                if !gpui_kit::base::TextSelection::has_selection(window, cx) {
+                    show_record(details.clone(), &ui.shared, window, cx);
+                }
+            }))
             .w_full()
             .min_w_0()
             .gap(if compact { rems(0.25) } else { rems(0.5) })
             .flex_shrink_0()
             .child(heading)
             .when_some(entry.visible_detail(), |item, detail| {
-                item.child(text(detail.to_owned()).text_sm().line_clamp(2)
+                item.child(text(detail.to_owned()).text_sm().line_clamp(2).text_color(p.muted)
                     .when(entry.record.status == "win", |label| label.text_color(p.green).font_weight(FontWeight::SEMIBOLD)))
             })
             .when_some(entry.prize_summary(), |item, pool| {
-                item.child(text(pool).text_sm().line_clamp(2))
+                item.child(text(pool).text_sm().line_clamp(2).font_weight(FontWeight::MEDIUM))
             })
             .child(text(entry.summary()).text_xs().text_color(p.muted).line_clamp(2))
             .children(footer)
@@ -1245,7 +1694,7 @@ impl LotteryApp {
         self.save_ui_preferences(cx);
     }
     fn pending_filters(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        row().gap_1().flex_wrap().children([
+        row().gap_1().p_1().flex_wrap().bg(p.panel).border_1().border_color(p.line).rounded_lg().children([
             (PendingFilter::All, "全部"),
             (PendingFilter::Unjoined, "未参与"),
             (PendingFilter::Skipped, "已跳过"),
@@ -1259,7 +1708,7 @@ impl LotteryApp {
                 .tooltip(match filter {
                     PendingFilter::All => "显示尚未开奖的未参与和已跳过活动。筛选不会提交参与。",
                     PendingFilter::Unjoined => "查看刚发现或仅监控的活动。已跳过的活动单独列出。",
-                    PendingFilter::Skipped => "查看因资格、费用或筛选条件等原因跳过的活动。悬停记录可看详情。",
+                    PendingFilter::Skipped => "查看因资格、费用或筛选条件等原因跳过的活动。点击「详情」可查看原因。",
                 })
                 .when(selected, |button| button.bg(p.tint).text_color(p.accent))
                 .on_click(cx.listener(move |ui, _, window, cx| {
@@ -1278,6 +1727,7 @@ impl LotteryApp {
             entries.get(index).map(|row| crate::notification::RecordId::new(&row.record))
         });
     }
+    // 分别返回已构建的行和分组总数。搜索后的历史命中数另取自数据库回包，不能从当前页行数推算。
     fn page_entries(panels: &RecordPanels, page: Page, filter: PendingFilter) -> (&[Rc<RecordRow>], usize) {
         match page {
             Page::Pending => (&panels.pending, panels.pending_total(filter)),
@@ -1291,27 +1741,47 @@ impl LotteryApp {
     fn record_toolbar(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let (entries, count) = Self::page_entries(&self.panels, self.page, self.pending_filter);
         if self.paged() {
-            let query=&self.history_query;
-            let result=&self.history_result;
-            let pages=result.total.div_ceil(query.limit.max(1)).max(1);
-            let page=query.page;
-            let status=if self.history_error {"查询失败，请重试".to_string()}
-                else if self.history_busy {"正在查询…".to_string()}
-                else {format!("共 {} 条 · 中奖 {} 次 · 已知所得 {}",result.total,result.wins,crate::lottery_info::battery_value(result.battery))};
-            return col().mx_5().mb_2().pr_3().flex_shrink_0().gap_2()
+            let query = &self.history_query;
+            let busy = self.history_busy || self.restore.pending();
+            let controls = HistoryToolbar::new(query, &self.history_result,
+                &self.history_search.read(cx).value(), busy, self.history_error);
+            let color = if self.history_error { p.danger } else if controls.edited { p.amber } else { p.muted };
+            let wins = query.wins;
+            let status = controls.status;
+            let pager = row().gap_1().flex_shrink_0()
+                .child(Button::new("history-prev").small().ghost().label("上一页")
+                    .disabled(self.exiting || controls.previous.is_none())
+                    .on_click(cx.listener(move |ui, _, window, cx| {
+                        if let Some(page) = controls.previous { ui.history_page(page, window, cx); }
+                    })))
+                .child(text(controls.page).text_xs().whitespace_nowrap().text_color(p.muted))
+                .child(Button::new("history-next").small().ghost().label("下一页")
+                    .disabled(self.exiting || controls.next.is_none())
+                    .on_click(cx.listener(move |ui, _, window, cx| {
+                        if let Some(page) = controls.next { ui.history_page(page, window, cx); }
+                    })));
+            #[cfg(all(test, feature = "room-records-ui-test"))]
+            let pager = pager.on_children_prepainted(|cells, _, _| record_detail::room_record_tests::PAGER_ACTIONS.set(cells));
+            return card(p).p_3().mx_5().mr_8().mb_2().flex_shrink_0().gap_2()
                 .child(row().gap_2().flex_wrap()
-                    .child(div().flex_1().min_w(px(155.)).child(Input::new(&self.history_search).small().prefix(icon(IconName::Search)).cleanable(true).aria_label("搜索历史记录")))
-                    .child(Button::new("search-history").small().label("查询").on_click(cx.listener(|ui,_,window,cx|ui.search_history(window,cx))))
-                    .child(Button::new("wins-history").small().ghost().label("只看中奖").toggled(query.wins)
-                        .on_click(cx.listener(|ui,_,window,cx|{ui.history_query.wins=!ui.history_query.wins;ui.search_history(window,cx);})))
-                    .child(ui_layout::view_switch("record-view-mode",self.record_view_mode(),cx,cx.listener(|ui,mode:&ViewMode,_,cx|ui.set_record_view_mode(*mode,cx)))))
-                .child(row().gap_2().flex_wrap()
-                    .child(text(status).text_xs().text_color(p.muted))
-                    .child(Button::new("history-prev").small().ghost().ml_auto().label("上一页").disabled(page==0 || self.history_busy)
-                        .on_click(cx.listener(move |ui,_,window,cx|ui.history_page(page.saturating_sub(1),window,cx))))
-                    .child(text(format!("{} / {}",page+1,pages)).text_xs().text_color(p.muted))
-                    .child(Button::new("history-next").small().ghost().label("下一页").disabled(page+1>=pages || self.history_busy)
-                        .on_click(cx.listener(move |ui,_,window,cx|ui.history_page(page+1,window,cx)))));
+                    .child(div().flex_1().min_w(px(155.)).child(Input::new(&self.history_search).small()
+                        .prefix(icon(IconName::Search)).cleanable(true).aria_label("搜索历史记录").disabled(self.exiting)))
+                    .child(Button::new("search-history").small().primary().label("查询")
+                        .tooltip("Ctrl+F 聚焦搜索框，按回车从第一页查询。清空后再次查询可取消关键词筛选。")
+                        .disabled(self.exiting || (self.history_busy && !controls.edited))
+                        .on_click(cx.listener(|ui, _, window, cx| ui.search_history(ui.history_query.wins, window, cx))))
+                    .child(Button::new("wins-history").small().ghost().label("只看中奖").toggled(wins)
+                        .when(wins, |b| b.icon(IconName::CircleCheck).bg(p.tint).text_color(p.accent))
+                        .tooltip(if wins { "关闭中奖筛选，并应用当前关键词" } else { "仅查询中奖记录，并应用当前关键词" })
+                        .disabled(self.exiting)
+                        .on_click(cx.listener(|ui, _, window, cx| ui.search_history(!ui.history_query.wins, window, cx))))
+                    .child(ui_layout::view_switch("record-view-mode", self.record_view_mode(), cx,
+                        cx.listener(|ui, mode: &ViewMode, _, cx| ui.set_record_view_mode(*mode, cx)))))
+                .child(self.history_tools(p, cx))
+                .child(row().gap_2()
+                    .child(div().flex_1().min_w_0().child(text(status.clone()).text_xs().text_color(color)
+                        .line_clamp(2).tooltip(move |window, cx| Tooltip::new(status.clone()).build(window, cx))))
+                    .child(pager));
         }
         let hint = match self.page {
             Page::Active => "已参与或待确认，等待开奖",
@@ -1322,7 +1792,20 @@ impl LotteryApp {
             .when(self.page == Page::Pending, |r| r.child(self.pending_filters(p, cx)))
             .when(self.page != Page::Pending, |r| r.child(badge(format!("共 {count} 条"), p.accent, p))
                 .child(text(hint).text_xs().text_color(p.muted)))
-            .when(count > entries.len(), |r| r.child(text(format!("显示最近 {} 条", entries.len())).text_xs().text_color(p.muted)))
+            .when(matches!(self.page, Page::Pending | Page::Active), |r| r.child(
+                Button::new("soon-first").small().ghost().label("即将开奖优先").toggled(self.ui_preferences.soon_first)
+                    .when(self.ui_preferences.soon_first, |b| b.bg(p.tint).text_color(p.accent).icon(IconName::CircleCheck))
+                    .tooltip("开启后按开奖时间升序，关闭后按更新时间倒序")
+                    .on_click(cx.listener(|ui, _, window, cx| {
+                        ui.ui_preferences.soon_first = !ui.ui_preferences.soon_first;
+                        ui.preference_write.dirty = true;
+                        ui.record_snapshot = None;
+                        ui.last_record_page = None;
+                        ui.record_scroll.top();
+                        ui.refresh(window, cx);
+                        cx.notify();
+                    }))))
+            .when(count > entries.len(), |r| r.child(text(format!("显示前 {} 条", entries.len())).text_xs().text_color(p.muted)))
             .child(ui_layout::view_switch("record-view-mode", self.record_view_mode(), cx,
                 cx.listener(|ui, mode: &ViewMode, _, cx| ui.set_record_view_mode(*mode, cx))).ml_auto())
     }
@@ -1342,7 +1825,7 @@ impl LotteryApp {
         } else {
             (1, width / scale)
         };
-        let height = if mode == ViewMode::Cards { 170. } else if item_width < 650. { 140. } else { 96. };
+        let height = if mode == ViewMode::Cards { 170. } else if item_width < 680. { 140. } else { 96. };
         if len == 0 {
             // 从最小化恢复时，异步查询尚未完成，保留原阅读位置直到数据返回。
             if !self.paged() || !self.history_busy {
@@ -1350,9 +1833,13 @@ impl LotteryApp {
                 self.record_scroll.prepare(0, columns, px(height * scale), false);
             }
             let (title, hint) = match (self.page, self.pending_filter) {
+                _ if self.paged() && self.restore.pending() => ("正在恢复参与记录", "恢复完成后会自动查询"),
                 _ if self.paged() && self.history_error => ("读取记录失败", "请检查数据目录，点击查询重试"),
                 _ if self.paged() && self.history_busy => ("正在读取记录", "正在查询本地数据库"),
-                _ if self.paged() && (self.history_query.wins || !self.history_query.search.is_empty()) => ("没有匹配的记录", "请更换关键词或关闭只看中奖"),
+                _ if self.paged() && self.history_search.read(cx).value().trim() != self.history_query.search =>
+                    ("关键词已修改", "按回车或点击「查询」查看新结果"),
+                _ if self.paged() && self.history_query.wins => ("没有匹配的中奖记录", "关闭「只看中奖」可查看其他记录"),
+                _ if self.paged() && self.history_query.filtered() => ("没有匹配的记录", "请调整筛选条件或重置查询"),
                 (Page::Pending, PendingFilter::All) => ("暂无待参与抽奖", "未参与和已跳过的活动会显示在这里，开奖后可在「已结束」查看"),
                 (Page::Pending, PendingFilter::Unjoined) => ("暂无未参与抽奖", "仅监控和刚发现的活动会显示在这里"),
                 (Page::Pending, PendingFilter::Skipped) => ("暂无已跳过抽奖", "被筛选条件或参与资格限制的活动会显示在这里"),
@@ -1362,6 +1849,7 @@ impl LotteryApp {
             };
             return col().pr_3().child(card(p).child(empty(title, hint, IconName::Gift, p)));
         }
+        // 倒计时更新通常不改变顺序，优先核对原下标。插入或重排后才按记录标识在当前页重新定位。
         let rows = self.record_scroll.prepare_anchored(len, columns, px(height * scale), |key, index| {
             let matches = |row: &Rc<RecordRow>| crate::notification::RecordId::new(&row.record) == key;
             if entries.get(index).is_some_and(matches) { Some(index) } else { entries.iter().position(matches) }
@@ -1387,13 +1875,18 @@ impl LotteryApp {
     }
     /// 以元数据下标关联编辑器，切换分类只改变可见项目，不重建或丢弃其他分类草稿。
     fn settings_tabs(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let toolbar = self.setting_toolbar(p, cx);
+        let searching = self.searching_settings(cx);
         let group_buttons = settings::GROUPS.iter().enumerate().map(|(index, &group)| {
-            let selected = group == self.setting_group;
+            let selected = !searching && group == self.setting_group;
+            let changed = self.dirty && settings::SETTINGS.iter().enumerate()
+                .any(|(i, def)| def.group == group && self.field_changed(i, cx));
             Button::new(("group", index))
                 .small().ghost().toggled(selected)
                 .label(group)
+                .when(changed, |b| b.icon(IconName::Pencil).accessibility_label(format!("{group}，有未保存的修改")))
                 .tooltip(match group {
-                    "自动参与" => "分别设置免费天选、免费红包和自动关注。",
+                    "自动参与" => "设置免费天选、免费红包、自动关注和结束后取关。",
                     "筛选" => "按奖品关键词和开奖前剩余时间筛选活动。",
                     "资格过滤" => "跳过要求关注、勋章、等级或其他身份的活动。",
                     "监控频率" => "调整房间检查周期、请求间隔和弹幕连接数量。",
@@ -1405,14 +1898,17 @@ impl LotteryApp {
                 })
                 .when(selected, |button| button.bg(p.tint).text_color(p.accent))
                 .when(!selected, |button| button.text_color(p.muted))
-                .on_click(cx.listener(move |ui, _, _, cx| {
+                .on_click(cx.listener(move |ui, _, window, cx| {
+                    ui.reset_setting_search(window, cx);
                     ui.setting_group = group;
                     ui.settings_scroll.set_offset(point(px(0.), px(0.)));
                     cx.notify();
                 }))
         });
-        row().mx_5().mb_3().flex_shrink_0().p_1().flex_wrap().gap_1().rounded_lg()
-            .bg(p.panel).border_1().border_color(p.line).children(group_buttons)
+        col().mx_5().mb_2().flex_shrink_0().gap_1()
+            .child(toolbar)
+            .child(row().p_1().flex_wrap().gap_1().rounded_lg()
+                .bg(p.panel).border_1().border_color(p.line).children(group_buttons))
     }
 
     fn custom_accent_row(&self, selected: &str, narrow: bool, cx: &mut Context<Self>) -> Div {
@@ -1434,7 +1930,8 @@ impl LotteryApp {
 
     fn settings(&self, p: Palette, window: &Window, cx: &mut Context<Self>) -> Div {
         let narrow = self.content_width(window) < 640.;
-        let log_page = self.setting_group == "日志";
+        let searching = self.searching_settings(cx);
+        let log_page = !searching && self.setting_group == "日志";
         let draft_value = |key: &str| {
             settings::SETTINGS.iter().position(|d| d.key == key).map(|i| &self.editors[i])
         };
@@ -1443,9 +1940,9 @@ impl LotteryApp {
             _ => "all",
         };
         let enabled = |key: &str| matches!(draft_value(key), Some(SettingEditor::Bool(true)));
-        let mut setting_cards = settings::group_indices(self.setting_group)
+        let mut setting_cards = self.setting_indices(cx)
             .into_iter()
-            .filter(|&i| settings::SETTINGS[i].section.is_none_or(|s| s == self.log_section))
+            .filter(|&i| searching || settings::SETTINGS[i].section.is_none_or(|s| s == self.log_section))
             .map(|index| {
                 let def = &settings::SETTINGS[index];
                 let reason = settings::log_inactive_reason(def, level, enabled);
@@ -1461,8 +1958,7 @@ impl LotteryApp {
                         .on_click(cx.listener(move |ui, checked, _, cx| {
                             if let SettingEditor::Bool(value) = &mut ui.editors[index] {
                                 *value = *checked;
-                                ui.dirty = true;
-                                cx.notify();
+                                ui.form_changed(cx);
                             }
                         }))
                         .into_any_element(),
@@ -1493,11 +1989,10 @@ impl LotteryApp {
                                                 .when(selected == value, |b| b.border_color(rgb(accent)).icon(IconName::CircleCheck))
                                         })
                                         .when(selected == value && def.key != "accent_color", |button| button.primary())
-                                        .disabled(self.exiting)
+                                        .disabled(disabled)
                                         .on_click(cx.listener(move |ui, _, _, cx| {
                                             ui.editors[index] = SettingEditor::Choice(value.into());
-                                            ui.dirty = true;
-                                            cx.notify();
+                                            ui.form_changed(cx);
                                         }))
                                 },
                             ));
@@ -1518,21 +2013,32 @@ impl LotteryApp {
                                 .disabled(disabled),
                         )
                         .into_any_element(),
-                    SettingEditor::Text(input) => div()
-                        .id(("text-help", index))
-                        .tooltip(move |window, cx| Tooltip::new(help).build(window, cx))
-                        .when(narrow, |d| d.w_full()).when(!narrow, |d| d.w(rems(22.)))
-                        .child(
-                            Textarea::new(input)
-                                .aria_label(def.label)
-                                .h(px(86.))
-                                .disabled(self.exiting),
-                        )
-                        .into_any_element(),
+                    SettingEditor::Text(input) => {
+                        let program = def.key == "room_open_program";
+                        let field = Textarea::new(input)
+                            .aria_label(def.label)
+                            .h(px(if program { 52. } else { 86. }))
+                            .disabled(disabled);
+                        div()
+                            .id(("text-help", index))
+                            .tooltip(move |window, cx| Tooltip::new(help).build(window, cx))
+                            .when(narrow, |d| d.w_full()).when(!narrow, |d| d.w(rems(22.)))
+                            .child(if program {
+                                row().gap_2().items_center()
+                                    .child(div().flex_1().min_w_0().child(field))
+                                    .child(Button::new("browse-room-program").small().icon(IconName::FolderOpen)
+                                        .label("浏览").disabled(disabled)
+                                        .tooltip("选择本地 .exe 播放器。仅填写路径，保存后下次打开直播间生效。")
+                                        .on_click(cx.listener(|ui, _, window, cx| ui.browse_room_program(window, cx))))
+                                    .into_any_element()
+                            } else { field.into_any_element() })
+                            .into_any_element()
+                    }
                 };
                 let default = match def.kind {
                     SettingKind::Bool if def.default == "true" => "默认开启".into(),
                     SettingKind::Bool => "默认关闭".into(),
+                    SettingKind::Number { min, max: u64::MAX } => format!("整数 ≥ {min} · 默认 {}", def.default),
                     SettingKind::Number { min, max } => format!("整数 {min}–{max} · 默认 {}", def.default),
                     SettingKind::Text { max_chars } => format!("最多 {max_chars} 字 · 默认 {}", if def.default.is_empty() { "留空" } else { def.default }),
                     SettingKind::Choice { options } => format!("默认{}", options.iter().find(|(v, _)| *v == def.default).map_or(def.default, |(_, label)| *label)),
@@ -1540,16 +2046,37 @@ impl LotteryApp {
                 let error = match (&self.editors[index], def.kind) {
                     (SettingEditor::Number(input), SettingKind::Number { min, max }) if !disabled =>
                         settings::parse_number(def.label, &input.read(cx).value(), min, max).err(),
+                    (SettingEditor::Text(input), SettingKind::Text { .. }) if !disabled && def.key == "room_open_program" => {
+                        let value = input.read(cx).value();
+                        let value = value.trim().trim_matches('"');
+                        let mode = settings::SETTINGS.iter().position(|item| item.key == "room_open_mode")
+                            .and_then(|mode| self.editors.get(mode))
+                            .and_then(|mode| match mode {
+                                SettingEditor::Choice(value) => Some(value.as_str()),
+                                _ => None,
+                            });
+                        if mode == Some("browser") {
+                            None
+                        } else if value.is_empty() {
+                            (mode == Some("custom")).then(|| anyhow::anyhow!("自定义程序打开方式需要选择程序路径"))
+                        } else {
+                            crate::room_open::validate_program_path(value).err()
+                        }
+                    }
                     _ => None,
                 };
                 let stack = narrow && matches!(def.kind, SettingKind::Choice { .. } | SettingKind::Text { .. });
+                let changed = self.dirty && self.field_changed(index, cx);
                 row().id(("setting-card", index))
-                    .w_full().flex_shrink_0().py_3().gap_4()
+                    .w_full().flex_shrink_0().py_3().gap_4().px_2()
+                    .hover(move |s| s.bg(p.soft))
                     .when(stack, |r| r.flex_col().items_stretch().gap_2())
                     .when(def.section.is_some() || !log_page, |r| r.border_t_1().border_color(p.line))
                     .child(col().min_w_0().gap_1().when(!stack, |d| d.flex_1())
                         .child(row().flex_wrap().gap_2()
                             .child(text(def.label).font_weight(FontWeight::SEMIBOLD))
+                            .when(searching, |d| d.child(badge(def.section.unwrap_or(def.group), p.accent, p)))
+                            .when(changed, |d| d.child(badge("已修改", p.amber, p)))
                             .child(text(default).text_xs().text_color(p.muted)))
                         .child(text(def.help).text_sm().text_color(p.muted).max_w(rems(57.)))
                         .when_some(reason, |d, note| d.child(text(note).text_xs().text_color(p.accent)))
@@ -1561,11 +2088,14 @@ impl LotteryApp {
             // 级别始终可见，其余控件复用同一套编辑器、校验和草稿。
             let level_row = setting_cards.remove(0);
             let tabs = settings::LOG_SECTIONS.iter().enumerate().map(|(index, &section)| {
+                let changed = self.dirty && settings::SETTINGS.iter().enumerate()
+                    .any(|(i, def)| def.section == Some(section) && self.field_changed(i, cx));
                 Button::new(("log-section", index)).small().label(section).toggled(section == self.log_section)
+                    .when(changed, |b| b.icon(IconName::Pencil).accessibility_label(format!("{section}，有未保存的修改")))
                     .tooltip(match section {
                         "常规事件" => "选择要记录的监控、抽奖和勋章事件。",
                         "网络诊断" => "排查请求、排队和响应。日志详细程度需选「全部」。",
-                        _ => "设置工作台日志上限、数据库日志保留天数、正文长度和自动跟随。",
+                        _ => "设置工作台显示、运行日志保存与清理、业务摘要保留天数。",
                     })
                     .when(section == self.log_section, |b| b.primary())
                     .on_click(cx.listener(move |ui, _, _, cx| {
@@ -1575,7 +2105,7 @@ impl LotteryApp {
                     }))
             });
             let hint = match level {
-                _ if self.log_section == "保留与显示" => "工作台日志退出后清空。数据库日志按天保留。",
+                _ if self.log_section == "保留与显示" => "工作台条数只限制内存显示。已保存的运行日志始终受空间上限限制。",
                 "normal" => "常规以上会隐藏网络诊断。",
                 "important" => "仅重要保留警告、中奖、关注结果及已开启的参与成功提示。",
                 _ => "全部按各项开关输出。",
@@ -1590,15 +2120,16 @@ impl LotteryApp {
             let panel = card(p).flex_shrink_0().px_4().py_1().gap_0()
                 .child(row().py_2().gap_2().text_color(p.accent)
                     .child(icon(IconName::Settings2))
-                    .child(text(self.setting_group).font_weight(FontWeight::SEMIBOLD))
+                    .child(text(if searching { "全部分类中的匹配项" } else { self.setting_group }).font_weight(FontWeight::SEMIBOLD))
                     .child(badge(format!("{} 项", setting_cards.len()), p.muted, p)))
+                .when(setting_cards.is_empty(), |d| d.child(text("没有匹配项，请更换关键词或重置筛选").py_3().text_color(p.muted)))
                 .children(setting_cards);
             setting_cards = vec![panel.into_any_element()];
         }
         col().w_full().gap_3()
-            .when(self.setting_group == "界面", |d| d.child(self.window_presets(p, cx)))
+            .when(!searching && self.setting_group == "界面", |d| d.child(self.display_presets(p, cx)).child(self.window_presets(p, cx)))
             .children(setting_cards)
-            .when(self.setting_group == "系统通知", |div| {
+            .when(!searching && self.setting_group == "系统通知", |div| {
                 div.child(
                     Button::new("test-notice")
                         .icon(IconName::Bell)
@@ -1610,6 +2141,96 @@ impl LotteryApp {
             })
     }
 
+    // 事件提醒沿用系统通知的跳转目标，普通操作提示仍打开运行动态。
+    fn open_feedback_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exiting || self.footer.current.is_none() { return; }
+        self.footer.hover(false, Instant::now());
+        let feedback = self.footer.current.take_if(|f| f.kind != FeedbackKind::Waiting);
+        if let Some(target) = feedback.and_then(|f| f.target) {
+            self.activate_notice(target, window, cx);
+            cx.notify();
+            return;
+        }
+        self.navigate(Page::Dashboard, window, cx);
+        if self.expanded_panel != Some(DashboardPanel::Logs) {
+            self.toggle_panel(DashboardPanel::Logs, window, cx);
+        } else {
+            self.workspace_focus.focus(window, cx);
+        }
+        self.resume_log_following(cx);
+    }
+
+    fn page_feedback(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let feedback = self.footer.current.as_ref()?;
+        let error = feedback.is_error();
+        let action = feedback_action(feedback.target);
+        let symbol = match feedback.kind {
+            FeedbackKind::Info if feedback.target.is_some() => IconName::Bell,
+            FeedbackKind::Info => IconName::CircleCheck,
+            FeedbackKind::Waiting => IconName::Hourglass,
+            FeedbackKind::Warning | FeedbackKind::Error => IconName::CircleAlert,
+        };
+        let message = feedback.message.clone();
+        let content = row().id("open-feedback-logs").min_w_0().gap_2()
+            .when(!self.exiting, |d| d.role(Role::Button)
+                .aria_label(format!("{message}，{action}"))
+                .focusable().tab_stop(true).cursor_pointer().rounded_md()
+                .hover(|style| style.bg(p.soft))
+                .focus_visible(|style| style.bg(p.tint).underline())
+                .tooltip({
+                    let hint = format!("{message}\n点击{action}");
+                    move |window, cx| Tooltip::new(hint.clone()).build(window, cx)
+                })
+                .on_click(cx.listener(|ui, _, window, cx| {
+                    if !gpui_kit::base::TextSelection::has_selection(window, cx) { ui.open_feedback_logs(window, cx); }
+                }))
+                .on_key_down(cx.listener(|ui, event: &KeyDownEvent, window, cx| {
+                    let key = &event.keystroke;
+                    if key.modifiers == Modifiers::default() && matches!(key.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        if !event.is_held { ui.open_feedback_logs(window, cx); }
+                    }
+                })))
+            .child(div().flex_shrink_0().text_color(if error { p.danger } else { p.accent })
+                .child(icon(symbol)))
+            .child(div().id("footer-feedback").min_w_0().truncate().text_sm()
+                .text_color(if error { p.danger } else { p.ink })
+                .child(text(message.replace(['\r', '\n'], " "))));
+        // 关闭按钮与跳转区域平级，关闭事件不会触发页面切换。
+        let toast = row().id("footer-bar")
+            .role(if error { Role::Alert } else { Role::Status })
+            .on_hover(cx.listener(|ui, hovered: &bool, _, _| {
+                ui.footer.hover(*hovered, Instant::now());
+            }))
+            .min_w_0().gap_2().bg(p.panel).border_color(p.line)
+            .child(content)
+            // 仅提示卡片拦截鼠标。定位层不参与布局，两侧仍可操作下方页面。
+            .occlude().max_w(rems(32.)).px_3().py_2()
+            .rounded_lg().border_1().shadow_md()
+            .when(feedback.kind != FeedbackKind::Waiting, |bar| bar.child(
+                Button::new("dismiss-feedback").ghost().small().icon(IconName::X)
+                    .accessibility_label("关闭提示")
+                    .on_click(cx.listener(|ui, _, _, cx| {
+                        ui.footer.current = None;
+                        ui.footer.hovered_since = None;
+                        cx.notify();
+                    })),
+            ));
+        Some(row().absolute().top_2().left_4().right_4().justify_center()
+            .child(toast).into_any_element())
+    }
+
+    fn page_body(&self, body: impl IntoElement, p: Palette, cx: &mut Context<Self>) -> Div {
+        let area = col().relative().flex_1().min_h_0().min_w_0().gap_0()
+            .child(body)
+            .children(self.page_feedback(p, cx))
+            .when(self.page == Page::Settings, |d| d.child(self.settings_actions(p, cx)));
+        #[cfg(test)]
+        let area = area.on_children_prepainted(|items, _, _| render_tests::PAGE_BOUNDS.set(items));
+        area
+    }
+
     fn settings_actions(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         row().justify_between().flex_shrink_0().px_5().py_2().bg(p.panel).border_t_1().border_color(p.line)
                     .child(
@@ -1619,9 +2240,9 @@ impl LotteryApp {
                             .child(text(if self.json_dirty {
                                 "请先在账号与数据中应用或重置 JSON"
                             } else if self.dirty {
-                                "有未保存的修改 · 切换分类会保留输入"
+                                if self.preview { "有未应用的修改 · Ctrl+S 应用到预览" } else { "有未保存的修改 · Ctrl+S 保存全部" }
                             } else {
-                                "设置与已保存配置一致"
+                                if self.preview { "仅在本次预览中生效" } else { "所有修改均已保存" }
                             })),
                     )
                     .child(
@@ -1652,9 +2273,9 @@ impl LotteryApp {
                                     } else if self.preview {
                                         "将所有分类的修改应用到本次预览，关闭后失效。"
                                     } else {
-                                        "校验并保存所有分类的修改。监控运行时也能更新设置。"
+                                        "校验并保存所有分类的修改。监控运行时也能更新设置。Ctrl+S"
                                     })
-                                    .disabled(self.exiting || self.json_dirty)
+                                    .disabled(self.exiting || self.restore_busy || self.stopping || self.json_dirty)
                                     .on_click(cx.listener(|ui, _, window, cx| {
                                         ui.save_settings(window, cx)
                                     })),
@@ -1701,16 +2322,80 @@ impl LotteryApp {
                                                         });
                                                     }
                                                 }
-                                                ui.dirty = true;
-                                                cx.notify();
+                                                ui.form_changed(cx);
                                             }))
                                     },
                                 ),
                             ),
                         )
     }
+    fn login_controls(&self, p: Palette, active: bool, cx: &mut Context<Self>) -> Div {
+        use crate::login::{Method, Step};
+        let locked = active || self.preview;
+        let message = if self.preview { "示例预览不连接账号" }
+            else if !self.health.message.is_empty() { &self.health.message }
+            else if !self.account.is_empty() { &self.account }
+            else { "登录报错时自动核验，也可手动检查" };
+        let checking = self.health.checking.is_some();
+        let mut panel = col().gap_3().child(row().flex_wrap().justify_between()
+            .px_3().py_2().rounded_lg().bg(if self.health.expired { p.wash(p.amber) } else { p.soft })
+            .child(div().text_sm().text_color(if self.health.expired { p.amber } else { p.ink }).child(text(message.to_owned())))
+            .child(Button::new("check-login").small().icon(IconName::RefreshCw).label(if checking { "检查中…" } else { "检查登录状态" })
+                .disabled(checking || self.preview || self.exiting)
+                .on_click(cx.listener(|ui, _, _, cx| ui.check_login(cx)))));
+        let Some(login) = &self.sign_in else {
+            return panel.child(row().flex_wrap()
+                .child(Button::new("login-page").primary().icon(IconName::ExternalLink).label("B 站官网登录").disabled(locked)
+                    .on_click(cx.listener(|ui, _, _, cx| ui.begin_login(Method::Web, cx))))
+                .child(Button::new("scan-login").icon(IconName::QrCode).label("扫码登录").disabled(locked)
+                    .on_click(cx.listener(|ui, _, _, cx| ui.begin_login(Method::Scan, cx)))))
+                .child(div().text_xs().text_color(p.muted).child(text("可用官网窗口或手机扫码登录。核对账号并确认保存后才会替换本机凭据。")));
+        };
+        let method = login.method;
+        let mut controls = row().flex_wrap();
+        match &login.step {
+            Step::Loading if method == Method::Web => panel = panel.child(text("正在打开 B 站官网登录窗口…")),
+            Step::Loading => panel = panel.child(text("正在向 B 站申请登录二维码…")),
+            Step::Web => panel = panel.child(text("请在官网完成登录，点击窗口上方的「核对账号」。离开本页将取消登录。")),
+            Step::Scan(code) => {
+                let code = code.clone();
+                let edge = (code.width() + 8) as f32 * 4.;
+                // 保持四格白边和整数格宽，不把二维码写入图片缓存。
+                let qr = canvas(|_, _, _| (), move |bounds, _, window, _| {
+                    window.paint_quad(fill(bounds, white()));
+                    for y in 0..code.width() {
+                        for x in 0..code.width() {
+                            if code[(x, y)] == qrcode::Color::Dark {
+                                let pos = bounds.origin + point(px((x + 4) as f32 * 4.), px((y + 4) as f32 * 4.));
+                                window.paint_quad(fill(Bounds::new(pos, size(px(4.), px(4.))), black()));
+                            }
+                        }
+                    }
+                }).size(px(edge)).flex_shrink_0();
+                panel = panel.child(row().flex_wrap().child(qr).child(col().gap_2()
+                    .child(text("用哔哩哔哩 App 扫码并确认"))
+                    .child(div().text_sm().text_color(p.muted).child(text("请勿分享二维码。离开本页将取消登录。")))));
+            }
+            Step::Confirm => panel = panel.child(text("已扫码，请在手机上确认登录")),
+            Step::Verifying => panel = panel.child(text("正在核验登录账号…")),
+            Step::Failed(message) => panel = panel.child(div().text_color(p.amber).child(text(message.clone()))),
+            Step::Ready(candidate) => {
+                panel = panel.child(text(format!("待保存账号 · {}", candidate.label)))
+                    .child(div().text_sm().text_color(p.muted).child(text("保存将替换本机账号并清空勋章墙弹幕草稿。")));
+                controls = controls.child(Button::new("save-login").primary().label("确认并加密保存").disabled(locked)
+                    .on_click(cx.listener(|ui, _, window, cx| ui.save_cookie(true, window, cx))));
+            }
+        }
+        panel.child(controls
+            .when(matches!(login.step, Step::Failed(_) | Step::Scan(_)), |r| r.child(Button::new("refresh-login")
+                .label(if method == Method::Web { "重新打开官网" } else { "刷新二维码" }).disabled(locked)
+                .on_click(cx.listener(move |ui, _, _, cx| ui.begin_login(method, cx)))))
+            .child(Button::new("cancel-login").ghost().label("取消登录")
+                .on_click(cx.listener(|ui, _, _, cx| { ui.sign_in = None; cx.notify(); }))))
+    }
+
     fn account(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let active = self.runner.is_some() || self.medal_panel.read(cx).busy() || self.exiting;
+        let active = self.runner.is_some() || self.medal_panel.read(cx).busy() || self.exiting || self.restore_busy;
         let heading = |name, title: &'static str| row().gap_2()
             .child(div().p_2().rounded_lg().bg(p.tint).text_color(p.accent).child(icon(name)))
             .child(text(title).font_weight(FontWeight::SEMIBOLD));
@@ -1719,55 +2404,67 @@ impl LotteryApp {
                 .px_4().py_2().text_sm().child(icon(IconName::LockKeyhole))
                 .child(text("暂停监控并结束勋章任务后，即可更新账号或导入配置。"))))
             .child(card(p).p_4().gap_3()
-                .child(heading(IconName::UserRound, "账号凭据").flex_wrap()
-                    .child(badge("Windows DPAPI 加密", p.green, p)))
-                .child(div().text_sm().text_color(p.muted).child(text(if self.account.is_empty() { "开始监控时验证账号。Cookie 仅供当前 Windows 用户使用。".to_string() } else { self.account.clone() })))
+                .child(heading(IconName::UserRound, "账号登录").flex_wrap()
+                    .child(badge("Windows DPAPI 加密", p.green, p).ml_auto()))
+                .child(self.login_controls(p, active, cx))
+                .when(self.sign_in.is_none(), |form| form
+                .child(div().pt_3().border_t_1().border_color(p.line).text_sm().font_weight(FontWeight::MEDIUM).child(text("手动输入 Cookie")))
                 .child(Input::new(&self.cookie_input).aria_label("账号 Cookie").mask_toggle().disabled(active || self.preview))
                 .child(row().justify_between().flex_wrap()
                     .child(div().text_xs().text_color(p.muted).child(text("保存成功后自动清空输入，导出配置不含 Cookie。")))
-                    .child(Button::new("save-cookie").primary().icon(IconName::LockKeyhole).label("加密保存账号").disabled(active || self.preview)
+                    .child(Button::new("save-cookie").icon(IconName::LockKeyhole).label("加密保存账号").disabled(active || self.preview)
                         .tooltip("替换本机保存的账号凭据，并清空勋章墙的弹幕草稿。\n请先暂停监控并结束勋章任务。")
-                        .on_click(cx.listener(|ui, _, window, cx| ui.save_cookie(window, cx))))))
+                        .on_click(cx.listener(|ui, _, window, cx| ui.save_cookie(false, window, cx)))))))
             .child(card(p).p_4().gap_3()
-                .child(heading(IconName::FolderOpen, "配置与本地数据"))
-                .child(div().text_sm().text_color(p.muted).child(text("可导入桌面配置或脚本导出的 JSON。导入会替换当前配置，请在启动前核对自动参与和自动关注开关。")))
+                .child(heading(IconName::Database, "配置与本地数据"))
+                .child(div().text_sm().text_color(p.muted).child(text("支持桌面配置或脚本 JSON。先预览差异，再选择仅合并房间或替换配置。请核对自动参与和关注开关。")))
                 .child(row().gap_2().child(div().flex_1().min_w_0().child(Input::new(&self.import_input).aria_label("配置文件路径").disabled(active)))
                     .child(Button::new("browse-config").icon(IconName::FolderOpen).label("浏览").disabled(active)
-                        .tooltip("选择 JSON 文件后只填写路径，点击「导入」才会应用。")
+                        .tooltip("仅填写路径，选择文件后可预览差异。")
                         .on_click(cx.listener(|ui, _, window, cx| ui.browse_config(window, cx))))
-                    .child(Button::new("import-config").primary().icon(IconName::Upload).label("导入").disabled(active)
-                        .tooltip("用文件替换当前配置。脚本会导入已启用房间、参与、筛选、通知、日志和轮询设置，仍只参与免费活动。\n请先暂停监控、结束勋章任务并处理未保存的修改。")
+                    .child(Button::new("import-config").icon(IconName::Upload).label("预览导入").disabled(active || self.dirty || self.json_dirty)
+                        .tooltip("先预览差异，可仅合并房间或确认替换配置。\n请先暂停监控、结束勋章任务并处理未保存的修改。")
                         .on_click(cx.listener(|ui, _, window, cx| {
                             let path = ui.import_input.read(cx).value().to_string();
                             ui.import_path(Path::new(path.trim()), window, cx);
                         }))))
-                .child(row().flex_wrap().pt_3().border_t_1().border_color(p.line).child(Button::new("export-config").icon(IconName::Download).label("导出已保存配置").disabled(self.preview || self.exiting)
+                .when(self.dirty || self.json_dirty, |d| d.child(text("有未保存的修改，处理偏好设置和 JSON 草稿后可导入配置。")
+                    .text_sm().text_color(p.amber)))
+                .child(row().flex_wrap().pt_3().border_t_1().border_color(p.line).child(Button::new("export-config").icon(IconName::Download).label("导出已保存配置").disabled(self.preview || self.exiting || self.restore_busy)
                         .tooltip("覆盖数据目录中的 export-config.json。\n只导出已保存的配置，不含账号凭据、草稿或抽奖记录。")
                         .on_click(cx.listener(|ui, _, _, cx| ui.export(cx))))
-                    .child(Button::new("backup-data").icon(IconName::Download).label(if self.backup_busy {"备份中…"}else{"备份数据库"}).disabled(self.preview || self.exiting || self.backup_busy)
-                        .tooltip("将记录和勋章等保存到数据目录的 backups 文件夹。备份不含登录凭据和设置。")
+                    .child(Button::new("backup-data").icon(IconName::Download).label(if self.backup_busy || self.backup_sync.busy {"备份中…"}else{"按已保存内容备份"}).disabled(self.preview || self.exiting || self.data_directory_gate(cx).backup_controls_blocked())
+                        .tooltip("生成所选内容的 .blb 包，并保留完整 .db 安全副本。登录凭据永不进入包。")
                         .on_click(cx.listener(|ui,_,_,cx|ui.backup_database(cx))))
-                    .child(Button::new("open-data").icon(IconName::FolderOpen).label("打开数据目录").disabled(self.preview || self.exiting)
+                    .child(Button::new("storage-usage").label("数据占用").disabled(self.preview || self.exiting || self.restore_busy)
+                        .on_click(cx.listener(|ui, _, window, cx| ui.show_storage(window,cx))))
+                    .child(Button::new("open-data").icon(IconName::FolderOpen).label("打开数据目录").disabled(self.preview || self.exiting || self.restore_busy)
                         .tooltip("在资源管理器中查看配置、导出文件和本地记录。请勿分享整个目录。")
-                        .on_click(cx.listener(|ui, _, _, cx| ui.open_data(cx))))))
+                        .on_click(cx.listener(|ui, _, _, cx| ui.open_data(cx)))))
+                .child(self.backup_controls(p, cx))
+                .child(self.webdav_controls(p, cx))
+                .child(self.backup_sync_controls(p, cx)))
+            .child(card(p).p_4().gap_3()
+                .child(heading(IconName::Database, "恢复本机数据库"))
+                .child(self.restore_controls(p, cx)))
             .child(card(p).p_4().gap_3()
                 .child(row().justify_between().flex_wrap().child(heading(IconName::Settings2, "高级 JSON 编辑器")
                     .when(self.json_dirty, |r| r.child(badge("未应用", p.amber, p))))
-                    .child(Button::new("expand-json").ghost().icon(if self.json_expanded { IconName::ChevronUp } else { IconName::ChevronDown })
+                    .child(Button::new("expand-json").ghost().disabled(self.restore_busy).icon(if self.json_expanded { IconName::ChevronUp } else { IconName::ChevronDown })
                         .aria_expanded(self.json_expanded)
                         .tooltip(if self.json_expanded { "收起编辑器并保留草稿，修改尚未应用。" } else { "查看或编辑完整配置。应用前请先处理偏好设置中的修改。" })
                         .label(if self.json_expanded { "收起" } else { "展开" }).on_click(cx.listener(|ui, _, _, cx| { ui.json_expanded = !ui.json_expanded; cx.notify(); }))))
                 .when(self.json_expanded, |container| container
                     .child(row().justify_between().flex_wrap()
                         .child(div().text_xs().text_color(p.accent).child(text(if self.json_dirty { "JSON 有未应用修改" } else { "JSON 与已保存配置一致" })))
-                        .child(Button::new("reset-json").ghost().label("重置为已保存配置").disabled(self.exiting)
+                        .child(Button::new("reset-json").ghost().label("重置为已保存配置").disabled(self.exiting || self.restore_busy)
                             .tooltip("丢弃 JSON 草稿，重新载入当前生效的配置。保留偏好设置草稿。")
                             .on_click(cx.listener(|ui, _, window, cx| { ui.sync_json(window, cx); cx.notify(); }))))
                     .child(div().text_sm().text_color(if self.dirty { p.amber } else { p.muted }).child(text(if self.dirty {
                         "偏好设置有未保存修改，请先保存或放弃修改。"
                     } else { "应用后将替换配置、同步偏好设置并立即更新监控中的房间列表。" })))
-                    .child(Textarea::new(&self.json_input).aria_label("配置 JSON").h(px(300.)).disabled(self.exiting))
-                    .child(Button::new("save-json").primary().icon(IconName::Save).label("校验并应用 JSON").disabled(self.exiting)
+                    .child(Textarea::new(&self.json_input).aria_label("配置 JSON").h(px(300.)).disabled(self.exiting || self.restore_busy))
+                    .child(Button::new("save-json").primary().icon(IconName::Save).label("校验并应用 JSON").disabled(self.exiting || self.restore_busy || self.stopping || self.dirty)
                         .tooltip(if self.dirty { "请先保存或放弃偏好设置中的修改。" } else { "校验通过后替换配置并同步表单。正在监控的房间列表也会更新。" })
                         .on_click(cx.listener(|ui, _, window, cx| ui.save_json(window, cx))))))
     }
@@ -1790,10 +2487,37 @@ impl Render for LotteryApp {
             .track_focus(&self.workspace_focus)
             .capture_key_down(cx.listener(|ui, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
+                if window.has_active_dialog(cx) || ui.exiting { return; }
+                if key.modifiers == (Modifiers { control: true, ..Default::default() }) {
+                    match key.key.as_str() {
+                        "b" if ui.expanded_panel.is_none() => {
+                            if !event.is_held { ui.toggle_sidebar(cx); }
+                        }
+                        "s" if ui.page == Page::Settings && !ui.stopping && !ui.json_dirty => {
+                            if !event.is_held { ui.save_settings(window, cx); }
+                        }
+                        "f" if ui.page == Page::Dashboard && ui.expanded_panel != Some(DashboardPanel::Logs) => {
+                            if !ui.ui_preferences.room_filter_open {
+                                ui.ui_preferences.room_filter_open = true;
+                                ui.preference_write.dirty = true;
+                                cx.notify();
+                            }
+                            ui.room_search.read(cx).focus_handle(cx).focus(window, cx);
+                        }
+                        "f" if ui.paged() => ui.history_search.read(cx).focus_handle(cx).focus(window, cx),
+                        "f" if ui.page == Page::Settings => ui.setting_search.read(cx).focus_handle(cx).focus(window, cx),
+                        "f" if matches!(ui.page, Page::LogArchive | Page::LogCenter) => ui.focus_log_search(window, cx),
+                        "f" if ui.page == Page::Medals => ui.medal_panel.update(cx, |panel,cx| panel.focus_search(window,cx)),
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
                 let Some(panel) = DashboardPanel::shortcut(&key.key, key.modifiers, ui.expanded_panel) else {
                     return;
                 };
-                if ui.page == Page::Dashboard && !window.has_active_dialog(cx) {
+                if ui.page == Page::Dashboard {
                     cx.stop_propagation();
                     window.prevent_default();
                     if !event.is_held {
@@ -1802,19 +2526,52 @@ impl Render for LotteryApp {
                 }
             }))
             .child(self.title_bar(p));
-        if self.page == Page::Dashboard && self.expanded_panel == Some(DashboardPanel::Logs) {
-            return root.child(self.log_panel(p, cx).flex_1().min_h_0()).into_any_element();
-        }
+        // 隐藏测试窗口在 Windows 上可能没有可用的客户区。
+        #[cfg(test)]
+        let actual_viewport = {
+            #[cfg(feature = "room-records-ui-test")]
+            { record_detail::room_record_tests::ACTUAL_VIEWPORT.get() }
+            #[cfg(not(feature = "room-records-ui-test"))]
+            { false }
+        };
+        #[cfg(test)]
+        let root = if live_time_tests::ACTIVE.get() {
+            root.w(window.viewport_size().width).h(window.viewport_size().height).flex_shrink_0()
+        } else if render_tests::MEDAL_ACTUAL_VIEWPORT.get() && self.page == Page::Medals {
+            root.w(window.viewport_size().width).h(window.viewport_size().height).flex_shrink_0()
+        } else if actual_viewport {
+            root.w(window.viewport_size().width).h(window.viewport_size().height).flex_shrink_0()
+        } else if LOG_TEST_ACTUAL_VIEWPORT.get() {
+            root.w(window.viewport_size().width).h(window.viewport_size().height).flex_shrink_0()
+        } else if render_tests::WEBDAV_MINIMUM_VIEWPORT.get() {
+            root.w(px(960.)).h(px(640.)).flex_shrink_0()
+        } else if matches!(self.page, Page::LogCenter | Page::LogArchive)
+            || (matches!(self.page, Page::Dashboard | Page::Settings) && self.config.ui_font_size == crate::model::MAX_UI_FONT_SIZE) {
+            root.w(px(crate::model::MIN_WINDOW_WIDTH as f32))
+                .h(px(crate::model::MIN_WINDOW_HEIGHT as f32)).flex_shrink_0()
+        } else { root.w(px(1200.)).h(px(820.)).flex_shrink_0() };
+        let mut room_count = self.sidebar_room_count;
         let body = match self.page {
-            Page::Dashboard if self.expanded_panel == Some(DashboardPanel::Rooms) => {
-                return root.child(self.dashboard(p, window, cx)).into_any_element();
+            Page::Dashboard if self.expanded_panel == Some(DashboardPanel::Logs) => {
+                self.log_panel(p, cx).flex_1().min_h_0()
             }
-            Page::Dashboard => self.dashboard(p, window, cx),
+            Page::Dashboard => {
+                let visible = self.ui_preferences.room_filter.rows(
+                    &self.rooms, self.runner.is_some() || self.preview, &self.ui_preferences.room_search,
+                );
+                let visible = self.grouped_room_rows(visible);
+                room_count = visible.len();
+                self.dashboard(visible, p, window, cx)
+            }
+            Page::LogCenter | Page::LogArchive => self.log_center_view(p, cx),
             Page::Pending | Page::Active | Page::Ended | Page::History => self.records(p, window, cx),
             Page::Account => self.account(p, cx),
             Page::Settings => self.settings(p, window, cx),
             Page::Medals => col().h_full().min_h_0().child(self.medal_panel.clone()),
         };
+        if self.page == Page::Dashboard && self.expanded_panel.is_some() {
+            return root.child(self.page_body(body, p, cx)).into_any_element();
+        }
         // 虚拟列表自行管理滚动，只有普通表单需要外层滚动视口。
         let scroll = match self.page {
             Page::Settings => Some(&self.settings_scroll),
@@ -1853,7 +2610,7 @@ impl Render for LotteryApp {
                     .min_h_0()
                     .items_stretch()
                     .gap_0()
-                    .child(self.sidebar(p, short, cx))
+                    .child(self.sidebar(p, short, room_count, cx))
                     .child(
                         col()
                             .flex_1()
@@ -1867,8 +2624,18 @@ impl Render for LotteryApp {
                                     .px_5()
                                     .py(if short { px(8.) } else { px(16.) })
                                     .flex_shrink_0()
-                                    .child(self.header(p, cx)),
+                                    .child(self.header(p, self.content_width(window) < 640., cx)),
                             )
+                            .when(self.health.expired && self.page != Page::Account, |d| d.child(
+                                row().mx_5().mb_2().px_3().py_1().flex_shrink_0().rounded_lg().bg(p.wash(p.amber))
+                                    .text_color(p.amber).text_sm().child(icon(IconName::CircleAlert))
+                                    .child(text("Cookie 已过期或登录已失效"))
+                                    .child(Button::new("renew-login").small().label("重新登录")
+                                        .on_click(cx.listener(|ui, _, window, cx| {
+                                            ui.account_scroll.set_offset(point(px(0.), px(0.)));
+                                            ui.navigate(Page::Account, window, cx);
+                                        })))
+                            ))
                             .when(self.preview && !short, |div| {
                                 div.child(
                                     row()
@@ -1890,51 +2657,239 @@ impl Render for LotteryApp {
                             .when(matches!(self.page, Page::Pending | Page::Active | Page::Ended | Page::History),
                                 |d| d.child(self.record_toolbar(p, cx)))
                             .when(self.page == Page::Settings, |d| d.child(self.settings_tabs(p, cx)))
-                            .child(page_content)
-                            .when(self.page == Page::Settings, |d| d.child(self.settings_actions(p, cx)))
-                            .when_some(self.footer.current.as_ref(), |page, feedback| {
-                                let error = feedback.is_error();
-                                page.child(row()
-                                    .id("footer-bar")
-                                    .on_hover(cx.listener(|ui, hovered: &bool, _, _| {
-                                        ui.footer.hover(*hovered, Instant::now());
-                                    }))
-                                    .h(rems(2.125))
-                                    .flex_shrink_0()
-                                    .px_5()
-                                    .border_t_1()
-                                    .border_color(p.line)
-                                    .bg(p.panel)
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_color(if error { p.danger } else { p.accent })
-                                            .child(icon(if error {
-                                                IconName::CircleAlert
-                                            } else {
-                                                IconName::CircleCheck
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("footer-feedback")
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(if error { p.danger } else { p.ink })
-                                            .child(text(feedback.message.replace(['\r', '\n'], " ")))
-                                            .tooltip({
-                                                let message = feedback.message.clone();
-                                                move |window, cx| {
-                                                    gpui_kit::component::tooltip::Tooltip::new(message.clone())
-                                                        .build(window, cx)
-                                                }
-                                            }),
-                                    ))
-                            }),
+                            .child(self.page_body(page_content, p, cx)),
                     ),
             )
             .into_any_element()
+    }
+}
+
+struct HistoryToolbar {
+    edited: bool,
+    status: String,
+    page: String,
+    previous: Option<usize>,
+    next: Option<usize>,
+}
+
+impl HistoryToolbar {
+    fn new(query: &crate::database::Query, result: &crate::database::History, draft: &str,
+        busy: bool, failed: bool) -> Self {
+        let edited = draft.trim() != query.search;
+        let status = if failed {
+            if edited { "查询失败，按回车查询新关键词" } else { "查询失败，请点击「查询」重试" }.to_owned()
+        } else if busy {
+            if edited { "正在查询，按回车应用新关键词" } else { "正在查询…" }.to_owned()
+        } else if edited {
+            let applied = if query.search.is_empty() {
+                "未筛选关键词".to_owned()
+            } else {
+                format!("关键词「{}」", crate::lottery_info::bounded(&query.search, 24))
+            };
+            format!("关键词未应用，按回车查询 · 当前{applied}")
+        } else {
+            let scope = if query.filtered() { "匹配" } else { "共" };
+            let value = crate::lottery_info::battery_value(result.battery);
+            let income = if result.legacy_battery_count > 0 {
+                format!("估计所得 {value}（{} 条旧记录按文案折算，单位未核实）", result.legacy_battery_count)
+            } else {
+                format!("已知所得 {value}")
+            };
+            format!("{scope} {} 条 · 中奖 {} 次 · {income} · 未中 {} · 已参与待结果 {} · 待确认 {} · 结果未知 {}",
+                result.total, result.wins, result.losses, result.joined, result.uncertain, result.unknown)
+        };
+        // 后台刷新期间可能仍保留旧结果，越界请求也可能被调到末页。查询成功后按返回页码和总数一起计算。
+        let pages = result.total.div_ceil(query.limit.clamp(1, 1000));
+        let ready = !busy && !failed && result.page < pages;
+        let page = if ready { format!("{} / {pages}", result.page + 1) } else { "—".to_owned() };
+        // 输入新关键词时仍可看到上次查询的页码，但要先提交或撤销草稿才能翻页。
+        let can_turn = ready && !edited;
+        Self {
+            edited, status, page,
+            previous: (can_turn && result.page > 0).then(|| result.page - 1),
+            next: (can_turn && result.page + 1 < pages).then(|| result.page + 1),
+        }
+    }
+}
+
+#[cfg(test)]
+mod history_toolbar_tests {
+    use super::HistoryToolbar;
+    use crate::database::{History, Query};
+
+    #[test]
+    fn pending_failed_and_empty_queries_have_no_page_numbers_or_actions() {
+        let query = Query { page: 2, limit: 20, ..Default::default() };
+        let previous = History { total: 80, page: 2, ..Default::default() };
+        let empty = History::default();
+        for (result, busy, failed) in [(&empty, true, false), (&previous, true, false),
+            (&previous, false, true), (&empty, false, false)] {
+            let toolbar = HistoryToolbar::new(&query, result, "", busy, failed);
+            assert_eq!(toolbar.page, "—");
+            assert_eq!((toolbar.previous, toolbar.next), (None, None));
+        }
+    }
+
+    #[test]
+    fn paging_uses_the_returned_page_and_stops_at_both_ends() {
+        let query = Query { page: 99, limit: 20, ..Default::default() };
+        for (page, label, previous, next) in [(0, "1 / 3", None, Some(1)),
+            (1, "2 / 3", Some(0), Some(2)), (2, "3 / 3", Some(1), None)] {
+            let result = History { total: 41, page, ..Default::default() };
+            let toolbar = HistoryToolbar::new(&query, &result, "", false, false);
+            assert_eq!(toolbar.page, label);
+            assert_eq!((toolbar.previous, toolbar.next), (previous, next));
+        }
+    }
+
+    #[test]
+    fn draft_blocks_old_query_paging_until_applied_or_reverted() {
+        let query = Query { search: "红包".into(), limit: 20, ..Default::default() };
+        let result = History { total: 50, page: 1, legacy_battery_count: 1, ..Default::default() };
+        let draft = HistoryToolbar::new(&query, &result, "奖品", false, false);
+        assert!(draft.edited && draft.status.contains("未应用") && draft.status.contains("红包"));
+        assert_eq!((draft.previous, draft.next), (None, None));
+        let reverted = HistoryToolbar::new(&query, &result, " 红包　", false, false);
+        assert!(!reverted.edited && reverted.status.contains("匹配 50 条"));
+        assert!(reverted.status.contains("估计所得") && reverted.status.contains("单位未核实"));
+        assert_eq!((reverted.previous, reverted.next), (Some(0), Some(2)));
+    }
+}
+
+#[cfg(test)]
+mod room_column_tests {
+    use super::RoomColumns;
+
+    #[test]
+    fn title_and_time_keep_separate_columns_at_supported_widths() {
+        // 960px 最小窗口 + 18px 最大字号 + 展开侧栏时的可用宽度（rem）。
+        let minimum: f32 = (960. - 188.) / 18. - 2.5;
+        assert!((minimum - 40.39).abs() < 0.05, "{minimum}");
+        let compact = RoomColumns::for_available(minimum, false);
+        assert!(
+            compact.title_width(minimum) >= 4.,
+            "最小宽度下标题列 {}rem 不可读",
+            compact.title_width(minimum)
+        );
+        assert!(!compact.toolbar_labels);
+        assert_eq!(compact.row_height, 3.);
+        // 48rem 起使用完整列宽并恢复顶部栏文字标签。
+        let regular = RoomColumns::for_available(48., false);
+        assert!(regular.toolbar_labels && regular.time > compact.time && regular.host > compact.host);
+        assert!(regular.title_width(48.) >= 6.5, "{}", regular.title_width(48.));
+        // 约 51rem 可用宽度（常见 1280 逻辑像素窗口 + 18px 字号）标题列保持约 9.5rem。
+        assert!(RoomColumns::for_available(51., false).title_width(51.) >= 9.);
+        assert_eq!(RoomColumns::for_available(60., true).row_height, 2.5);
+        // 紧凑布局只压缩行高，不把标题和开播时间并回同一格。
+        assert_eq!(
+            RoomColumns::for_available(minimum, true).time,
+            compact.time
+        );
+    }
+}
+
+#[cfg(test)]
+mod notice_navigation_tests {
+    use super::{feedback_action, resolve_record_notice, RECORD_MISSING_MESSAGE};
+    use crate::ledger::{Record, MONITOR_ONLY};
+    use crate::lottery_display::{PendingFilter, RecordPage};
+    use crate::notification::{RecordId, Target};
+
+    fn record(uid: u64, room: u64, kind: &str, id: u64, status: &str, end: u64) -> Record {
+        Record {
+            uid, room, kind: kind.into(), id, title: "测试抽奖".into(),
+            status: status.into(), detail: String::new(), end, updated: 1,
+            info: Default::default(),
+        }
+    }
+
+    #[test]
+    fn record_notice_uses_complete_key_and_click_time_status() {
+        let mut row = record(7, 42, "red", 100, "found", 1_000);
+        let other_packet = Record { id: 101, ..row.clone() };
+        let other_kind = Record { kind: "anchor".into(), ..row.clone() };
+        let other_uid = Record { uid: 8, ..row.clone() };
+        let mut rows = vec![other_packet.clone(), other_kind.clone(), other_uid.clone(), row.clone()];
+        let key = RecordId::new(&row);
+        assert_ne!(key, RecordId::new(&other_packet));
+        assert_ne!(key, RecordId::new(&other_kind));
+        assert_ne!(key, RecordId::new(&other_uid));
+        assert_eq!(key.find(&rows), Some(&row));
+        assert_eq!(RecordId::new(&other_packet).find(&rows), Some(&other_packet));
+
+        let (found, page, filter) = resolve_record_notice(key, &rows, 100, PendingFilter::Skipped);
+        assert_eq!(found, Some(row.clone()));
+        assert_eq!(page, RecordPage::Pending(PendingFilter::Unjoined));
+        assert_eq!(filter, PendingFilter::All, "跨筛选时改为全部以确保目标可见");
+
+        row.status = "joined".into();
+        rows[3] = row.clone();
+        let (_, page, filter) = resolve_record_notice(key, &rows, 100, PendingFilter::Skipped);
+        assert_eq!(page, RecordPage::Active);
+        assert_eq!(filter, PendingFilter::Skipped);
+
+        row.end = 100;
+        rows[3] = row.clone();
+        let (_, page, filter) = resolve_record_notice(key, &rows, 100, PendingFilter::Unjoined);
+        assert_eq!(page, RecordPage::Ended);
+        assert_eq!(filter, PendingFilter::Unjoined);
+    }
+
+    #[test]
+    fn pending_filter_conflicts_show_the_target_and_matching_filters_are_kept() {
+        let found = record(7, 42, "anchor", 1, "found", 500);
+        let key = RecordId::new(&found);
+        for (current, expected) in [
+            (PendingFilter::All, PendingFilter::All),
+            (PendingFilter::Unjoined, PendingFilter::Unjoined),
+            (PendingFilter::Skipped, PendingFilter::All),
+        ] {
+            let (_, page, filter) = resolve_record_notice(key, &[found.clone()], 100, current);
+            assert_eq!(page, RecordPage::Pending(PendingFilter::Unjoined));
+            assert_eq!(filter, expected);
+        }
+
+        let skipped = Record { status: "skipped".into(), detail: "不满足参与条件".into(), ..found.clone() };
+        let key = RecordId::new(&skipped);
+        for (current, expected) in [
+            (PendingFilter::All, PendingFilter::All),
+            (PendingFilter::Skipped, PendingFilter::Skipped),
+            (PendingFilter::Unjoined, PendingFilter::All),
+        ] {
+            let (_, page, filter) = resolve_record_notice(key, &[skipped.clone()], 100, current);
+            assert_eq!(page, RecordPage::Pending(PendingFilter::Skipped));
+            assert_eq!(filter, expected);
+        }
+        let monitor_only = Record { detail: MONITOR_ONLY.into(), ..skipped.clone() };
+        let (_, page, filter) = resolve_record_notice(RecordId::new(&monitor_only), &[monitor_only], 100, PendingFilter::Skipped);
+        assert_eq!(page, RecordPage::Pending(PendingFilter::Unjoined));
+        assert_eq!(filter, PendingFilter::All);
+    }
+
+    #[test]
+    fn missing_record_falls_back_to_all_records_with_a_notice() {
+        let existing = record(7, 42, "red", 100, "found", 500);
+        let missing = RecordId { id: 999, ..RecordId::new(&existing) };
+        let (row, page, filter) = resolve_record_notice(missing, &[existing], 100, PendingFilter::Skipped);
+        assert_eq!(row, None);
+        assert_eq!(page, RecordPage::History);
+        assert_eq!(filter, PendingFilter::Skipped);
+        assert!(RECORD_MISSING_MESSAGE.contains("找不到") && RECORD_MISSING_MESSAGE.contains("全部记录"));
+    }
+
+    #[test]
+    fn feedback_actions_share_notice_labels_for_every_target() {
+        let key = RecordId { uid: 7, room: 42, red: true, id: 100 };
+        for (target, label) in [
+            (Target::Room(42), "打开直播间"),
+            (Target::Record(key), "查看记录"),
+            (Target::Log(9), "定位对应日志"),
+            (Target::Settings, "打开通知设置"),
+            (Target::Account, "打开账号与数据"),
+        ] {
+            assert_eq!(super::inbox::notice_action_label(target), label);
+            assert_eq!(feedback_action(Some(target)), label);
+        }
+        assert_eq!(feedback_action(None), "全屏查看运行动态");
     }
 }

@@ -19,11 +19,14 @@ thread_local! {
     pub(crate) static BUILT_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TEST_HEIGHT: std::cell::Cell<Option<Pixels>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_WIDTH: std::cell::Cell<Option<Pixels>> = const { std::cell::Cell::new(None) };
+    pub(crate) static DIALOG_SCROLL: std::cell::Cell<Option<ScrollHandle>> = const { std::cell::Cell::new(None) };
 }
 
 /// 列表每项是一整行，卡片按列数分组。屏外只有高度估计，实际行高由 GPUI 测量。
 pub struct LazyRows<K = ()> {
     pub state: ListState,
+    // columns 是上次布局列数；saved 是挂起前位置，anchor 是换数据前首项的稳定业务标识。
+    // 数据重排时先用标识查找新下标，再用新列数换算行号。单靠像素偏移无法跟随同一条记录。
     columns: usize,
     estimate: Pixels,
     saved: Option<ListOffset>,
@@ -44,6 +47,7 @@ impl<K> Default for LazyRows<K> {
 
 impl<K> LazyRows<K> {
     pub fn top(&mut self) {
+        // 主动翻页或清筛选代表用户要求从头阅读，同时放弃旧位置和业务锚点。
         self.anchor = None;
         self.saved = None;
         self.state.scroll_to(ListOffset::default());
@@ -51,17 +55,20 @@ impl<K> LazyRows<K> {
 
     /// 替换数据前记下首行第一项。连续更新或挂起时，保留上次实际绘制的位置。
     pub fn remember(&mut self, key_at: impl FnOnce(usize) -> Option<K>) {
+        // 顶部不记锚点，让新数据自然出现在最前；已有锚点时不再被连续后台刷新覆盖。
         let top = self.saved.unwrap_or_else(|| self.state.logical_scroll_top());
         if self.anchor.is_none() && top != ListOffset::default() {
             self.anchor = key_at(top.item_ix * self.columns);
         }
     }
 
-    /// 无表头的记录页按新列数定位；记录离开当前页时沿用原偏移和边界钳制。
+    /// 无表头的记录页先用旧列数推算原数据下标，再按记录标识查找新下标，最后换算成新行号。
+    /// 若记录已离开当前页，沿用 prepare 根据列数和行数调整后的位置。
     pub fn prepare_anchored(
         &mut self, len: usize, columns: u16, estimate: Pixels,
         locate: impl FnOnce(K, usize) -> Option<usize>,
     ) -> usize {
+        // 定位闭包获得旧首项下标，可用于快速验证或回退查找；找到后仍需按新列数转换成行号。
         let top = self.saved.unwrap_or_else(|| self.state.logical_scroll_top());
         let index = self.anchor.take().and_then(|key| locate(key, top.item_ix * self.columns));
         let rows = self.prepare(len, columns, estimate, false);
@@ -74,13 +81,16 @@ impl<K> LazyRows<K> {
         rows
     }
 
+    /// 挂起时释放逐行布局信息，单独保存逻辑位置，下一次准备列表时再恢复。
     pub fn suspend(&mut self) {
         self.saved = Some(self.state.logical_scroll_top());
         self.state.reset(0);
     }
 
-    /// 勋章墙将操作区和页尾各作为一项，仍共用一个滚动条。
+    /// 勋章墙将操作区和页尾各作为一项，仍共用一个滚动条。返回值只算数据行，排除这两项。
     pub fn prepare(&mut self, len: usize, columns: u16, estimate: Pixels, bookends: bool) -> usize {
+        // bookends 同时加入头尾两项；换列时先排除头部偏移，数据缩短时再夹紧到最后一个有效项。
+        // 尺寸和数量不变时保留 GPUI 已测行高，避免每次渲染都丢失深滚动的布局缓存。
         let columns = usize::from(columns.max(1));
         let rows = len.div_ceil(columns);
         let header = usize::from(bookends);
@@ -117,6 +127,7 @@ impl<K> LazyRows<K> {
         &self,
         render_row: impl FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static,
     ) -> Div {
+        // 虚拟列表按视口需要调用 render_row；固定外层视口给滚动条提供不随内容移动的命中区域。
         let state = self.state.clone();
         let width = state.viewport_bounds().size.width;
         let estimate = self.estimate;
@@ -136,6 +147,7 @@ impl<K> LazyRows<K> {
     }
 }
 
+/// 将从零开始的数据行号换算为切片范围。末行可以不满一排，超出数据末尾时返回空范围。
 pub fn row_range(row: usize, columns: u16, len: usize) -> std::ops::Range<usize> {
     let columns = usize::from(columns.max(1));
     let start = (row * columns).min(len);
@@ -166,6 +178,35 @@ pub fn with_vertical_scrollbar(
                 .id(scrollbar_id)
                 .viewport_from_layout(),
         )
+}
+
+/// 非虚拟内容：每个视口独立管理元素身份，滚动条按本帧布局判断是否溢出。
+pub fn scroll_area(id: &'static str, scroll: &ScrollHandle, content: Div) -> Stateful<Div> {
+    with_vertical_scrollbar(
+        id,
+        "scrollbar",
+        scroll,
+        content
+            .id("content")
+            .flex_auto()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(scroll),
+    )
+}
+
+/// 弹窗正文按内容收紧，达到上限后只滚动正文，不挤走标题和操作按钮。
+pub fn dialog_scroll_area(
+    id: &'static str,
+    scroll: &ScrollHandle,
+    max_height: Pixels,
+    content: Div,
+) -> Stateful<Div> {
+    #[cfg(test)]
+    DIALOG_SCROLL.set(Some(scroll.clone()));
+    scroll_area(id, scroll, content)
+        .flex_initial()
+        .max_h(max_height)
 }
 
 /// 普通页面和虚拟列表共用回到顶部操作。

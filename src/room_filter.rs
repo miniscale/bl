@@ -1,8 +1,11 @@
 //! 工作台只筛选当前快照。展示和筛选共用同一份状态，操作始终保留原始房间号。
 use crate::model::RoomSnapshot;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Live {
+// 将接口数字归一为界面状态。快照缺少直播状态时显示待确认，与明确未开播分开处理。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Live {
     Streaming,
     Replay,
     Offline,
@@ -22,8 +25,10 @@ impl Live {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Connection {
+// 连接标签由监控运行状态和快照共同推导；轮询并不等于直播中，也不代表弹幕连接已建立。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Connection {
     Listening,
     Polling,
     Pending,
@@ -43,8 +48,10 @@ impl Connection {
     }
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct RoomFilter {
+// 两项都是可选条件，None 表示不过滤该维度；结构可直接写入本机界面偏好。
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct RoomFilter {
     pub live: Option<Live>,
     pub connection: Option<Connection>,
 }
@@ -57,54 +64,94 @@ pub(super) struct RoomRow {
 }
 
 impl RoomFilter {
-    pub fn rows(
-        self,
-        rooms: &[RoomSnapshot],
-        running: bool,
-        search: &str,
-    ) -> Vec<RoomRow> {
-        let query = search.trim().to_lowercase();
-        let numeric = !query.is_empty() && query.bytes().all(|b| b.is_ascii_digit());
+    pub(super) fn active(self, search: &str) -> bool {
+        self != Self::default() || !search.trim().is_empty()
+    }
+
+    /// 直播状态、连接状态和关键词须同时匹配。返回行保持快照顺序，筛选不会改变监控范围。
+    pub(super) fn rows(self, rooms: &[RoomSnapshot], running: bool, search: &str) -> Vec<RoomRow> {
         rooms
             .iter()
             .enumerate()
-            .filter_map(|(index, snapshot)| {
-                let live = match snapshot.live {
-                    Some(1) => Live::Streaming,
-                    Some(2) => Live::Replay,
-                    Some(_) => Live::Offline,
-                    None => Live::Unknown,
-                };
-                let connection = if !running {
-                    Connection::Paused
-                } else if snapshot.connected {
-                    Connection::Listening
-                } else if snapshot.live.is_none() {
-                    Connection::Pending
-                } else {
-                    Connection::Polling
-                };
-                if self.live.is_some_and(|selected| selected != live)
-                    || self
-                        .connection
-                        .is_some_and(|selected| selected != connection)
-                {
-                    return None;
-                }
-                let matches = query.is_empty()
-                    || (numeric
-                        && (snapshot.source.to_string().contains(&query)
-                            || (snapshot.id != snapshot.source
-                                && snapshot.id.to_string().contains(&query))))
-                    || snapshot.name.to_lowercase().contains(&query)
-                    || snapshot.title.to_lowercase().contains(&query);
-                matches.then_some(RoomRow {
-                    index,
-                    live,
-                    connection,
-                })
-            })
+            .filter_map(self.matcher(running, search))
             .collect()
+    }
+
+    // 侧栏以当前配置为全集计数，排除已移除房间；尚未收到快照的房间补成待确认占位再统一匹配。
+    // 无筛选直接返回配置数量，避免后台快照尚未追上配置时出现“房间数忽多忽少”。
+    pub(super) fn count_configured(
+        self,
+        ids: &[u64],
+        rooms: &[RoomSnapshot],
+        running: bool,
+        search: &str,
+    ) -> usize {
+        if !self.active(search) {
+            return ids.len();
+        }
+        let by_id: std::collections::HashMap<_, _> =
+            rooms.iter().map(|room| (room.source, room)).collect();
+        let matches = self.matcher(running, search);
+        ids.iter()
+            .enumerate()
+            .filter_map(|(index, &id)| {
+                let pending = RoomSnapshot {
+                    source: id,
+                    id,
+                    ..Default::default()
+                };
+                matches((index, by_id.get(&id).copied().unwrap_or(&pending)))
+            })
+            .count()
+    }
+
+    // 查询规范化只做一次，闭包同时服务实际行和侧栏计数，确保状态推导与搜索口径一致。
+    // 返回的 index 属于调用者输入序列；占位计数路径仅使用是否匹配，不将这个索引用于渲染。
+    fn matcher(
+        self,
+        running: bool,
+        search: &str,
+    ) -> impl Fn((usize, &RoomSnapshot)) -> Option<RoomRow> {
+        let query = search.trim().to_lowercase();
+        let numeric = !query.is_empty() && query.bytes().all(|b| b.is_ascii_digit());
+        move |(index, snapshot)| {
+            let live = match snapshot.live {
+                Some(1) => Live::Streaming,
+                Some(2) => Live::Replay,
+                Some(_) => Live::Offline,
+                None => Live::Unknown,
+            };
+            // 暂停监控后仍可展示上次的直播状态，连接标签则优先显示已暂停。
+            let connection = if !running {
+                Connection::Paused
+            } else if snapshot.connected {
+                Connection::Listening
+            } else if snapshot.live.is_none() {
+                Connection::Pending
+            } else {
+                Connection::Polling
+            };
+            if self.live.is_some_and(|selected| selected != live)
+                || self
+                    .connection
+                    .is_some_and(|selected| selected != connection)
+            {
+                return None;
+            }
+            // 纯数字也可能是昵称或标题的一部分，因此额外匹配配置房间号和实际房间号，仍保留文本匹配。
+            let matches = query.is_empty()
+                || (numeric
+                    && (snapshot.source.to_string().contains(&query)
+                        || (snapshot.id != snapshot.source
+                            && snapshot.id.to_string().contains(&query))))
+                || snapshot.name.to_lowercase().contains(&query)
+                || snapshot.title.to_lowercase().contains(&query);
+            matches.then_some(RoomRow {
+                index,
+                live,
+                connection,
+            })
+        }
     }
 }
 
@@ -178,11 +225,54 @@ mod tests {
         rooms[1].connected = true;
         assert!(filter.rows(&rooms, true, "100").is_empty());
         rooms[4].live = Some(1);
-        assert_eq!(rooms[filter.rows(&rooms, true, "100")[0].index].source, 1004);
+        assert_eq!(
+            rooms[filter.rows(&rooms, true, "100")[0].index].source,
+            1004
+        );
         assert_eq!(
             RoomFilter::default().rows(&rooms, true, "").len(),
             rooms.len()
         );
+    }
+
+    #[test]
+    fn sidebar_matches_dashboard_with_missing_and_removed_rooms() {
+        let mut rooms = sample();
+        let ids = [631, 1001, 2000];
+        let mut dashboard = [
+            rooms[0].clone(),
+            rooms[1].clone(),
+            RoomSnapshot {
+                source: 2000,
+                id: 2000,
+                ..Default::default()
+            },
+        ];
+        let mut filter = RoomFilter::default();
+        let check = |filter: RoomFilter,
+                     rooms: &[RoomSnapshot],
+                     dashboard: &[RoomSnapshot],
+                     running,
+                     search,
+                     expected| {
+            assert_eq!(filter.rows(dashboard, running, search).len(), expected);
+            assert_eq!(
+                filter.count_configured(&ids, rooms, running, search),
+                expected
+            );
+        };
+        check(filter, &rooms, &dashboard, true, "", 3);
+        filter.live = Some(Live::Streaming);
+        filter.connection = Some(Connection::Polling);
+        check(filter, &rooms, &dashboard, true, "100", 1);
+        check(filter, &rooms, &dashboard, false, "100", 0);
+        rooms[1].live = Some(0);
+        dashboard[1].live = Some(0);
+        check(filter, &rooms, &dashboard, true, "100", 0);
+        filter.live = Some(Live::Unknown);
+        filter.connection = Some(Connection::Pending);
+        check(filter, &rooms, &dashboard, true, "2000", 1);
+        check(RoomFilter::default(), &rooms, &dashboard, true, "  ", 3);
     }
 
     #[test]

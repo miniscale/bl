@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 /// 相对当前时间构造记录，使用饱和运算避免时钟接近零或上限时溢出。
 pub(super) fn sample() -> (crate::model::Config, crate::model::Shared, Option<String>) {
+    // 一次捕获当前时刻，所有样例共享同一时间基准，避免构造过程中秒数变化造成分组边界不一致。
     let time = now();
     let rooms = [
         (10001, "示例 · 星河放映厅", true, true),
@@ -25,6 +26,8 @@ pub(super) fn sample() -> (crate::model::Config, crate::model::Shared, Option<St
         (10011, "示例 · 美食厨房", false, false),
         (10012, "示例 · 科学角落", false, false),
     ];
+    // 显式关闭示例中的自动参与、关注和通知；调用方仍需用 preview 标记隔离保存与网络入口。
+    // 此构造器只提供内存数据，单靠这份 Config 并不承担整个应用的预览隔离职责。
     let config = Config {
         rooms: rooms.iter().map(|(id, ..)| *id).collect(),
         auto_anchor: false,
@@ -34,6 +37,8 @@ pub(super) fn sample() -> (crate::model::Config, crate::model::Shared, Option<St
         notification_sound: false,
         ..Config::default()
     };
+    // 状态与开奖时间刻意交叉：已参与/待确认既有未来开奖也有过期样例，结果未知与未中奖分开表达。
+    // 这些字段直接沿用真实 Record 模型，页面应经过正常展示逻辑，而不是单独渲染一套示例组件。
     let mut records = vec![
         Record {
             uid: 123456,
@@ -180,6 +185,7 @@ pub(super) fn sample() -> (crate::model::Config, crate::model::Shared, Option<St
             updated: time.saturating_sub(165),
         },
     ];
+    // 样例记录与房间按位置一一对应。增删或重排时要同步两组数据，以免奖品详情显示另一位主播。
     for (record, (_, name, ..)) in records.iter_mut().zip(rooms.iter()) {
         // 留一条未保存附加信息的旧记录，便于检查兼容展示。
         if record.id == 900006 { continue; }
@@ -195,6 +201,7 @@ pub(super) fn sample() -> (crate::model::Config, crate::model::Shared, Option<St
         };
         record.info = crate::lottery_info::LotteryInfo::capture(&record.kind, name.trim_start_matches("示例 · "), &sample);
     }
+    // source 和 id 在样例中相同；真实数据允许短号与实际房间号不同，业务操作不能依赖样例的相等关系。
     let mut view = View {
         records,
         running: false,
@@ -206,6 +213,8 @@ pub(super) fn sample() -> (crate::model::Config, crate::model::Shared, Option<St
                 id: *id,
                 name: name.trim_start_matches("示例 · ").into(),
                 title: format!("{name} · 欢迎来到直播间，一起分享今天的精彩时光"),
+                // 离线样例包含服务端时间及缺失时间的已开播房间。
+                live_time: (*live && *id != 10002).then(|| "2026-12-17 00:38:41".into()),
                 live: Some(if *live { 1 } else { 0 }),
                 connected: *connected,
             })
@@ -213,13 +222,14 @@ pub(super) fn sample() -> (crate::model::Config, crate::model::Shared, Option<St
         revision: 1,
         ..View::default()
     };
+    // 先设置日志策略，再通过正常事件入口填充消息，便于同时检查日志分类和虚拟滚动。
     view.configure_logs(Arc::new(config.clone()));
     let messages = [
         "已准备 12 个示例直播间；所有状态均为模拟快照",
         "已载入示例账号，未读取真实账号或凭据",
         "自动参与天选、自动参与红包、自动关注均已关闭",
-        "房间 10001 示例连接已建立；此处没有实际网络连接",
-        "房间 10002 示例连接已建立；仅展示监听中状态",
+        "主播 星河放映厅 · 示例连接已建立；此处没有实际网络连接",
+        "主播 午后音乐台 · 示例连接已建立；仅展示监听中状态",
         "发现示例天选：星河主题抱枕，约 10 分钟后开奖",
         "发现示例红包：午后音乐福利，等待开奖",
         "示例抽奖 900003 参与待确认；不会自动重复提交",
@@ -229,13 +239,14 @@ pub(super) fn sample() -> (crate::model::Config, crate::model::Shared, Option<St
         "示例抽奖 900008 参与待确认且已过开奖时间",
         "示例跳过：仅监控，自动参与未开启",
         "示例跳过：红包需要付费，未发送参与请求",
-        "示例房间 10009 未开播/待确认；展示轮询中状态",
+        "主播 像素画室 · 未开播/待确认；展示轮询中状态",
         "示例监控处于停止状态；设置修改仅保留在当前预览",
         "可在待参与页筛选未参与和已跳过的活动",
         "示例记录保留奖品、原始状态、说明和时间字段",
         "示例日志支持独立滚动，可查看较早的完整消息",
         "示例预览已就绪；所有数据仅在内存中构造",
     ];
+    // 循环填充日志以便检查滚动。事件类型按样例在数组中的位置指定，调整文案顺序时需同步下方索引。
     for index in 0..40 {
         use crate::logging::LogEvent;
         let event = match index % messages.len() {
@@ -249,6 +260,7 @@ pub(super) fn sample() -> (crate::model::Config, crate::model::Shared, Option<St
             messages[index % messages.len()]
         ));
     }
+    // 返回与正式窗口相同的共享容器，但没有数据库连接、账号凭据或后台监控句柄。
     let shared: Shared = Arc::new(Mutex::new(view));
     (config, shared, None)
 }

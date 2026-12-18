@@ -1,8 +1,11 @@
 [package]
 name = "bili-lottery-desktop"
-version = "0.1.0"
+version = "0.6.3"
 edition = "2021"
 license = "MIT"
+
+[features]
+room-records-ui-test = []
 
 [dependencies]
 # 网络功能使用系统 TLS；HTTP 显式开启 JSON、表单、查询及勋章弹幕所需的多段表单支持。
@@ -18,14 +21,19 @@ flate2 = "1"
 brotli = "8"
 md5 = "0.7"
 url = "2"
-windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_System_Com"] }
+qrcode = { version = "0.14.1", default-features = false }
+# 二维码由界面自行绘制；独立网页登录使用 WebView2，通知与快捷方式使用 WinRT/COM。
+webview2-com = "0.39.1"
+windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Storage_EnhancedStorage", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
 windows-registry = "0.6.1"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Time", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_Security"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Time", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_Security", "Win32_Storage_FileSystem"] }
 # 精确锁定界面库版本，避免预发布接口随兼容版本解析产生变化。
 gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "web-threads"] }
+jiff = "1.1"
 raw-window-handle = "0.6"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
-rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+# 内置 SQLite 供账本与日志持久化，启用在线备份和自定义 SQL 函数接口；配置仍使用 JSON。
+rusqlite = { version = "0.37", features = ["bundled", "backup", "functions"] }
 
 # MSVC 在含中文的输出路径中生成 SQLite C 调试记录可能报 D8050。
 [profile.dev.package.libsqlite3-sys]

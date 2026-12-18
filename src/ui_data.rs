@@ -1,6 +1,6 @@
-//! 不依赖界面事件循环的展示辅助逻辑：主题色、窗口适配和日志字段拆分。
+//! 在界面事件循环之外计算主题色、适配窗口尺寸，并整理日志与请求详情的展示文本。
 
-/// 依次返回主色、悬停色、按下色和浅背景色；未知配色名称回退到紫色。
+/// 依次返回主色、悬停色、按下色和衬底色。未知配色名称回退到当前明暗模式的紫色方案。
 pub fn accent_colors(name: &str, dark: bool) -> (u32, u32, u32, u32) {
     if let Some(color) = crate::settings::custom_accent(name) {
         return custom_colors(color, dark);
@@ -19,6 +19,7 @@ pub fn accent_colors(name: &str, dark: bool) -> (u32, u32, u32, u32) {
     }
 }
 
+// 先将三个 sRGB 通道还原为线性值，再加权求相对亮度。直接加权原始字节会算错对比度。
 fn luminance(rgb: u32) -> f64 {
     let channel = |byte: u32| {
         let s = f64::from(byte & 255) / 255.;
@@ -56,7 +57,7 @@ fn custom_colors(raw: u32, dark: bool) -> (u32, u32, u32, u32) {
         }
         accent = mix_rgb(raw, target, hi);
     }
-    // 纯黑或纯白已无法继续加深或提亮，反向混合以保留交互反馈。
+    // 优先朝背景色混合。若变化最大的按下色对比度不足，悬停和按下两种状态一起改向黑或白。
     let toward_surface = mix_rgb(accent, surface, 52);
     let end = if readable(toward_surface) { surface } else { target };
     (accent, mix_rgb(accent, end, 26), mix_rgb(accent, end, 52), tint)
@@ -79,6 +80,85 @@ pub fn log_fields(line: &str) -> (&str, &str) {
         .unwrap_or(("", line))
 }
 
+/// 本次运行的普通日志已由事件源生成显示文案，避免把奖品名当成旧版字段。
+pub fn live_log<'a>(entry: &'a crate::logging::LogEntry, shared: &crate::model::Shared) -> std::borrow::Cow<'a, str> {
+    if entry.restored || entry.event == crate::logging::LogEvent::Winners {
+        display_log(entry, shared)
+    } else {
+        std::borrow::Cow::Borrowed(entry)
+    }
+}
+
+/// 只处理程序生成的日志头。保留归档检索键、名单正文和奖品中的原始文字。
+pub fn display_log<'a>(line: &'a str, shared: &crate::model::Shared) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    let (_, body) = log_fields(line);
+    let Some((before, rest)) = body.split_once("房间 ") else { return Cow::Borrowed(line) };
+    let Some((digits, tail)) = rest.split_once(' ') else { return Cow::Borrowed(line) };
+    let Ok(room) = digits.parse::<u64>() else { return Cow::Borrowed(line) };
+    if room == 0 || !digits.bytes().all(|b| b.is_ascii_digit()) { return Cow::Borrowed(line) }
+    let stamp = &line[..line.len() - body.len()];
+    let lookup = || crate::model::host_label(shared.lock().unwrap().room_host(room));
+    if matches!(before, "" | "中奖：" | "中奖明细更新：") {
+        let text = match tail.strip_prefix("· ") {
+            Some(status @ ("直播中" | "未开播" | "轮播中" | "已闲置降频" | "已恢复正常检查")) => format!("{} · {status}", lookup()),
+            Some(text) if text.starts_with("未知主播 · ") || text.starts_with("主播  · ") => {
+                format!("{} · {}", lookup(), text.split_once(" · ").unwrap().1)
+            }
+            Some(text) => text.to_owned(),
+            None => format!("{} · {tail}", lookup()),
+        };
+        return Cow::Owned(format!("{stamp}{before}{text}"));
+    }
+    let Some(text) = tail.strip_prefix("· ") else { return Cow::Borrowed(line) };
+    // 旧版参与结果在主播名后带房间字段。其余场次只允许紧随数字抽奖 ID 的字段。
+    let Some((kind, fields)) = before.split_once(' ') else { return Cow::Borrowed(line) };
+    if !matches!(kind, "抽奖" | "跳过抽奖" | "发现抽奖" | "天选开奖" | "红包开奖") {
+        return Cow::Borrowed(line);
+    }
+    let fields = fields.strip_prefix("· 抽奖 ").unwrap_or(fields);
+    let Some((id, suffix)) = fields.split_once(" · ") else { return Cow::Borrowed(line) };
+    if id.parse::<u64>().is_err() { return Cow::Borrowed(line) }
+    if !suffix.is_empty() {
+        let Some((label, host)) = suffix.split_once(" · 主播 ") else { return Cow::Borrowed(line) };
+        let Some(host) = host.strip_suffix(" · ") else { return Cow::Borrowed(line) };
+        if kind != "抽奖" || !matches!(label, "参与成功" | "参与被拒绝" | "参与待确认") || host.contains(" · ") {
+            return Cow::Borrowed(line);
+        }
+        if host.trim().is_empty() { return Cow::Owned(format!("{stamp}抽奖 {id} · {label} · {} · {text}", lookup())) }
+    } else if let Some(detail) = text.strip_prefix("主播  · ") {
+        return Cow::Owned(format!("{stamp}{before}{} · {detail}", lookup()));
+    }
+    Cow::Owned(format!("{stamp}{before}{text}"))
+}
+
+/// 点击的可能是排队或发送日志。按请求信息在保留的行中查找正文，不能假设同一请求的各阶段相邻。
+pub fn log_response<'a>(line: &crate::logging::LogEntry, rows: &'a [crate::logging::LogEntry]) -> Option<&'a str> {
+    let request = line.request?;
+    rows.iter().filter(|row| row.request == Some(request))
+        .find_map(|row| row.response.as_ref().map(|body| body.json()))
+}
+
+/// 只有打开弹窗时才排版。限制缩进展开后的大小，剪贴板直接使用完整的脱敏 JSON。
+pub fn response_preview(json: &str) -> String {
+    const LIMIT: usize = 64 * 1024;
+    if json.len() <= LIMIT {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(json) {
+            let mut bytes = vec![0; LIMIT];
+            let mut out = bytes.as_mut_slice();
+            if serde_json::to_writer_pretty(&mut out, &value).is_ok() {
+                let used = LIMIT - out.len();
+                bytes.truncate(used);
+                return String::from_utf8(bytes).unwrap();
+            }
+        }
+        // 原文未超限但无法解析或缩进后超限时，展示整段原文，避免留下半截格式化结果。
+        return json.to_owned();
+    }
+    format!("仅预览前 64 KiB，点击「复制响应」获取完整 JSON。\n\n{}…", &json[..json.floor_char_boundary(LIMIT)])
+}
+
+/// 按日志顺序拼接请求各阶段的摘要。区分整组已移出、尚无响应摘要和只有摘要三种情况。
 pub fn log_detail(line: &crate::logging::LogEntry, rows: &[crate::logging::LogEntry]) -> String {
     use crate::logging::{LogEvent, RequestKind};
     use std::fmt::Write;
@@ -92,24 +172,37 @@ pub fn log_detail(line: &crate::logging::LogEntry, rows: &[crate::logging::LogEn
     if let Some(path) = req.endpoint {
         let _ = write!(detail, "\n接口路径  {path}");
     }
+    if let Some(room) = req.lookup.room_id {
+        let _ = write!(detail, "\n关联房间  {room}");
+    }
+    if let Some(lottery) = req.lookup.lottery_id {
+        let _ = write!(detail, "\n关联抽奖  {lottery}");
+    }
     if !rows.iter().any(|row| row.request == Some(req)) {
         let _ = write!(detail, "\n\n{}\n当前记录已移出列表。", &**line);
         return detail;
     }
     let mut response = false;
+    let mut summary_only = false;
     for row in rows.iter().filter(|row| row.request == Some(req)) {
         let stage = match row.event {
             LogEvent::Queue(_) => "排队",
             LogEvent::Start(_) => "请求准备",
             LogEvent::End(_) => "HTTP 状态",
-            LogEvent::Response(_) => { response = true; "响应解析" },
+            LogEvent::Response(_) => {
+                response = true;
+                summary_only = row.response.is_none();
+                "响应解析"
+            },
             _ => continue,
         };
         let (time, message) = log_fields(row);
         let _ = write!(detail, "\n\n{stage}    {time}\n{message}");
     }
     if !response {
-        detail.push_str("\n\n暂无响应摘要。可在「偏好设置 → 日志」开启「输出网络响应日志」，查看后续请求的业务码和数据结构。");
+        detail.push_str("\n\n暂无响应摘要。请确认已开启「输出网络响应日志」，并在收到响应后重新打开详情。");
+    } else if summary_only {
+        detail.push_str("\n\n本次未保留正文。在「偏好设置 → 日志」关闭「仅显示结构摘要」并保存，可查看和复制后续有效 JSON 响应。");
     }
     detail
 }
@@ -121,12 +214,38 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn room_headers_use_names_without_editing_prizes_or_winners() {
+        let shared = crate::model::Shared::default();
+        shared.lock().unwrap().rooms.push(crate::model::RoomSnapshot {
+            source: 631, id: 41682, name: " 星河 ".into(), ..Default::default()
+        });
+        for (raw, expected) in [
+            ("房间 631 连接错误 10054", "主播 星河 · 连接错误 10054"),
+            ("房间 41682 · 直播中", "主播 星河 · 直播中"),
+            ("房间 41682 · 主播 旧名 · 房间 99 · 奖品", "主播 旧名 · 房间 99 · 奖品"),
+            ("房间 631 · 未知主播 · 连接超时", "主播 星河 · 连接超时"),
+            ("房间 999 状态查询失败", "未知主播 · 状态查询失败"),
+            ("中奖：房间 631 · 抽奖 42 · 主播 星河 · 抱枕", "中奖：抽奖 42 · 主播 星河 · 抱枕"),
+            ("跳过抽奖 42 · 房间 631 · 主播  · 已结束", "跳过抽奖 42 · 主播 星河 · 已结束"),
+            ("抽奖 42 · 参与成功 · 主播 星河 · 房间 631 · 奖品", "抽奖 42 · 参与成功 · 主播 星河 · 奖品"),
+            ("红包开奖 · 抽奖 42 · 房间 631 · 完整名单 1 人 · 星河\nUID 8 · 房间 88 · 小八", "红包开奖 · 抽奖 42 · 完整名单 1 人 · 星河\nUID 8 · 房间 88 · 小八"),
+        ] {
+            let line = format!("[时间] {raw}");
+            assert_eq!(display_log(&line, &shared), format!("[时间] {expected}"));
+        }
+        for raw in ["奖品 房间 123 · 保留", "抽奖 42 · 参与成功 · 主播 星河 · 奖品 · 房间 88 · 保留", "房间 +42 · 标题"] {
+            assert_eq!(display_log(raw, &shared), raw);
+        }
+    }
+
+    #[test]
     fn request_detail_isolates_interleaved_calls_and_respects_stage_filters() {
         use crate::{logging::{LogEvent::*, RequestInfo, RequestKind::Poll}, model::{Config, View}};
         let mut view = View::default();
         let mut cfg = Config { log_requests: true, log_responses: true, log_queue: true, ..Default::default() };
         view.configure_logs(cfg.clone().into());
-        let first = RequestInfo { id: 18, kind: Poll, encoding: "GET · 查询字符串", fields: 2, endpoint: Some("/test") };
+        let first = RequestInfo { id: 18, kind: Poll, encoding: "GET · 查询字符串", fields: 2, endpoint: Some("/test"),
+            lookup: crate::logging::RequestLookup { room_id: Some(41682), lottery_id: Some(29212676) } };
         let second = RequestInfo { id: 19, ..first };
         view.event_with_request(Queue(Poll), Some(first), |_| "排队 10 毫秒");
         view.event_with_request(Start(Poll), Some(first), |_| "天选轮询");
@@ -139,7 +258,7 @@ mod tests {
         view.log("普通日志");
         let rows = view.logs.iter().cloned().collect::<Vec<_>>();
         let detail = log_detail(&rows[0], &rows);
-        for value in ["#18", "GET", "/test", "传入参数 2 项", "排队 10 毫秒", "天选轮询", "HTTP 200", "业务码 0"] {
+        for value in ["#18", "GET", "/test", "传入参数 2 项", "关联房间  41682", "关联抽奖  29212676", "排队 10 毫秒", "天选轮询", "HTTP 200", "业务码 0"] {
             assert!(detail.contains(value));
         }
         assert!(!detail.contains("HTTP 502") && !detail.contains("普通日志"));
@@ -152,11 +271,37 @@ mod tests {
     }
 
     #[test]
+    fn response_copy_keeps_full_json_for_each_request_separate_from_preview_and_summary() {
+        use crate::{logging::{LogEvent::*, RequestInfo, RequestKind::Poll, ResponseBody}, model::{Config, View}};
+        let mut view = View::default();
+        view.configure_logs(Config { log_requests: true, log_responses: true, log_response_summary: false,
+            log_detail_limit: 256, ..Default::default() }.into());
+        let a = RequestInfo { id: 10, kind: Poll, encoding: "GET", fields: 1, endpoint: None, lookup: Default::default() };
+        let b = RequestInfo { id: 11, ..a };
+        view.event_with_request(Start(Poll), Some(a), |_| "开始");
+        view.event_with_request(End(Poll), Some(b), |_| "HTTP 200");
+        let large = serde_json::json!({"code":0,"data":"测试".repeat(12000)});
+        let small = serde_json::json!({"code":0,"data":null});
+        view.log_response(b, Some(ResponseBody::sanitized(&small)), |_| "响应".into());
+        view.log_response(a, Some(ResponseBody::sanitized(&large)), |_| "响应".into());
+        let rows = view.logs.iter().cloned().collect::<Vec<_>>();
+        assert_eq!(rows.len(), 4);
+        let copied = log_response(&rows[0], &rows).unwrap();
+        assert_eq!(copied, large.to_string());
+        assert_eq!(log_response(&rows[3], &rows), Some(copied));
+        assert!(response_preview(copied).contains("仅预览"));
+        assert!(!log_detail(&rows[0], &rows).contains("测试"));
+        assert_eq!(log_response(&rows[1], &rows).unwrap(), small.to_string());
+        assert!(response_preview(log_response(&rows[2], &rows).unwrap()).contains("\n  \"code\""));
+        assert_eq!(log_response(&rows[0], &rows[..3]), None);
+    }
+
+    #[test]
     fn merged_diagnostics_show_the_latest_request_and_keep_the_scroll_anchor() {
         use crate::{logging::{LogEvent::*, RequestInfo, RequestKind::Poll}, model::{Config, View}};
         let mut view = View::default();
         view.configure_logs(Config { log_requests: true, ..Default::default() }.into());
-        let a = RequestInfo { id: 1, kind: Poll, encoding: "GET", fields: 1, endpoint: Some("/test") };
+        let a = RequestInfo { id: 1, kind: Poll, encoding: "GET", fields: 1, endpoint: Some("/test"), lookup: Default::default() };
         let b = RequestInfo { id: 2, ..a };
         view.event_with_request(Start(Poll), Some(a), |_| "同名请求");
         let anchor = view.logs[0].id;
@@ -177,6 +322,7 @@ mod tests {
         let message = "批量房间状态查询失败，30秒后重试：网络连接失败或超时";
         view.log("房间 123 连接错误：网络连接失败或超时");
         view.log(message);
+        let warning_id = view.logs.back().unwrap().id;
         view.event(LogEvent::Room, "房间 123 连接断开，将重连");
         view.event(LogEvent::Medal, "获取任务进度 1/1 · 成功 1 / 跳过 0 / 失败 0 · 本轮结束");
         let line = view.logs.take_warning().unwrap();
@@ -185,10 +331,38 @@ mod tests {
         let feedback = footer.current.as_ref().unwrap();
         assert!(feedback.is_error() && feedback.message.starts_with("警告"));
         assert!(feedback.message.ends_with(message));
+        assert_eq!(feedback.target, Some(crate::notification::Target::Log(warning_id)));
         assert_eq!(view.logs.len(), 4);
         assert!(view.logs.take_warning().is_none());
         view.log(message);
         assert!(view.logs.take_warning().is_some());
+    }
+
+    #[test]
+    fn footer_event_notification_keeps_target_and_pauses_while_hovered() {
+        use crate::{model::{Config, View}, notification::{enqueue, Kind, Target}};
+        let cfg = Config { notifications_enabled: false, notify_discovery: true, ..Default::default() };
+        let mut view = View::default();
+        let key = crate::notification::RecordId { uid: 1, room: 27, red: true, id: 3 };
+        enqueue(&mut view, &cfg, Kind::Discovery(key), "新抽奖", "礼物");
+        let mut footer = Footer::default();
+        let t = Instant::now();
+        footer.show_notice(&view.notifications[0], t);
+        let feedback = footer.current.as_ref().unwrap();
+        assert_eq!(feedback.target, Some(Target::Record(key)));
+        assert_eq!(feedback.message, "新抽奖 · 礼物");
+        assert!(!footer.accepts_warning());
+        footer.hover(true, t + Duration::from_secs(2));
+        assert!(!footer.expire(t + Duration::from_secs(12)));
+        footer.hover(false, t + Duration::from_secs(12));
+        assert!(footer.expire(t + Duration::from_secs(18)));
+        assert!(footer.accepts_warning());
+        enqueue(&mut view, &cfg, Kind::Stopped(42), "监控已停止", "");
+        footer.show_notice(&view.notifications[0], t);
+        let warning = footer.current.as_ref().unwrap();
+        assert!(warning.is_error());
+        assert_eq!(warning.message, "监控已停止");
+        assert_eq!(warning.target, Some(Target::Log(42)));
     }
 
     #[test]

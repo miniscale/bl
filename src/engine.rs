@@ -1,9 +1,10 @@
 //! 房间监控、抽奖发现、参与写入及结果补查的后台调度。
 //!
-//! 房间状态、抽奖轮询、弹幕连接准备分别限流并发；参与处理串行拥有账本。
-//! 房间代次隔离删除后重加的旧任务，连接代次隔离重连后的旧事件。
-//! 暂停可取消只读任务，但已经开始提交的参与请求要收完响应并保存结果。
-use crate::{api::{Api,LIVE,MAIN,num,text},ledger::{Ledger,Record},model::{Config,RoomSnapshot,Shared,now},policy};
+//! `Runner` 在后台线程恢复账本、验证账号，再并行驱动两个循环。`monitor_rooms` 调度只读
+//! 查询和弹幕连接，将活动与结果分开入队。`process_work` 独占账本，串行复核条件和提交写入。
+//! 房间代次隔离删除后重加的旧任务，连接代次隔离重连后的旧事件。历史结果仍按账号和场次核对。
+//! 停止时可取消只读任务。已开始的参与提交会继续等到响应完成或请求报错，再按结果更新账本。
+use crate::{api::{Api,CooldownActive,LIVE,LocalCancellation,MAIN,num,text},ledger::{Ledger,LedgerEntry,Record,SUBMITTED_STATUSES},model::{Config,RoomSnapshot,Shared,now},policy};
 use crate::logging::LogEvent;
 use crate::lottery_result::{self, Change};
 use anyhow::{ensure,Context,Result};
@@ -16,14 +17,17 @@ mod room_socket;
 mod award_history;
 #[path="lottery_timing.rs"]
 mod timing;
+#[path="auto_unfollow.rs"]
+mod auto_unfollow;
 use room_socket::{SocketEvent, SocketRetry};
 
-/// 廉价克隆的配置快照：Arc 共享不可变配置，只在发布配置时创建新版本。
+/// 同一版本的快照共享配置和房间代次表，取出快照后即可释放锁再等待网络。
+/// 发布新版本时保留原有唤醒器，使持有旧快照的调度循环也能及时获知设置变化。
 #[derive(Clone)]
-struct RuntimeState {config:Arc<Config>,room_generations:Arc<HashMap<u64,u64>>,next_generation:u64,revision:u64}
+struct RuntimeState {config:Arc<Config>,room_generations:Arc<HashMap<u64,u64>>,room_identities:Arc<HashMap<u64,(u64,u64)>>,next_generation:u64,revision:u64,wake:Arc<tokio::sync::Notify>}
 impl RuntimeState {
     fn new(config:Config)->Self {
-        let mut state=Self{config:Arc::new(config),room_generations:Arc::new(HashMap::new()),next_generation:0,revision:0};
+        let mut state=Self{config:Arc::new(config),room_generations:Arc::new(HashMap::new()),room_identities:Default::default(),next_generation:0,revision:0,wake:Default::default()};
         state.update_generations();state
     }
     // 存活房间保留代次，新增房间分配新代次；移除后重加不能复用旧请求身份。
@@ -31,6 +35,7 @@ impl RuntimeState {
         let sources=self.config.rooms.iter().copied().collect::<HashSet<_>>();
         let generations=Arc::make_mut(&mut self.room_generations);
         generations.retain(|source,_|sources.contains(source));
+        Arc::make_mut(&mut self.room_identities).retain(|source,_|sources.contains(source));
         for source in &self.config.rooms {
             if !generations.contains_key(source) {self.next_generation+=1;generations.insert(*source,self.next_generation);}
         }
@@ -41,12 +46,14 @@ impl std::ops::Deref for RuntimeState {type Target=Config;fn deref(&self)->&Conf
 impl std::ops::DerefMut for RuntimeState {fn deref_mut(&mut self)->&mut Config {Arc::make_mut(&mut self.config)}}
 type RuntimeConfig = Arc<Mutex<RuntimeState>>;
 fn runtime_config(config:Config)->RuntimeConfig {Arc::new(Mutex::new(RuntimeState::new(config)))}
-/// UI 持有的监控句柄。stop 只请求停止，finished 用于界面异步等待，Drop 最终回收线程。
+/// 界面持有的监控句柄。`stop` 只请求停止，`finished` 供界面检查进度，释放句柄时等待线程退出。
 pub struct Runner {stop:Arc<AtomicBool>,thread:Option<std::thread::JoinHandle<()>>,config:RuntimeConfig,view:Shared,api:Api,manual:mpsc::Sender<ManualJoin>}
+// 手动和定时参与共用请求结构。只携带账本键、来源代次和原开奖时间，执行时重新获取活动条件。
 struct ManualJoin {key:ResultKey, source:u64, generation:u64, end:u64}
 impl Runner {
+    /// 成功返回表示监控线程已创建。账本准备和登录检查在后台完成，界面通过共享视图获知结果。
     pub fn start(mut config:Config,api:Api,view:Shared,recovered:Option<Ledger>)->Result<Self>{
-        // 先恢复并归档账本，再启动网络工作；历史损坏时拒绝监控，避免失去防重依据。
+        // 在创建线程前验证配置，避免无效设置被发布到共享视图。
         config.validate()?;
         let config=runtime_config(config);
         let initial=config.lock().unwrap().config.clone();
@@ -56,10 +63,12 @@ impl Runner {
         let api=api.with_stop(stop.clone())?.with_logs(view.clone());
         api.set_request_gap_ms(config.lock().unwrap().request_gap_ms);
         let runner_api=api.clone();
+        let login_state=api.clone();
         let (manual,requests)=mpsc::channel(8);
         let flag=stop.clone();
         let thread=std::thread::Builder::new().name("bili-monitor".into()).spawn(move||{
             let result=(|| -> Result<()> {
+                // 先核验并维护账本，失败时直接退出，避免在缺少防重记录的情况下启动网络工作。
                 let mut ledger=Ledger::prepare(&crate::store::dir(),&initial,recovered,true).context("参与记录校验失败，已阻止启动监控")?;
                 ledger.attach_view(runtime_view.clone());
                 if flag.load(Ordering::Relaxed) {return Ok(());}
@@ -68,10 +77,18 @@ impl Runner {
             })();
             let final_config=runtime_config.lock().unwrap().clone();let stop_requested=flag.load(Ordering::Relaxed);
             let mut v=runtime_view.lock().unwrap();v.running=false;v.revision+=1;
-            if let Err(e)=result{v.log(format!("已停止：{e:#}"));if !stop_requested {crate::notification::enqueue(&mut v,&final_config,crate::notification::Kind::Stopped,"监控异常停止","请打开助手查看运行日志并检查账号或网络");}}else{v.event(LogEvent::Monitor,"监控已停止");}
+            if let Err(e)=result{
+                let log_id = v.log_with_id(format!("已停止：{e:#}"));
+                // 确认失效时由账号页统一派发可直接重新登录的提醒。
+                if !stop_requested && !login_state.expired() {
+                    crate::notification::enqueue(&mut v,&final_config,crate::notification::Kind::Stopped(log_id),"监控异常停止","请打开助手查看运行日志并检查账号或网络");
+                }
+            }else{v.event(LogEvent::Monitor,"监控已停止");}
         }).context("创建监控线程失败")?;
         Ok(Self{stop,thread:Some(thread),config,view,api:runner_api,manual})
     }
+    /// 根据已确认状态的房间快照提交一次手动请求。队列满时立即返回错误，界面无需等后台腾出容量。
+    /// 入队后记录和房间仍可能变化，实际参与前由 `refresh_join` 重新核实。
     pub fn join_once(&self,row:&Record)->Result<()> {
         ensure!(!self.stop.load(Ordering::Relaxed)&&row.end>now()&&matches!(row.status.as_str(),"found"|"skipped"),"活动已结束或不可重复参与");
         let cfg=self.config.lock().unwrap().clone();
@@ -80,7 +97,7 @@ impl Runner {
         let source=view.rooms.iter().find(|r|r.id==row.room&&r.live.is_some()&&cfg.room_generations.contains_key(&r.source)).context("请先监控这个房间并等待状态确认")?.source;
         self.manual.try_send(ManualJoin{key:result_key(row),source,generation:cfg.room_generations[&source],end:row.end}).map_err(|_|anyhow::anyhow!("参与队列已满或监控已停止"))
     }
-    /// 先验证并发布配置，再更新共享限速和日志上限；无需重启现有监控线程。
+    /// 先验证并发布配置，再更新监控请求间隔和视图日志设置。现有线程继续工作。
     pub fn update_config(&self,config:Config)->Result<()> {
         publish_config(&self.config,config)?;
         let current=self.config.lock().unwrap().config.clone();
@@ -88,14 +105,18 @@ impl Runner {
         self.view.lock().unwrap().configure_logs(current);
         Ok(())
     }
-    pub fn stop(&self){self.stop.store(true,Ordering::Relaxed);}
+    // 原子标志供两个循环和请求检查，额外唤醒房间调度器，避免空闲时等到下一次定时扫描。
+    pub fn stop(&self){
+        self.stop.store(true,Ordering::Relaxed);
+        if let Ok(state)=self.config.lock() {state.wake.notify_one();}
+    }
     pub fn finished(&self)->bool{self.thread.as_ref().is_none_or(|t|t.is_finished())}
 }
 impl Drop for Runner {fn drop(&mut self){self.stop();if let Some(t)=self.thread.take(){let _=t.join();}}}
 fn run_background(future:impl std::future::Future<Output=Result<()>>)->Result<()> {
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(4).enable_all().build()?;
     let result=rt.block_on(future);
-    // 业务 Future 已结束，包含已发送 POST 的响应处理及账本提交。
+    // 业务任务已经返回，已发送请求的回执处理与账本写入都在前面的等待范围内。
     // 取消后的 DNS 查询仍可能阻塞系统线程；限制运行时清理等待，避免界面一直停在退出中。
     // 该超时不强制终止已启动的系统阻塞操作，也不缩短前面的业务完成等待。
     rt.shutdown_timeout(Duration::from_secs(1));
@@ -105,28 +126,60 @@ fn log(view:&Shared,s:impl AsRef<str>){view.lock().unwrap().log(s);}
 fn event_log(view:&Shared,event:LogEvent,message:impl AsRef<str>) {
     view.lock().unwrap().event(event,message);
 }
+fn room_message(view:&Shared,room:u64,name:&str,detail:impl std::fmt::Display)->String {
+    let host=if name.trim().is_empty() {crate::model::host_label(view.lock().unwrap().room_host(room))}
+        else {crate::model::host_label(name)};
+    format!("{host} · {detail}")
+}
+// 通知直接展示真实昵称；日志仍使用 room_message 的主播标签，不对昵称做前缀剥离。
+fn room_notice_message(view:&Shared,room:u64,name:&str,detail:impl std::fmt::Display)->String {
+    if name.trim().is_empty() {
+        format!("{} · {detail}",crate::model::host_name(view.lock().unwrap().room_host(room)))
+    } else {
+        format!("{} · {detail}",crate::model::host_name(name))
+    }
+}
+fn room_log(view:&Shared,event:LogEvent,room:u64,name:&str,detail:impl std::fmt::Display) {
+    let message=room_message(view,room,name,detail);
+    view.lock().unwrap().room_event(event,room,&message);
+}
+// 日志只关心状态和原因。轮询更新时间或补齐活动资料时仍可保存记录，无需反复提示同一原因。
 fn changed_skip(previous:Option<&Record>,row:&Record)->bool {
     previous.is_none_or(|old|old.status!=row.status||old.detail!=row.detail)
 }
-fn skip_row(ledger:&mut Ledger,view:&Shared,row:Record,previous:Option<&Record>,reason:impl ToString)->Result<()> {
-    let detail=reason.to_string();let event=if local_skip(&detail){LogEvent::Skipped}else{LogEvent::Always};
-    skip_row_event(ledger,view,row,previous,detail,event)
+fn skip_row(ledger:&mut LedgerEntry<'_>,view:&Shared,row:Record,previous:Option<&Record>,reason:anyhow::Error)->Result<()> {
+    skip_row_event(ledger,view,row,previous,format!("{reason:#}"),skip_event(&reason))
 }
 fn policy_event(reason:policy::Rejection)->LogEvent {if reason.is_condition(){LogEvent::Skipped}else{LogEvent::Always}}
-fn skip_row_event(ledger:&mut Ledger,view:&Shared,mut row:Record,previous:Option<&Record>,detail:String,event:LogEvent)->Result<()> {
+// 只有明确的普通条件或本地取消原因可隐藏，任何未分类异常都保持可见。
+fn skip_event(reason:&anyhow::Error)->LogEvent {
+    if reason.is::<LocalCancellation>() {return LogEvent::Skipped;}
+    reason.downcast_ref::<policy::Rejection>().copied().map_or(LogEvent::Always,policy_event)
+}
+fn skip_row_event(ledger:&mut LedgerEntry<'_>,view:&Shared,mut row:Record,previous:Option<&Record>,detail:String,event:LogEvent)->Result<()> {
     row.status="skipped".into();row.detail=detail;
-    if changed_skip(previous,&row) {event_log(view,event,format!("跳过 {}：{}",row.id,row.detail));}
+    if changed_skip(previous,&row) {room_log(view,event,row.room,&row.info.host,format_args!("跳过抽奖 {} · {}",row.id,row.detail));}
     ledger.put(row)
 }
-// 只有明确的普通条件或本地取消原因可隐藏；网络、签名及安全数据异常始终可见。
-fn local_skip(reason:&str)->bool {
-    reason=="房间已移除，取消未发送请求"||["仅监控，自动参与未开启","已结束或结束时间未知","剩余时间低于参与门槛","奖品名称命中排除关键词","奖品名称未命中仅参与关键词","已过滤需要关注的抽奖","已过滤需要粉丝勋章的抽奖","已过滤需要大航海的抽奖","已过滤需要主站等级的抽奖","已过滤需要粉丝团的红包","自动关注已关闭，取消未发送请求","监控已暂停","监控已暂停，取消未发送的请求","抽奖已结束，取消请求"].contains(&reason)
-}
-// 调度只接纳两种已知类别。用值类型键避免在稳定轮询中为每条记录构造字符串。
-type ResultKey = (u64, u64, bool, u64);
-fn result_key(row:&Record)->ResultKey {(row.uid,row.room,row.kind=="red",row.id)}
+use crate::ledger::RecordId as ResultKey;
+fn result_key(row:&Record)->ResultKey { ResultKey::new(row) }
 
-/// 下标只在同一版账本快照内有效。开奖、重启和历史裁剪后重新建立待查索引。
+// 每个补查任务单独记录发送时刻，排队期间通过闭包查看最新开关。
+fn result_api(api:&Api,config:&RuntimeConfig)->Api {
+    let config=config.clone();
+    api.clone().for_result_check(move||config.lock().unwrap().result_check_enabled)
+}
+
+// 只有进入发送阶段的查询才消耗退避机会，包括已发出但响应失败的查询。
+async fn query_result(api:Api,row:Record)->(Record,Option<u64>,Result<Value>) {
+    let api=api.before(row.result_deadline());
+    let response=if row.kind=="anchor" {api.anchor_check(row.room).await}
+        else{api.get(LIVE,"/xlive/lottery-interface/v1/popularityRedPocket/RedPocketGetWinners",&[("lot_id",row.id.to_string()),("write_off_only","false".into())]).await};
+    (row,api.result_sent_at(),response)
+}
+
+/// 待查下标只在同一账号、同一版账本快照内有效。每条记录的发送时间和退避进度按活动键保存，
+/// 即使历史裁剪改变了列表位置，留下的活动仍能沿用各自的进度。
 #[derive(Default)]
 struct ResultSchedule {
     due:HashMap<ResultKey,u64>,last:HashMap<ResultKey,u64>,settings:Option<(bool,u64,bool)>,
@@ -134,6 +187,8 @@ struct ResultSchedule {
     indexed:Option<(u64,u64)>,pending:Vec<usize>,
 }
 impl ResultSchedule {
+    // 重新启用或切换退避模式时清除等待期限和次数，保留上次发送时间用于比较先后。
+    // 固定间隔调整后按上次发送时刻重算，已等待的部分仍计入新间隔。
     fn update(&mut self,cfg:&Config) {
         let settings=(cfg.result_check_enabled,cfg.result_check_seconds,cfg.result_backoff);
         if self.settings!=Some(settings) {
@@ -142,12 +197,14 @@ impl ResultSchedule {
             self.settings=Some(settings);
         }
     }
+    // 只在开奖当秒起、补查截止秒之前查询。天选一旦确认换场，原场次继续等待历史或推送证据。
     fn ready(&self,cfg:&Config,row:&Record,time:u64)->bool {
         cfg.result_check_enabled&&row.end>0&&row.end<=time&&row.awaiting_result()&&!row.result_expired(time)&&!self.replaced.contains(&result_key(row))&&!self.due.get(&result_key(row)).is_some_and(|due|*due>time)
     }
     fn started(&mut self,row:&Record,time:u64,seconds:u64){
         let key=result_key(row);
         let delay=if self.settings.is_some_and(|s|s.2) {
+            // 前两档短间隔只适用于开奖后首分钟。更晚恢复的记录从至少 60 秒起步，最后停在一小时一档。
             let n=self.attempts.entry(key).or_default();
             let index=if time.saturating_sub(row.end)<60 {*n} else {(*n).max(2)};
             *n=(index+1).min(7);
@@ -158,6 +215,7 @@ impl ResultSchedule {
     fn next(&mut self,cfg:&Config,view:&crate::model::View,uid:u64,time:u64)->Option<Record>{
         let version=(uid,view.records_revision);
         let rows=&view.records;
+        // 建索引时保留尚未开奖的待确认记录。即使账本版本不变，也会在每次选取时重新检查时间。
         if self.indexed!=Some(version) {
             self.pending.clear();
             self.pending.extend(rows.iter().enumerate().filter_map(|(index,row)|{
@@ -171,6 +229,7 @@ impl ResultSchedule {
             self.indexed=Some(version);
         }
         if !cfg.result_check_enabled {return None;}
+        // 从未查询的记录优先，其次按上次发送时间从早到晚，时间相同时再看开奖时间和活动编号。
         self.pending.iter().map(|&i|&rows[i]).filter(|row|self.ready(cfg,row,time))
             .min_by_key(|r|(self.last.get(&result_key(r)).copied().unwrap_or(0),r.end,r.id)).cloned()
     }
@@ -179,13 +238,15 @@ fn publish_config(shared:&RuntimeConfig,mut config:Config)->Result<()> {
     config.validate()?;
     let mut current=shared.lock().unwrap();
     // 发布时就使已移除房间的旧身份失效；即便下次监控轮询前重加，也不会重新接纳旧任务。
-    current.config=Arc::new(config);current.update_generations();current.revision+=1;Ok(())
+    current.config=Arc::new(config);current.update_generations();current.revision+=1;
+    current.wake.notify_one();Ok(())
 }
 /// 通用过滤顺序固定为自动参与开关、开奖时间、剩余门槛、排除词、仅参与词。
 fn participation_block(cfg:&Config,kind:&str,title:&str,end:u64,time:u64)->Option<&'static str> {
     if !(if kind=="anchor"{cfg.auto_anchor}else{cfg.auto_red}) {return Some(crate::ledger::MONITOR_ONLY);}
     filter_block(cfg,title,end,time)
 }
+// 剩余时间恰好达到门槛时仍可参与。排除词优先，非空的仅参与词列表中命中任一项即可。
 fn filter_block(cfg:&Config,title:&str,end:u64,time:u64)->Option<&'static str> {
     if end<=time {return Some("已结束或结束时间未知");}
     if end.saturating_sub(time)<cfg.min_remaining_seconds {return Some("剩余时间低于参与门槛");}
@@ -197,6 +258,7 @@ fn filter_block(cfg:&Config,title:&str,end:u64,time:u64)->Option<&'static str> {
 fn keyword_parts(value:&str)->impl Iterator<Item=&str> {
     value.split([',','，','\n','\r']).map(str::trim).filter(|s|!s.is_empty())
 }
+// 此处处理用户主动忽略的资格类型。通过过滤后仍要由免费策略核验费用和资格数据。
 fn requirement_block(cfg:&Config,kind:&str,v:&Value)->Option<&'static str> {
     if kind=="anchor" {
         match num(&v["require_type"]) {
@@ -210,45 +272,114 @@ fn requirement_block(cfg:&Config,kind:&str,v:&Value)->Option<&'static str> {
     else if cfg.ignore_follow&&policy::red_free(v,v["_fans"]==true).is_ok_and(|follow|follow) {Some("已过滤需要关注的抽奖")}
     else {None}
 }
+// 未查过状态的来源只有配置号和代次可比。核实后，只要共享表已有身份，还要同时比对规范号和主播。
+// 这里不核对直播状态，是否允许离线发现或手动参与由后续各自判断。
 fn room_current(cfg:&RuntimeState,room:&Room)->bool {
     cfg.room_generations.get(&room.source)==Some(&room.generation)
+        && (!room.checked || cfg.room_identities.get(&room.source).is_none_or(|identity|*identity==(room.id,room.anchor)))
 }
-/// 读取当前配置，不使用发现时的旧快照；关注与参与请求都必须通过发送前复核。
+// 离线探测关闭后，排队中的旧发现也不能触发新的自动参与。手动操作和结果核对独立处理。
+fn discovery_current(cfg:&RuntimeState,room:&Room,kind:&str)->bool {
+    room_current(cfg,room)&&(!room.checked||room.live==1||(kind=="red"&&cfg.offline_red))
+}
+// 已核实的身份变化与删除重加一样使旧请求失效，即使稍后又换回原主播也不能复用旧代次。
+// 同一规范房间的其他别名失效后由调度器重新查证，避免旧别名继续向原主播发请求。
+fn publish_room_identity(config:&RuntimeConfig,room:&mut Room,info:&RoomInfo)->bool {
+    let mut state=config.lock().unwrap();
+    if !room_current(&state,room) {return false;}
+    let identity=(info.id,info.anchor);
+    if state.room_identities.get(&room.source)==Some(&identity) {return true;}
+    let stale=state.room_identities.iter().filter_map(|(&source,&(id,anchor))|{
+        (source==room.source || (id==info.id && anchor!=info.anchor)).then_some(source)
+    }).collect::<Vec<_>>();
+    for source in &stale {
+        state.next_generation+=1;
+        let generation=state.next_generation;
+        Arc::make_mut(&mut state.room_generations).insert(*source,generation);
+        Arc::make_mut(&mut state.room_identities).remove(source);
+    }
+    if !stale.is_empty() {
+        state.revision+=1;
+        state.wake.notify_one();
+        room.generation=state.room_generations[&room.source];
+    }
+    Arc::make_mut(&mut state.room_identities).insert(room.source,identity);
+    true
+}
+/// 每次写入前按当前配置检查来源代次、时间、关键词和资格过滤。
+/// 手动参与可绕过自动参与开关。涉及新增关注的请求还要核对自动关注开关。
 fn write_guard(config:&RuntimeConfig,room:&Room,kind:&str,title:&str,end:u64,follow:bool,v:&Value)->Result<()> {
     let cfg=config.lock().unwrap();
-    ensure!(room_current(&cfg,room),"房间已移除，取消未发送请求");
+    ensure!(room_current(&cfg,room),LocalCancellation("房间已移除，取消未发送请求"));
+    ensure!(room.manual||!room.checked||room.live==1||kind!="red"||cfg.offline_red,LocalCancellation("未开播红包检查已关闭，取消未发送请求"));
     let block=if room.manual {filter_block(&cfg,title,end,now())}else{participation_block(&cfg,kind,title,end,now())};
-    if let Some(reason)=block.or_else(||requirement_block(&cfg,kind,v)) {anyhow::bail!("{reason}");}
-    ensure!(!follow||cfg.auto_follow,"自动关注已关闭，取消未发送请求");Ok(())
+    if let Some(reason)=block.or_else(||requirement_block(&cfg,kind,v)) {anyhow::bail!(LocalCancellation(reason));}
+    ensure!(!follow||cfg.auto_follow,LocalCancellation("自动关注已关闭，取消未发送请求"));Ok(())
 }
+// 闭包固定本次复核得到的活动资料，配置则留到实际发送前再读。限速等待期间两者的生命周期不同。
 fn guarded_api(api:&Api,config:&RuntimeConfig,room:&Room,kind:&str,title:&str,end:u64,follow:bool,v:&Value)->Api {
     let config=config.clone();let room=room.clone();let kind=kind.to_string();let title=title.to_string();let v=v.clone();
     api.with_write_guard(Arc::new(move||write_guard(&config,&room,&kind,&title,end,follow,&v)))
 }
-/// 业务拒绝和连接中断分开显示，两者都不自动重提。
-fn finish_join(row:&mut Record,result:Result<Value>,write_started:bool) {
+/// 参与回执明确成功记为 joined，业务拒绝记为 rejected。其余错误按发送边界处理，
+/// 尚未尝试发送时记为 skipped，已尝试时保留 uncertain，避免下轮发现后重复提交。
+fn finish_join(row:&mut Record,result:Result<Value>,write_started:bool)->LogEvent {
     match result {
-        Ok(_)=>{row.status="joined".into();row.detail="接口已接受参与".into();},
-        Err(e) if e.is::<crate::api::JoinRejected>()=>{row.status="rejected".into();row.detail=e.to_string();},
-        Err(e)=>{row.status=if write_started {"uncertain"} else {"skipped"}.into();row.detail=e.to_string();}
+        Ok(_)=>{row.status="joined".into();row.detail="接口已接受参与".into();LogEvent::Join},
+        Err(e) if e.is::<crate::api::JoinRejected>()=>{row.status="rejected".into();row.detail=e.to_string();LogEvent::Always},
+        Err(e)=>{
+            row.detail=e.to_string();
+            if write_started {row.status="uncertain".into();LogEvent::Always}
+            else {row.status="skipped".into();skip_event(&e)}
+        }
     }
 }
+
+// 已经取得业务回执或开奖证据后，本地保存仍可能失败。单独标记这类错误，避免误报为尚未提交。
+#[derive(Debug)]
+struct ReceiptSaveFailed(String);
+impl std::fmt::Display for ReceiptSaveFailed {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        write!(f,"{}，本地账本保存失败，请核对平台记录",self.0)
+    }
+}
+fn log_refresh_error(view:&Shared,manual:bool,key:ResultKey,error:anyhow::Error) {
+    let ResultKey { room, id, .. } = key;
+    let mode=if manual {"手动"} else {"定时"};
+    if error.is::<ReceiptSaveFailed>() {log(view,format!("{mode}参与 {id} · {error:#}"));}
+    else {room_log(view,LogEvent::Always,room,"",format_args!("{mode}参与 {id} 已取消，未提交参与请求 · {error:#}"));}
+}
+// 连接代次按每次建连分配。即便配置未改、房间代次未变，重连前的关闭事件也不能移除新连接。
 fn socket_current<T>(active:&HashMap<u64,(u64,T)>,room:u64,generation:u64)->bool {
     active.get(&room).is_some_and(|(current,_)|*current==generation)
 }
 fn poll_interval(cfg:&Config,live:u64)->u64 {if live==1 {cfg.poll_seconds}else{cfg.offline_poll_seconds}}
-// 状态、轮询与连接准备使用独立并发额度，最终 HTTP 请求仍共享账号级限速。
+// 三类工作的并发额度分别计算。它们的 HTTP 请求和参与、补查共用监控队列，勋章另行排队。
 const ROOM_BATCH_SIZE:usize=50;
 const ROOM_STATUS_WORKERS:usize=2;
 const ROOM_POLL_WORKERS:usize=4;
 const SOCKET_CONNECT_WORKERS:usize=4;
-/// source 为配置号，id 为规范号；多个短号别名可共享同一个规范房间的轮询和连接。
-/// next、status_next 为抽奖和状态查询的 Unix 秒。连接重试按规范房间号单独计时。
+/// source 是配置中的房间号，id 在状态确认后是规范房间号。别名各查状态，共用规范房间的轮询和连接。
+/// next、red_next、status_next 分别是天选、红包、房间状态的下次查询时间，单位为本机 Unix 秒。
+/// 零表示立即到期，red_next 为最大值时暂停红包轮询。checked 为假时，live 的初始零值只作占位。
 #[derive(Clone,Debug)]
-struct Room {source:u64,generation:u64,id:u64,anchor:u64,name:String,title:String,live:u64,next:u64,red_next:u64,connected:bool,checked:bool,status_next:u64,urgent:bool,manual:bool,idle:bool,last_red:u64}
+struct Room {source:u64,generation:u64,id:u64,anchor:u64,name:String,title:String,live_time:Option<String>,live:u64,next:u64,red_next:u64,connected:bool,checked:bool,status_next:u64,anchor_hint:bool,red_hint:bool,manual:bool,idle:bool,last_red:u64,red_active:bool}
 impl Room {
-    fn new(source:u64)->Self {Self{source,generation:0,id:source,anchor:0,name:String::new(),title:String::new(),live:0,next:0,red_next:u64::MAX,connected:false,checked:false,status_next:0,urgent:false,manual:false,idle:false,last_red:0}}
-    fn wants_socket(&self)->bool {self.checked&&self.live==1&&!self.idle}
+    fn new(source:u64)->Self {Self{source,generation:0,id:source,anchor:0,name:String::new(),title:String::new(),live_time:None,live:0,next:0,red_next:u64::MAX,connected:false,checked:false,status_next:0,anchor_hint:false,red_hint:false,manual:false,idle:false,last_red:0,red_active:false}}
+    fn urgent(&self)->bool {self.anchor_hint||self.red_hint}
+    // 到期时间归零负责唤醒，提示标志负责保留优先级，防止在途查询完成时把新提示推迟一个周期。
+    fn hint(&mut self,red:bool,time:u64) {
+        if red {self.red_hint=true;self.red_next=0;self.last_red=time;}
+        else {self.anchor_hint=true;self.next=0;}
+    }
+    // 红包活跃只影响红包轮询和连接，不能代替真实的开播状态。
+    fn red_interval(&self,cfg:&Config)->u64 {
+        if self.live==1 {cfg.red_poll_seconds}
+        else if self.red_active {cfg.red_poll_seconds.min(cfg.offline_poll_seconds)}
+        else {cfg.offline_poll_seconds}
+    }
+    fn accepts_hint(&self,red:bool)->bool {self.checked&&(self.live==1||(red&&self.red_active))}
+    fn wants_socket(&self)->bool {self.accepts_hint(true)&&!self.idle}
     fn due(&self)->u64 {if self.live==1 {self.next.min(self.red_next)}else{self.red_next}}
     fn key(&self)->(u64,u64) {(self.source,self.generation)}
 }
@@ -260,6 +391,7 @@ fn sync_rooms(rooms:&mut Vec<Room>,cfg:&RuntimeState) {
     }
     rooms.sort_unstable_by_key(|room|room.source);
 }
+// 同一规范房间任一别名需要接收活动提示时保留共享连接。
 fn prune_sockets(active:&mut HashMap<u64,(u64,tokio::task::AbortHandle)>,rooms:&mut [Room]) {
     let obsolete=active.keys().copied().filter(|id|!rooms.iter().any(|room|room.id==*id&&room.wants_socket())).collect::<Vec<_>>();
     for id in obsolete {if let Some((_,handle))=active.remove(&id){handle.abort();}for room in rooms.iter_mut().filter(|room|room.id==id){room.connected=false;}}
@@ -272,13 +404,35 @@ fn sync_room_config(rooms:&mut Vec<Room>,cfg:&RuntimeState,fallback:&mut HashSet
     prune_sockets(active,rooms);
 }
 #[derive(Debug)]
-struct RoomInfo {id:u64,anchor:u64,name:String,title:Option<String>,live:u64}
+struct RoomInfo {id:u64,anchor:u64,name:String,title:Option<String>,live_time:Option<String>,live:u64}
+fn room_live_time(value:&Value)->Option<String> {
+    room_live_time_in(value,&jiff::tz::TimeZone::try_system().ok()?)
+}
+fn room_live_time_in(value:&Value,zone:&jiff::tz::TimeZone)->Option<String> {
+    // 批量接口的无偏移日期是中国标准时间；room_init 则返回 Unix 秒。
+    // 不用本机发现时刻补齐缺失值，也不允许零日期和非日期文本流入快照。
+    let stamp=if let Some(raw)=value.as_str() {
+        let raw=raw.trim();
+        if !raw.is_empty()&&raw.bytes().all(|byte|byte.is_ascii_digit()) {
+            jiff::Timestamp::from_second(raw.parse::<i64>().ok()?).ok()?
+        } else {
+            if raw.len()!=19 {return None;}
+            let date=jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S",raw).ok()?;
+            if date.year()<=0||date.strftime("%Y-%m-%d %H:%M:%S").to_string()!=raw {return None;}
+            jiff::tz::TimeZone::fixed(jiff::tz::Offset::from_seconds(8*3600).ok()?).to_timestamp(date).ok()?
+        }
+    } else {jiff::Timestamp::from_second(value.as_i64()?).ok()?};
+    if stamp.as_second()<=0 {return None;}
+    let local=zone.to_datetime(stamp);
+    if !(1..=9999).contains(&local.year()) {return None;}
+    Some(local.strftime("%Y-%m-%d %H:%M:%S").to_string())
+}
 /// 规范房间号、主播身份和直播状态必须同时有效，不能把未知状态当作未开播。
 fn room_info(value:&Value)->Result<RoomInfo> {
     let id=num(&value["room_id"]);let anchor=num(&value["uid"]);
     let live=value["live_status"].as_u64().or_else(||value["live_status"].as_str().and_then(|v|v.parse().ok()));
     ensure!(id>0&&anchor>0&&live.is_some_and(|v|v<=2),"房间身份或直播状态未知");
-    Ok(RoomInfo{id,anchor,name:text(&value["uname"]).chars().take(200).collect(),title:value["title"].as_str().map(|title|title.chars().take(500).collect()),live:live.unwrap()})
+    Ok(RoomInfo{id,anchor,name:text(&value["uname"]).chars().take(200).collect(),title:value["title"].as_str().map(|title|title.chars().take(500).collect()),live_time:room_live_time(&value["live_time"]),live:live.unwrap()})
 }
 /// 兼容按短号或规范号索引的批量响应，取出条目后仍验证它确实属于请求房间。
 fn batch_room_info(value:&Value,room:&Room)->Result<RoomInfo> {
@@ -289,27 +443,45 @@ fn batch_room_info(value:&Value,room:&Room)->Result<RoomInfo> {
     ensure!(info.id==room.source||info.id==room.id||num(&row["short_id"])==room.source,"批量响应房间不匹配");
     Ok(info)
 }
+// 开播通知要求同一房间、同一主播从非直播转为直播。首次查询已在直播时不补发通知。
 fn went_live(room:&Room,info:&RoomInfo)->bool {
     room.checked&&room.id==info.id&&room.anchor==info.anchor&&room.live!=1&&info.live==1
 }
+fn fill_saved_host(info:&mut RoomInfo,saved:Option<(u64,String)>) {
+    if let Some((id,name))=saved {
+        if info.id==id && info.name.trim().is_empty() {info.name=name;}
+    }
+}
 fn apply_room_info(room:&mut Room,info:RoomInfo,cfg:&Config,time:u64) {
+    // 首次确认、身份变化或直播状态切换时重新调度活动。普通状态刷新不会推迟已有的抽奖查询。
     if !room.checked||room.id!=info.id||room.live!=info.live||room.anchor!=info.anchor {
+        room.anchor_hint=false;room.red_hint=false;
+        // 同一房间下播时保留已确认有红包的连接，立即复查。换房或换主播时不能继承。
+        if !room.checked||room.id!=info.id||room.anchor!=info.anchor||!cfg.offline_red {room.red_active=false;}
         room.idle=false;room.last_red=time;
         room.next=0;
         room.red_next=if info.live==1||cfg.offline_red {0}else{u64::MAX};
     }
+    let identity_changed=room.id!=info.id || room.anchor!=info.anchor;
+    if identity_changed || info.live!=1 || room.live!=1 {room.live_time=None;}
+    if info.live==1 {
+        if let Some(live_time)=info.live_time {room.live_time=Some(live_time);}
+    }
+    if identity_changed {room.name.clear();room.title.clear();}
     room.id=info.id;room.anchor=info.anchor;room.live=info.live;room.checked=true;
-    if !info.name.is_empty(){room.name=info.name;}
+    if !info.name.trim().is_empty(){room.name=info.name;}
+    // 回退接口可能省略标题，此时沿用同一身份的旧标题。明确返回空字符串则清空。
     if let Some(title)=info.title {room.title=title;}
     room.status_next=time.saturating_add(if room.idle {cfg.idle_poll_seconds}else{poll_interval(cfg,room.live)});
 }
+// 先排除正在轮询的规范房间，再在已到期项中优先处理弹幕提示。非直播房间只看红包时间。
 fn next_poll(rooms:&[Room],busy:&HashSet<u64>,time:u64)->Option<usize> {
     rooms.iter().enumerate().filter(|(_,r)|r.checked&&r.due()<=time&&!busy.contains(&r.id))
-        .min_by_key(|(_,r)|(!r.urgent,r.due(),r.live!=1,r.source)).map(|(i,_)|i)
+        .min_by_key(|(_,r)|(!r.urgent(),r.due(),r.live!=1,r.source)).map(|(i,_)|i)
 }
 fn poll_started(rooms:&mut [Room],id:u64) {
     // 一次弹幕提示属于规范房间，同时消费所有短号别名的提示，避免重复轮询。
-    for room in rooms.iter_mut().filter(|r|r.id==id) {room.urgent=false;}
+    for room in rooms.iter_mut().filter(|r|r.id==id) {room.anchor_hint=false;room.red_hint=false;}
 }
 fn next_status(rooms:&[Room],busy:&HashSet<u64>,fallback:&HashSet<u64>,time:u64)->Option<(Vec<u64>,bool)> {
     let mut due:Vec<_>=rooms.iter().filter(|r|r.status_next<=time&&!busy.contains(&r.source)).collect();
@@ -319,7 +491,8 @@ fn next_status(rooms:&[Room],busy:&HashSet<u64>,fallback:&HashSet<u64>,time:u64)
     if fallback.contains(&first.source) {return Some((vec![first.source],false));}
     Some((due.into_iter().filter(|r|!fallback.contains(&r.source)).take(ROOM_BATCH_SIZE).map(|r|r.source).collect(),true))
 }
-/// 在发现时将相对时间换成绝对时间，防止队列等待无意中延长抽奖有效期。
+/// 用同一接收时刻换算本机开奖时间和发布时刻，分别用于截止检查和参与等待窗口。
+/// 移除相对时间和服务端时钟字段，避免出队时再次换算而延长活动有效期。
 fn freeze_lottery_time(value:&mut Value,time:u64) {
     let end=policy::end_at_at(value,time);
     let published=timing::published_at(value,time);
@@ -329,9 +502,11 @@ fn freeze_lottery_time(value:&mut Value,time:u64) {
         object.insert("_published".into(),json!(published));
     }
 }
-/// 发现消息保留来源代次；结果消息按已有账本身份处理，删除监控房间不删除历史结果。
+/// Lottery 携带接口发现的活动，Hint 只登记弹幕线索，两者都须核对来源代次。
+/// Result 按已有账本身份处理，移除监控房间后仍可核对原有记录。
 enum Work {Lottery{room:Room,kind:&'static str,value:Value},Hint{room:Room,kind:&'static str,value:Value},Result{room:u64,kind:String,value:Value}}
-// 保留待发送结果及排队位置。停止时不再等待容量，接收方会排空已接收的消息。
+// 获取队列容量时保留同一个等待对象，每隔 50 毫秒检查停止信号，避免反复回到队尾。
+// 返回 false 表示因停止而放弃入队，接收方意外关闭则报错。已入队结果另有收尾时间预算。
 async fn send_result(results:&mpsc::Sender<Work>,event:Work,stop:&AtomicBool)->Result<bool> {
     let reserve=results.reserve();
     tokio::pin!(reserve);
@@ -347,13 +522,30 @@ async fn send_result(results:&mpsc::Sender<Work>,event:Work,stop:&AtomicBool)->R
         }
     }
 }
+// 只发布界面关心的字段，未确认的直播状态用 None 表示。仅轮询时间改变时不更新视图版本，
+// 从而避免重复刷新界面或写入相同的房间资料。
 fn refresh_rooms(view:&Shared,rooms:&[Room]) {
     let mut v=view.lock().unwrap();
     let unchanged=v.rooms.len()==rooms.len()&&v.rooms.iter().zip(rooms).all(|(old,room)|
-        old.source==room.source&&old.id==room.id&&old.name==room.name&&old.title==room.title&&old.live==room.checked.then_some(room.live)&&old.connected==room.connected);
+        old.source==room.source&&old.id==room.id&&old.name==room.name&&old.title==room.title&&old.live_time==room.live_time&&old.live==room.checked.then_some(room.live)&&old.connected==room.connected);
     if unchanged {return;}
-    v.rooms=rooms.iter().map(|room|RoomSnapshot{source:room.source,id:room.id,name:room.name.clone(),title:room.title.clone(),live:room.checked.then_some(room.live),connected:room.connected}).collect();
+    v.rooms.resize_with(rooms.len(),RoomSnapshot::default);
+    for (snapshot,room) in v.rooms.iter_mut().zip(rooms) {
+        snapshot.source=room.source;
+        snapshot.id=room.id;
+        if snapshot.name!=room.name {snapshot.name.clone_from(&room.name);}
+        if snapshot.title!=room.title {snapshot.title.clone_from(&room.title);}
+        if snapshot.live_time!=room.live_time {snapshot.live_time.clone_from(&room.live_time);}
+        snapshot.live=room.checked.then_some(room.live);
+        snapshot.connected=room.connected;
+    }
+    v.rooms_revision+=1;
     v.revision+=1;
+}
+// 视图还会因开关播、断线和重连而刷新。持久化只比较已核实来源的规范号、名称和标题。
+fn changed_rooms(rooms:&[RoomSnapshot],saved:&HashMap<u64,RoomSnapshot>)->Vec<RoomSnapshot> {
+    rooms.iter().filter(|r|r.live.is_some() && saved.get(&r.source).is_none_or(|old|
+        old.id!=r.id || old.name!=r.name || old.title!=r.title)).cloned().collect()
 }
 async fn run(config:RuntimeConfig,api:Api,ledger:Ledger,stop:Arc<AtomicBool>,view:Shared,manual:mpsc::Receiver<ManualJoin>)->Result<()> {
     let nav=api.nav().await?;let uid=num(&nav["mid"]);
@@ -361,72 +553,143 @@ async fn run(config:RuntimeConfig,api:Api,ledger:Ledger,stop:Arc<AtomicBool>,vie
     api.check_uid(uid)?;
     {let mut v=view.lock().unwrap();v.account=text(&nav["uname"]).to_owned();v.running=true;v.revision+=1;}
     event_log(&view,LogEvent::Monitor,"账号已确认，启动房间监控");
+    for target in ledger.follow_reviews(uid)? {
+        log(&view,format!("上次关注 UID {target} 时未收到可靠回执，请手动核对。不会自动重发或取关"));
+    }
+    // 结果和发现分开限容。发现积压时，开奖证据仍有自己的入队空间。
     let (work_tx,work_rx)=mpsc::channel(64);
     let (result_tx,result_rx)=mpsc::channel(64);
     let worker_done=Arc::new(AtomicBool::new(false));
-    let monitor=monitor_rooms(&config,&api,uid,&stop,&view,work_tx,result_tx);
+    let monitor = {
+        let (cfg, client, flag, state) = (config.clone(), api.clone(), stop.clone(), view.clone());
+        async move { monitor_rooms(&cfg, &client, uid, &flag, &state, work_tx, result_tx).await }
+    };
     let worker=process_work(&config,&api,uid,ledger,&stop,&worker_done,&view,work_rx,result_rx,manual);
-    tokio::pin!(monitor,worker);
-    // 只读监控先失败时仍等待参与处理结束，不能丢弃已经开始提交的 POST 及其账本更新。
-    tokio::select! {
-        result=&mut monitor=>{worker_done.store(true,Ordering::Relaxed);let completion=worker.await;result?;completion?;},
-        result=&mut worker=>{result?;monitor.await?;},
-    }
-    Ok(())
+    supervise_monitor(monitor, worker, &worker_done).await
 }
-/// 单一消费者拥有账本并串行参与；结果队列优先，过期扫描与发现处理共用此消费循环。
+
+// 账本由 block_on 调用线程独占。只读调度交给运行时线程，避免同步写库阻塞房间轮询。
+async fn supervise_monitor(
+    monitor: impl std::future::Future<Output = Result<()>> + Send + 'static,
+    worker: impl std::future::Future<Output = Result<()>>,
+    worker_done: &AtomicBool,
+) -> Result<()> {
+    let mut task = tokio::spawn(monitor);
+    tokio::pin!(worker);
+    let (joined, saved) = tokio::select! {
+        result = &mut task => {
+            // 即使监控异常退出，已发出的提交也要等回执和账本写入完成。
+            worker_done.store(true, Ordering::Relaxed);
+            (result, worker.await)
+        }
+        result = &mut worker => {
+            if result.is_err() { task.abort(); }
+            (task.await, result)
+        }
+    };
+    let monitored = match joined {
+        Ok(result) => result,
+        // 消费端失败时上面会主动中止监控，不再把由此产生的取消包装成第二个故障。
+        Err(error) if error.is_cancelled() && saved.is_err() => Ok(()),
+        Err(error) => Err(error).context("房间监控任务异常退出"),
+    };
+    finish_monitor(monitored, saved)
+}
+fn finish_monitor(monitor:Result<()>,worker:Result<()>)->Result<()> {
+    match (monitor,worker) {
+        (Err(reason),Err(save))=>Err(save.context(format!("监控失败：{reason:#}；参与处理或收尾也失败"))),
+        (result,Ok(()))|(Ok(()),result)=>result,
+    }
+}
+/// 一个消费者串行处理账本读写和参与。多个分支同时就绪时，依次优先处理结果、定时工作、
+/// 手动请求和普通发现。选中的分支执行完再接收下一项，结果不会打断正在进行的提交。
 async fn process_work(config:&RuntimeConfig,api:&Api,uid:u64,mut ledger:Ledger,stop:&Arc<AtomicBool>,done:&Arc<AtomicBool>,view:&Shared,mut work:mpsc::Receiver<Work>,mut results:mpsc::Receiver<Work>,mut manual:mpsc::Receiver<ManualJoin>)->Result<()> {
     let mut last_expiry_scan=None;
     let mut maintenance=now()+3600;
     let mut rooms_due=0;
-    let mut cached_rooms=Vec::new();
+    let mut unfollow_due=0;
+    let mut saved_revision=None;
+    let mut saved_rooms=HashMap::<u64,RoomSnapshot>::new();
     let mut waiting=timing::Waiting::default();
-    let mut tick=tokio::time::interval(Duration::from_millis(200));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next_tick=tokio::time::Instant::now();
     while !stop.load(Ordering::Relaxed)&&!done.load(Ordering::Relaxed) {
-        if work.is_closed()&&results.is_closed(){break;}
+        if work.is_closed()&&results.is_closed()&&work.is_empty()&&results.is_empty(){break;}
         tokio::select! {
             biased;
             Some(event)=results.recv()=>if let Work::Result{room,kind,value}=event {apply_result(&mut ledger,uid,room,&kind,&value,view,config)?;},
-            _=tick.tick()=>{
+            _=tokio::time::sleep_until(next_tick)=>{
+                next_tick=tokio::time::Instant::now()+Duration::from_secs(1);
                 let time=now();if last_expiry_scan!=Some(time) {ledger.expire_results(time)?;last_expiry_scan=Some(time);}
                 if time>=maintenance {
                     let current=config.lock().unwrap().config.clone();
                     ledger.maintain(current.history_retention_days,current.db_log_retention_days)?;
                     maintenance=time+3600;
                 }
+                // 只在持有视图锁时复制变动的快照。保存失败不推进已保存版本，留待下一次检查。
                 if time>=rooms_due {
                     rooms_due=time+30;
-                    let rooms=view.lock().unwrap().rooms.clone();
-                    if rooms!=cached_rooms {
-                        match ledger.save_rooms(&rooms) {
-                            Ok(())=>cached_rooms=rooms,
+                    let snapshot={
+                        let state=view.lock().unwrap();
+                        (saved_revision!=Some(state.rooms_revision)).then(|| {
+                            if saved_rooms.len()>state.rooms.len().saturating_mul(2) {
+                                let sources=state.rooms.iter().map(|r|r.source).collect::<HashSet<_>>();
+                                saved_rooms.retain(|source,_|sources.contains(source));
+                            }
+                            let changed=changed_rooms(&state.rooms,&saved_rooms);
+                            (state.rooms_revision,changed)
+                        })
+                    };
+                    if let Some((revision,rooms))=snapshot {
+                        match if rooms.is_empty() {Ok(())} else {ledger.save_rooms(&rooms)} {
+                            Ok(())=>{
+                                saved_revision=Some(revision);
+                                for room in rooms {saved_rooms.insert(room.source,room);}
+                            },
                             Err(e)=>log(view,format!("保存房间资料失败：{e:#}")),
                         }
                     }
                 }
+                // 每轮最多重查一个到期计划。还有计划时缩短唤醒间隔，业务截止时间仍按 Unix 秒判断。
+                // 没有到期计划、没有待处理的发现和手动请求且未冷却时，才尝试处理一条自动取关。
                 let due=waiting.pop(&config.lock().unwrap(),time);
+                if !waiting.is_empty() {next_tick=tokio::time::Instant::now()+Duration::from_millis(200);}
                 if let Some(request)=due {
-                    let id=request.key.3;
-                    if let Err(e)=refresh_join(request,false,api,config,uid,&mut ledger,view,stop).await {log(view,format!("定时参与 {id} 已取消，{e}"));}
+                    let key=request.key;
+                    if let Err(e)=refresh_join(request,false,api,config,uid,&mut ledger,view,stop).await {log_refresh_error(view,false,key,e);}
+                } else if time>=unfollow_due && api.cooldown_seconds()==0 && work.is_empty() && manual.is_empty() {
+                    unfollow_due=time+5;
+                    auto_unfollow::process_one(api,config,uid,&ledger,view,time).await?;
                 }
             },
             Some(request)=manual.recv()=>{
-                let id=request.key.3;
-                waiting.cancel(request.key);
-                if let Err(e)=refresh_join(request,true,api,config,uid,&mut ledger,view,stop).await {log(view,format!("手动参与 {id} 已取消，{e}"));}
+                // 同一场次的手动请求取代内存中的等待计划，随后仍须检查账本防重状态。
+                let key=request.key;
+                waiting.cancel(key);
+                if let Err(e)=refresh_join(request,true,api,config,uid,&mut ledger,view,stop).await {log_refresh_error(view,true,key,e);}
             },
             Some(event)=work.recv()=>match event {
                 Work::Lottery{room,kind,value}=>{
-                    if waiting.defer(config,uid,&room,kind,&value,&mut ledger,view)? {continue;}
-                    if let Err(e)=handle_lottery(api,config,uid,&room,kind,value,&mut ledger,view,stop).await {log(view,format!("房间 {} 抽奖处理：{e:#}",room.id));}
+                    if !discovery_current(&config.lock().unwrap(),&room,kind) {continue;}
+                    let id=match result_identity(kind,room.id,&value) {
+                        Ok(Some(id))=>id,Ok(None)=>continue,
+                        Err(e)=>{room_log(view,LogEvent::Always,room.id,&room.name,format_args!("抽奖处理：{e:#}"));continue;}
+                    };
+                    // 单一消费者持有同键条目，等待计划、初次处理和首次落盘共用一次完整查账。
+                    let mut entry=ledger.entry(uid,room.id,kind,id)?;
+                    if waiting.defer(config,uid,&room,kind,id,&value,&mut entry,view)? {
+                        next_tick=next_tick.min(tokio::time::Instant::now()+Duration::from_millis(200));
+                        continue;
+                    }
+                    if let Err(e)=handle_entry(api,config,uid,&room,kind,id,value,&mut entry,view,stop).await {room_log(view,LogEvent::Always,room.id,&room.name,format_args!("抽奖处理：{e:#}"));}
                 },
-                Work::Hint{room,kind,value}=>if room_current(&config.lock().unwrap(),&room) {
+                // 只为首次出现的活动保存待核实记录。弹幕提示不覆盖已有状态，也不直接发起参与。
+                Work::Hint{room,kind,value}=>if discovery_current(&config.lock().unwrap(),&room,kind) {
                     if let Ok(Some(id))=result_identity(kind,room.id,&value) {
-                        if ledger.lookup(uid,room.id,kind,id)?.is_none() {
+                        let mut entry=ledger.entry(uid,room.id,kind,id)?;
+                        if entry.previous().is_none() {
                             let title=if kind=="anchor"{text(&value["award_name"])}else{"人气红包"};
                             let row=Record{uid,room:room.id,kind:kind.into(),id,title:title.chars().take(300).collect(),status:"found".into(),detail:"弹幕发现，等待接口核实".into(),end:policy::end_at(&value),updated:now(),info:crate::lottery_info::LotteryInfo::capture(kind,&room.name,&value)};
-                            ledger.put(row.clone())?;notify_discovery(&row,config,view);
+                            entry.put(row.clone())?;notify_discovery(&row,config,view);
                         }
                     }
                 },
@@ -434,7 +697,8 @@ async fn process_work(config:&RuntimeConfig,api:&Api,uid:u64,mut ledger:Ledger,s
             },
         }
     }
-    // 只收尾结果，不再处理发现或触发参与。关闭后最多处理一个队列，逐条检查时间预算。
+    // 正常退出循环后只处理已入队的结果。每取一条前检查两秒预算，不中断正在保存的那一条，
+    // 因此可能留有待补查结果，也无法用这个预算限制整个线程的退出耗时。
     results.close();
     let started=std::time::Instant::now();
     let mut drained=0;
@@ -451,73 +715,114 @@ async fn process_work(config:&RuntimeConfig,api:&Api,uid:u64,mut ledger:Ledger,s
 }
 async fn monitor_rooms(config:&RuntimeConfig,api:&Api,uid:u64,stop:&Arc<AtomicBool>,view:&Shared,work:mpsc::Sender<Work>,results:mpsc::Sender<Work>)->Result<()> {
     // 此调度器仅做读取和事件转发；所有参与写入及账本提交由 process_work 负责。
+    let mut last_cooldown=false;
     let (tx,mut rx)=mpsc::channel::<(u64,u64,SocketEvent)>(64);
     let mut retries=HashMap::<u64,SocketRetry>::new();
     let initial=config.lock().unwrap().clone();
     let mut sockets=JoinSet::new();
     let mut active=HashMap::<u64,(u64,tokio::task::AbortHandle)>::new();let mut generation=0u64;
     let mut rooms=Vec::new();sync_rooms(&mut rooms,&initial);
+    // 缓存只用于显示，不作为状态查询、抽奖或连接的房间身份。
+    let mut saved_hosts=view.lock().unwrap().rooms.iter().filter(|r|!r.name.trim().is_empty())
+        .map(|r|(r.source,(r.id,r.name.clone()))).collect::<HashMap<_,_>>();
+    for room in &mut rooms {
+        if let Some((_,name))=saved_hosts.get(&room.source) {room.name.clone_from(name);}
+    }
     let mut rooms_revision=initial.revision;
-    let mut statuses=JoinSet::<(u64,Vec<(u64,u64)>,bool,Result<Value>)>::new();let mut fallback=HashSet::new();
+    // 任务编号用于回收一次派发，来源代次用于判断返回值还属于哪些房间。批量任务可只剩部分来源有效。
+    // 任务集合接收完成结果，另存取消句柄，便于配置变化时按来源撤销仍在等待的读取。
+    let mut statuses=JoinSet::<(u64,Vec<(u64,u64)>,bool,std::time::Instant,Result<Value>)>::new();let mut fallback=HashSet::new();
     let mut status_tasks=HashMap::<u64,(Vec<(u64,u64)>,tokio::task::AbortHandle)>::new();
     let mut polls=JoinSet::<(u64,Room,PollOutcome)>::new();
     let mut idle_scan=None;
-    let mut poll_tasks=HashMap::<u64,(Room,tokio::task::AbortHandle)>::new();let mut result_jobs=JoinSet::<(Record,Result<Value>)>::new();let mut task_generation=0u64;
-    let mut intervals=timing::intervals(&initial);
+    let mut running=timing::RunningRooms::default();
+    let mut poll_tasks=HashMap::<u64,(Room,tokio::task::AbortHandle)>::new();let mut result_jobs=JoinSet::<(Record,Option<u64>,Result<Value>)>::new();let mut task_generation=0u64;
+    let mut previous_config=initial.config.clone();
     let mut result_schedule=ResultSchedule::default();let mut last_result_scan=None;
-    let mut history=JoinSet::<Result<()>>::new();let mut next_history=0;
-    let mut tick=tokio::time::interval(Duration::from_millis(100));
+    let mut history=JoinSet::<(Option<u64>,Result<()>)>::new();let mut next_history=0;
+    // 每秒扫描到期任务，错过的节拍不逐一补跑。网络完成、弹幕和配置通知也可以提前唤醒循环。
+    // 每轮先核对配置并回收已完成任务，再按空出的额度派发新工作。
+    let mut tick=tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     refresh_rooms(view,&rooms);
     while !stop.load(Ordering::Relaxed){
-        tick.tick().await;
+        let (mut status,mut poll,mut result_job,mut socket,mut event,mut history_job)=(None,None,None,None,None,None);
+        tokio::select! {
+            _=tick.tick()=>{},
+            _=initial.wake.notified()=>{},
+            item=rx.recv()=>event=item,
+            item=statuses.join_next(),if !statuses.is_empty()=>status=item,
+            item=polls.join_next(),if !polls.is_empty()=>poll=item,
+            item=result_jobs.join_next(),if !result_jobs.is_empty()=>result_job=item,
+            item=sockets.join_next(),if !sockets.is_empty()=>socket=item,
+            item=history.join_next(),if !history.is_empty()=>history_job=item,
+        }
+        if stop.load(Ordering::Relaxed) {break;}
         let cfg=config.lock().unwrap().clone();
         if rooms_revision!=cfg.revision {
             sync_room_config(&mut rooms,&cfg,&mut fallback,&mut active);rooms_revision=cfg.revision;
-            retries.retain(|id,_|rooms.iter().any(|r|r.checked&&r.live==1&&r.id==*id));
+            // 将旧配置一并交给调度函数，调整间隔时计入已经等待的时间，保留已到期的紧急查询。
+            let time=now();
+            for room in &mut rooms {timing::reschedule(room,&previous_config,&cfg,time);}
+            previous_config=cfg.config.clone();idle_scan=None;
+            if !cfg.idle_enabled {running=timing::RunningRooms::default();}
         }
-        // 过期的只读任务可取消；已发送的参与写入在 process_work 中运行，不在这里中止。
+        // 批量状态任务只要还有一个有效来源就继续，返回后再逐项检查代次。
+        // 单房间轮询还要匹配原规范房间号。参与写入在独立的消费循环中完成，不在这里取消。
         status_tasks.retain(|_,(keys,handle)|{let keep=keys.iter().any(|(source,generation)|cfg.room_generations.get(source)==Some(generation));if !keep{handle.abort();}keep});
         poll_tasks.retain(|_,(old,handle)|{let keep=rooms.iter().any(|room|room.key()==old.key()&&room.id==old.id);if !keep{handle.abort();}keep});
         result_schedule.update(&cfg);
-        if intervals!=timing::intervals(&cfg) {
-            for r in rooms.iter_mut().filter(|r|r.checked) {
-                if r.idle {r.idle=false;r.next=0;r.red_next=0;r.status_next=0;continue;}
-                r.status_next=now()+poll_interval(&cfg,r.live);
-                if !r.urgent {r.next=now()+cfg.poll_seconds;}
-                r.red_next=if r.live!=1&&!cfg.offline_red {u64::MAX}else{0};
-            }
-            intervals=timing::intervals(&cfg);idle_scan=None;
-        }
-        while let Some(done)=statuses.try_join_next() {
+        while let Some(done)=status.take().or_else(||statuses.try_join_next()) {
             match done {
-                Ok((token,keys,batch,response))=>{
+                Ok((token,keys,batch,received,response))=>{
                     if status_tasks.remove(&token).is_none(){continue;}
+                    // 在排队时进入冷却的任务没有发出请求，保留原到期时间。
+                    if response.as_ref().is_err_and(|e|e.is::<CooldownActive>()){continue;}
+                    // 整批请求出错时合并报告，并把仍有效的房间推迟 30 秒再查。
+                    // 仅当批量响应本身成功而具体条目不可用时，才将该房间切到单房间查询。
                     if batch&&response.is_err() {
-                        let mut current=false;
-                        for room in rooms.iter_mut().filter(|room|keys.contains(&room.key())) {if room_current(&config.lock().unwrap(),room){room.status_next=now()+30;current=true;}}
-                        if current {log(view,format!("批量房间状态查询失败，{}后重试：{:#}",crate::duration_format::format_seconds(30),response.unwrap_err()));}
+                        let mut current=Vec::new();
+                        for room in rooms.iter_mut().filter(|room|keys.contains(&room.key())) {
+                            if room_current(&config.lock().unwrap(),room) {room.status_next=now()+30;current.push(room);}
+                        }
+                        if !current.is_empty() {
+                            let detail=format!("批量房间状态查询失败，{}后重试：{:#}",crate::duration_format::format_seconds(30),response.unwrap_err());
+                            if let [room]=current.as_slice() {
+                                room_log(view,LogEvent::Always,room.id,&room.name,detail);
+                            } else {
+                                let names=current.iter().map(|r|r.name.trim()).filter(|n|!n.is_empty()).take(3).collect::<Vec<_>>();
+                                let prefix=if names.is_empty() {String::new()} else {format!("{} · ",names.join("、"))};
+                                log(view,format!("{prefix}共 {} 个直播间 · {detail}",current.len()));
+                            }
+                        }
                         continue;
                     }
                     for (source,generation) in keys {
-                        let Some(room)=rooms.iter_mut().find(|r|r.key()==(source,generation))else{continue;};
+                        // sync_rooms 始终按配置号排序，批量返回无需逐条线性扫描全部房间。
+                        let Ok(index)=rooms.binary_search_by_key(&source,|r|r.source) else {continue;};
+                        let room=&mut rooms[index];
+                        if room.generation!=generation {continue;}
                         if !room_current(&config.lock().unwrap(),room){continue;}
                         let info=match &response {Ok(v)=>if batch {batch_room_info(v,room)}else{room_info(v)},Err(e)=>Err(anyhow::anyhow!("{e:#}"))};
                         match info {
-                            Ok(info)=>{
+                            Ok(mut info)=>{
+                                // 先通过配置代次、短号和响应校验，再把本次实查结果交给勋章墙。
+                                if !publish_room_identity(config,room,&info) {continue;}
+                                api.record_room(info.id,info.anchor,info.live,received);
+                                fill_saved_host(&mut info,saved_hosts.remove(&source));
                                 let changed=!room.checked||room.live!=info.live||room.id!=info.id;
                                 let went_live=went_live(room,&info);
                                 apply_room_info(room,info,&cfg,now());fallback.remove(&source);
                                 if went_live&&cfg.live_notice_rooms.contains(&source) {
-                                    crate::notification::enqueue(&mut view.lock().unwrap(),&cfg,crate::notification::Kind::Live { source, room: room.id },"关注的直播间开播了",format!("{} · 房间 {} · {}",room.name,room.id,room.title));
+                                    crate::notification::enqueue_live(&mut view.lock().unwrap(), &cfg, source, room.id, room.anchor, &room.name, &room.title);
                                 }
                                 if changed {
                                     let status=match room.live {1=>"直播中",2=>"轮播中",_=>"未开播"};
-                                    event_log(view,LogEvent::RoomStatus,format!("房间 {} · {status}",room.id));
+                                    room_log(view,LogEvent::RoomStatus,room.id,&room.name,status);
                                 }
                             },
-                            Err(e) if batch=>{fallback.insert(source);room.status_next=0;log(view,format!("房间 {source} 批量状态查询失败，改用单房间查询：{e}"));},
-                            Err(e)=>{room.status_next=now()+30;log(view,format!("房间 {source} 状态查询：{e}"));},
+                            Err(e) if batch=>{fallback.insert(source);room.status_next=0;room_log(view,LogEvent::Always,source,&room.name,format_args!("批量状态查询失败，改用单房间查询：{e}"));},
+                            Err(e)=>{room.status_next=now()+30;room_log(view,LogEvent::Always,source,&room.name,format_args!("状态查询：{e}"));},
                         }
                     }
                 },
@@ -525,18 +830,19 @@ async fn monitor_rooms(config:&RuntimeConfig,api:&Api,uid:u64,stop:&Arc<AtomicBo
                 Err(e)=>return Err(e).context("房间状态任务异常"),
             }
         }
-        while let Some(done)=polls.try_join_next() {
+        while let Some(done)=poll.take().or_else(||polls.try_join_next()) {
             match done {
                 Ok((token,old,result))=>{
                     if poll_tasks.remove(&token).is_none()||!room_current(&config.lock().unwrap(),&old)||!rooms.iter().any(|room|room.key()==old.key()&&room.id==old.id){continue;}
                     let id=old.id;
                     let time=now();
+                    // 同一房间的别名共享一次轮询的调度结果，但不能把旧直播状态或旧主播的周期带给新场次。
                     for room in rooms.iter_mut().filter(|r|r.id==id&&r.live==old.live&&r.anchor==old.anchor) {
                         result.schedule(room,&cfg,time);
                     }
                     if !stop.load(Ordering::Relaxed) {
                         for (name,outcome) in [("天选",result.anchor),("红包",result.red)] {
-                            if let Some(Err(e))=outcome {log(view,format!("房间 {id} {name}查询：{e:#}"));}
+                            if let Some(Err(e))=outcome {room_log(view,LogEvent::Always,id,&old.name,format_args!("{name}查询：{e:#}"));}
                         }
                     }
                 },
@@ -544,25 +850,26 @@ async fn monitor_rooms(config:&RuntimeConfig,api:&Api,uid:u64,stop:&Arc<AtomicBo
                 Err(e)=>return Err(e).context("房间轮询任务异常"),
             }
         }
-        // 天选的房间查询可能已变成下一场，必须核对原抽奖 ID；红包兼容缺省 ID 的结果。
-        while let Some(done)=result_jobs.try_join_next() {
-            match done {
-                Ok((row,response))=>match response {
-                    Ok(mut value)=>{
-                        if row.kind=="anchor"&&matches!(result_identity("anchor",row.room,&value),Ok(Some(id)) if id!=row.id) {
-                            result_schedule.replaced.insert(result_key(&row));
-                            event_log(view,LogEvent::Ended,format!("天选 {} 已换场，等待中奖历史或推送核对",row.id));continue;
-                        }
-                        if let Err(e)=bind_result(&row,&mut value) {log(view,format!("开奖查询 {}：{e}，已忽略",row.id));continue;}
-                        if !send_result(&results,Work::Result{room:row.room,kind:row.kind,value},stop).await? {
-                            log(view,"监控已停止，1 条未入队开奖结果待补查");return Ok(());
-                        }
-                    },
-                    Err(e)=>if !stop.load(Ordering::Relaxed){log(view,format!("开奖查询 {}：{e}",row.id));},
+        // 天选按房间查询，确认换场后停止对旧场次的逐条补查。中奖历史和推送仍可修正旧记录。
+        // 红包按活动编号查询，响应省略编号时可以由原请求补齐，冲突或非法编号则丢弃。
+        while let Some(done)=result_job.take().or_else(||result_jobs.try_join_next()) {
+            let (row,sent_at,response)=done.context("开奖查询任务异常")?;
+            if let Some(sent_at)=sent_at {result_schedule.started(&row,sent_at,cfg.result_check_seconds);}
+            match response {
+                Ok(mut value)=>{
+                    if row.kind=="anchor"&&matches!(result_identity("anchor",row.room,&value),Ok(Some(id)) if id!=row.id) {
+                        result_schedule.replaced.insert(result_key(&row));
+                        room_log(view,LogEvent::Ended,row.room,&row.info.host,format_args!("天选 {} 已换场，等待中奖历史或推送核对",row.id));continue;
+                    }
+                    if let Err(e)=bind_result(&row,&mut value) {room_log(view,LogEvent::Always,row.room,&row.info.host,format_args!("开奖查询 {}：{e}，已忽略",row.id));continue;}
+                    if !send_result(&results,Work::Result{room:row.room,kind:row.kind,value},stop).await? {
+                        log(view,"监控已停止，1 条未入队开奖结果待补查");return Ok(());
+                    }
                 },
-                Err(e)=>return Err(e).context("开奖查询任务异常"),
+                Err(e)=>if !stop.load(Ordering::Relaxed)&&!e.is::<LocalCancellation>() {room_log(view,LogEvent::Always,row.room,&row.info.host,format_args!("开奖查询 {}：{e}",row.id));},
             }
         }
+        // 调低上限时按规范房间号排序，优先保留编号较小的现有连接，避免依赖哈希表遍历顺序。
         if active.len()>cfg.websocket_limit {
             let mut ids=active.keys().copied().collect::<Vec<_>>();ids.sort_unstable();
             for id in ids.into_iter().skip(cfg.websocket_limit) {
@@ -571,18 +878,18 @@ async fn monitor_rooms(config:&RuntimeConfig,api:&Api,uid:u64,stop:&Arc<AtomicBo
             }
         }
         // 正常结束与错误都排在该连接的最后一条业务消息之后，不能因任务先结束就丢弃队列尾部。
-        while let Ok((room,token,event))=rx.try_recv(){
+        while let Some((room,token,event))=event.take().or_else(||rx.try_recv().ok()){
             if !socket_current(&active,room,token)||!rooms.iter().any(|r|r.id==room&&room_current(&config.lock().unwrap(),r)) {continue;}
             let mut msg=match event {
                 SocketEvent::Open=>{
                     for r in rooms.iter_mut().filter(|r|r.id==room) {r.connected=true;}
-                    event_log(view,LogEvent::Room,format!("房间 {room} 连接已建立"));
+                    room_log(view,LogEvent::Room,room,"","连接已建立");
                     continue;
                 }
                 SocketEvent::Closed(retry,reason)=>{
                     active.remove(&room);
                     for r in rooms.iter_mut().filter(|r|r.id==room) {r.connected=false;}
-                    if !stop.load(Ordering::Relaxed)&&rooms.iter().any(|r|r.id==room&&r.checked&&r.live==1) {
+                    if !stop.load(Ordering::Relaxed)&&rooms.iter().any(|r|r.id==room&&r.wants_socket()) {
                         retry.report(view,room,reason);
                         retries.insert(room,retry);
                     }
@@ -599,70 +906,84 @@ async fn monitor_rooms(config:&RuntimeConfig,api:&Api,uid:u64,stop:&Arc<AtomicBo
                 }
             }
             else if cmd.contains("ANCHOR_LOT")||cmd.contains("RED_POCKET") {
-                if let Some(r)=rooms.iter().find(|r|r.id==room&&r.live==1) {
+                // 发现提示允许在队列忙时放弃。即使消息不足以建档，也会唤醒同一房间对应类别的轮询。
+                let red=cmd.contains("RED_POCKET");
+                if let Some(r)=rooms.iter().find(|r|r.id==room&&r.accepts_hint(red)) {
                     if let Some(hint)=socket_hint(r,cmd,&msg["data"]) {
-                        if work.try_send(hint).is_err(){log(view,format!("房间 {room} 发现队列繁忙，改由轮询核实"));}
+                        if work.try_send(hint).is_err(){room_log(view,LogEvent::Always,room,&r.name,"发现队列繁忙，改由轮询核实");}
                     }
                 }
-                for r in rooms.iter_mut().filter(|r|r.id==room&&r.live==1){
-                    if cmd.contains("RED_POCKET") {r.red_next=0;r.last_red=now();}else{r.next=0;}
-                    r.urgent=true;
-                }
+                let time=now();
+                for r in rooms.iter_mut().filter(|r|r.id==room&&r.accepts_hint(red)){r.hint(red,time);}
             }
         }
-        while let Some(result)=sockets.try_join_next(){
-            // 只有任务异常退出才没有 Closed 事件。按任务 ID 回收，不能误关同一房间的新连接。
+        while let Some(result)=socket.take().or_else(||sockets.try_join_next()){
+            // 主动取消时调度器已回收连接。其余异常退出可能没有关闭事件，按任务编号找回原连接，
+            // 避免误关同一房间的替代连接。正常完成则由队列中的 Closed 事件处理。
             if let Err(e)=result {
                 if e.is_cancelled(){continue;}
                 if let Some(id)=active.iter().find_map(|(&id,(_,h))|(h.id()==e.id()).then_some(id)) {
                     active.remove(&id);
                     for r in rooms.iter_mut().filter(|r|r.id==id) {r.connected=false;}
                     retries.insert(id,SocketRetry::default());
-                    log(view,format!("房间 {id} 连接任务异常，{}后重试：{e}",crate::duration_format::format_seconds(30)));
+                    room_log(view,LogEvent::Always,id,"",format_args!("连接任务异常，{}后重试：{e}",crate::duration_format::format_seconds(30)));
                 }
             }
         }
         let time=now();
+        // 按账号和账本版本缓存各房间的最晚活动结束时间。跨秒时只需重新判断是否仍有进行中的活动。
         if cfg.idle_enabled&&idle_scan!=Some(time) {
             idle_scan=Some(time);
-            let running=timing::running_rooms(&view.lock().unwrap().records,uid,time);
+            {
+                let state=view.lock().unwrap();
+                running.update(&state.records,uid,state.records_revision);
+            }
             for room in &mut rooms {
-                if timing::update_idle(room,&cfg,time,running.contains(&room.id)) {
+                if timing::update_idle(room,&cfg,time,running.active(room.id,time)) {
                     let label=if room.idle {"已闲置降频"}else{"已恢复正常检查"};
-                    event_log(view,LogEvent::RoomStatus,format!("房间 {} · {label}",room.id));
+                    room_log(view,LogEvent::RoomStatus,room.id,&room.name,label);
                 }
             }
         }
         prune_sockets(&mut active,&mut rooms);
         retries.retain(|id,_|rooms.iter().any(|r|r.wants_socket()&&r.id==*id));
-        // 认证后才识别出的别名共享已有规范房间连接的状态。
+        // 连接认证后才解析出的别名也要显示已连接。仅在准备中的连接虽占额度，还不能显示就绪。
         let connected=rooms.iter().filter(|room|room.connected&&active.contains_key(&room.id)).map(|room|room.id).collect::<HashSet<_>>();
         for room in &mut rooms {room.connected=connected.contains(&room.id);}
-        // 连接准备独立于抽奖和结果查询，也不等待该房间下一次轮询时刻。
-        let mut connecting=active.keys().filter(|id|!rooms.iter().any(|r|r.id==**id&&r.connected)).count();
+        // 只在进入和退出冷却时记录一次状态。冷却期间暂停新查询和新连接，已有连接仍可推送结果。
+        let cooling_down=api.cooldown_seconds()>0;
+        if cooling_down!=last_cooldown {
+            event_log(view,LogEvent::Monitor,if cooling_down {
+                "冷却中，暂停房间状态、天选、红包轮询和新连接，结束后自动恢复"
+            } else {
+                "冷却结束，恢复正常监控"
+            });
+            last_cooldown=cooling_down;
+        }
+        // active 包括认证前的连接，按规范房间去重。准备中的连接同时占用总额度和并发准备额度。
+        let mut connecting=active.len()-connected.len();
         for room in &rooms {
-            if active.len()>=cfg.websocket_limit||connecting>=SOCKET_CONNECT_WORKERS {break;}
+            if cooling_down||active.len()>=cfg.websocket_limit||connecting>=SOCKET_CONNECT_WORKERS {break;}
             if room.wants_socket()&&!active.contains_key(&room.id)&&retries.get(&room.id).is_none_or(SocketRetry::ready)&&room_current(&config.lock().unwrap(),room) {
                 let id=room.id;generation+=1;let token=generation;
                 let handle=sockets.spawn(room_socket::run(api.clone(),uid,id,token,tx.clone(),retries.remove(&id)));
                 active.insert(id,(token,handle));connecting+=1;
             }
         }
-        // 一批最多查询 50 间；只有条目缺失或无法解析的房间才回退到 room_init。
-        // 整个批量请求失败时先延后重试，不立即放大为逐房间请求。
+        // 状态查询按配置号占位，每批至多 50 间。代次已过期的同号请求不占用新房间的位置。
         let mut status_busy=status_tasks.values().flat_map(|(keys,_)|keys.iter().filter(|(source,generation)|cfg.room_generations.get(source)==Some(generation)).map(|key|key.0)).collect::<HashSet<_>>();
-        while statuses.len()<ROOM_STATUS_WORKERS {
+        while !cooling_down&&statuses.len()<ROOM_STATUS_WORKERS {
             if let Some((sources,batch))=next_status(&rooms,&status_busy,&fallback,now()) {
                 status_busy.extend(sources.iter().copied());let a=api.clone();
-                let keys=rooms.iter().filter(|room|sources.contains(&room.source)).map(Room::key).collect::<Vec<_>>();task_generation+=1;let token=task_generation;
+                let keys=sources.iter().map(|&source|(source,cfg.room_generations[&source])).collect::<Vec<_>>();task_generation+=1;let token=task_generation;
                 let job_keys=keys.clone();
                 let handle=statuses.spawn(async move {let response=if batch {a.room_base_info(&sources).await}
-                    else {a.get(LIVE,"/room/v1/Room/room_init",&[("id",sources[0].to_string())]).await};(token,job_keys,batch,response)});
+                    else {a.get(LIVE,"/room/v1/Room/room_init",&[("id",sources[0].to_string())]).await};(token,job_keys,batch,std::time::Instant::now(),response)});
                 status_tasks.insert(token,(keys,handle));
             }else{break;}
         }
         let mut poll_busy=poll_tasks.values().map(|(room,_)|room.id).collect::<HashSet<_>>();
-        while polls.len()<ROOM_POLL_WORKERS {
+        while !cooling_down&&polls.len()<ROOM_POLL_WORKERS {
             let Some(index)=next_poll(&rooms,&poll_busy,now())else{break;};
             let mut room=rooms[index].clone();poll_started(&mut rooms,room.id);poll_busy.insert(room.id);
             // 仅快照中的到期时间归零，标记本次实际查询的类别，避免另一种计时器被重置。
@@ -672,24 +993,33 @@ async fn monitor_rooms(config:&RuntimeConfig,api:&Api,uid:u64,stop:&Arc<AtomicBo
             poll_tasks.insert(token,(room,handle));
         }
         let time=now();
-        while let Some(done)=history.try_join_next(){
-            if let Err(e)=done.context("天选中奖记录查询任务异常")? {log(view,format!("天选中奖历史查询：{e}"));}
-            next_history=time+300;
+        while let Some(done)=history_job.take().or_else(||history.try_join_next()){
+            let (sent_at,response)=done.context("天选中奖记录查询任务异常")?;
+            if let Err(e)=response {if !e.is::<LocalCancellation>() {log(view,format!("天选中奖历史查询：{e}"));}}
+            if sent_at.is_some() {next_history=time+300;}
         }
-        // 补查只同时执行一条，优先最久未查的记录；基于账本而非当前监控房间列表。
-        if result_jobs.is_empty()&&last_result_scan!=Some(time) {
+        // 逐条补查和天选中奖历史各允许一个在途任务，两者可同时启动。前者只看账本，
+        // 后者还要能确认对应房间的主播。历史任务尝试过发送时，从回收任务起等 5 分钟再查。
+        // 无候选时至少等 5 秒再筛选。两条路径共用扫描入口，逐条补查仍在途时本轮都不派发。
+        if cfg.result_check_enabled&&!cooling_down&&result_jobs.is_empty()&&last_result_scan!=Some(time) {
             last_result_scan=Some(time);
-            let pending=result_schedule.next(&cfg,&view.lock().unwrap(),uid,time);
-            if cfg.result_check_enabled&&history.is_empty()&&time>=next_history&&api.cooldown_seconds()==0 {
-                let candidates=award_history::candidates(&view.lock().unwrap().records,&rooms,uid,time);
+            // 同一快照内复用待查下标，避免为中奖历史反复扫描未参与记录。
+            let (pending,candidates)={
+                let state=view.lock().unwrap();
+                let pending=result_schedule.next(&cfg,&state,uid,time);
+                let candidates=(history.is_empty()&&time>=next_history).then(||{
+                    let rows=result_schedule.pending.iter().map(|&i|&state.records[i]);
+                    award_history::candidates(rows,&rooms,uid,time)
+                });
+                (pending,candidates)
+            };
+            if let Some(candidates)=candidates {
                 if !candidates.is_empty() {
-                    history.spawn(award_history::recover(api.clone().for_result_check(),uid,candidates,results.clone(),config.clone()));
+                    history.spawn(award_history::recover(result_api(api,config),uid,candidates,results.clone()));
                 }else{next_history=time+5;}
             }
             if let Some(row)=pending {
-                result_schedule.started(&row,time,cfg.result_check_seconds);let a=api.before(row.result_deadline()).for_result_check();
-                result_jobs.spawn(async move {let response=if row.kind=="anchor" {a.anchor_check(row.room).await}
-                    else{a.get(LIVE,"/xlive/lottery-interface/v1/popularityRedPocket/RedPocketGetWinners",&[("lot_id",row.id.to_string()),("write_off_only","false".into())]).await};(row,response)});
+                result_jobs.spawn(query_result(result_api(api,config),row));
             }
         }
         refresh_rooms(&view,&rooms);
@@ -704,13 +1034,14 @@ async fn queue_lotteries(room:&Room,kind:&'static str,mut values:Vec<Value>,work
     for value in &mut values {freeze_lottery_time(value,received_at);}
     for value in values {
         let permit=work.reserve().await.context("抽奖处理队列已关闭")?;
-        if !room_current(&config.lock().unwrap(),room){return Ok(());}
+        // 队列满时可能跨过多次配置发布。拿到容量后再看一次来源代次，失效时连同余下条目一起放弃。
+        if !discovery_current(&config.lock().unwrap(),room,kind){return Ok(());}
         permit.send(Work::Lottery{room:room.clone(),kind,value});
     }
     Ok(())
 }
-/// 只读取房间响应顶层的本人资格。详情省略该字段时沿用同一轮列表的结果，
-/// 明确的否定或无法识别的值都不能被列表中的肯定覆盖。
+/// 只读取响应顶层的本人资格。字段缺失或为 null 时沿用本轮列表提供的值。
+/// 明确否定时返回 false，其他无法识别的值返回未知，都不能被列表中的肯定覆盖。
 fn viewer_fans(response: &Value, fallback: Option<bool>) -> Option<bool> {
     match &response["is_fansclub"] {
         Value::Null => fallback,
@@ -737,7 +1068,8 @@ fn check_red_room(value: &Value, room: u64) -> Result<()> {
     }
     Ok(())
 }
-// None 未到期，Ok(false) 成功但为空，Ok(true) 发现活动。两类错误独立退避。
+// 每类轮询单独上报。None 表示未执行或遇到共享冷却，沿用原计划。
+// 成功值只表示是否发现活动，仍须核验参与条件。实际查询失败时单独延长该类的等待时间。
 #[derive(Default)]
 struct PollOutcome {anchor:Option<Result<bool>>,red:Option<Result<bool>>}
 impl PollOutcome {
@@ -746,54 +1078,104 @@ impl PollOutcome {
             room.last_red=time;
             if room.idle {room.idle=false;room.status_next=0;}
         }
-        if room.urgent {return;}
+        // 在途期间的新提示只保留对应类别的立即查询，另一类仍须推进周期或错误退避。
+        // 从本轮完成时起计算，失败时至少等 30 秒，原有周期更长则沿用更长的间隔。
         let due=|interval:u64,failed:bool| {
             let interval=if room.idle {cfg.idle_poll_seconds} else {interval};
             time.saturating_add(interval.max(if failed {30}else{0}))
         };
-        if let Some(outcome)=&self.anchor {room.next=due(cfg.poll_seconds,outcome.is_err());}
-        if let Some(outcome)=&self.red {
-            room.red_next=if room.live==1 {due(cfg.red_poll_seconds,outcome.is_err())}
-                else if cfg.offline_red {due(cfg.offline_poll_seconds,outcome.is_err())}else{u64::MAX};
+        if let Some(outcome)=self.anchor.as_ref().filter(|_|!room.anchor_hint) {room.next=due(cfg.poll_seconds,outcome.is_err());}
+        if let Some(outcome)=self.red.as_ref().filter(|_|!room.red_hint) {
+            // 失败保留上一次确认的状态，避免网络波动导致频繁断连。新提示优先于在途结果。
+            if !cfg.offline_red {room.red_active=false;}
+            else if let Ok(found)=outcome {room.red_active=*found;}
+            room.red_next=if room.live==1||cfg.offline_red {due(room.red_interval(cfg),outcome.is_err())}else{u64::MAX};
         }
     }
 }
 async fn poll_room(api:&Api,r:&Room,work:&mpsc::Sender<Work>,config:&RuntimeConfig)->PollOutcome {
     let mut result=PollOutcome::default();
     if !room_current(&config.lock().unwrap(),r){return result;}
+    // 同一任务先查天选再查红包。仅过滤本地冷却拦截，真正触发冷却的那次错误仍需报告。
+    let attempted=|outcome: &Result<bool>| !outcome.as_ref().is_err_and(|e|e.is::<CooldownActive>());
     if r.live==1&&r.next==0 {
         result.anchor=Some(async {
             let value=api.anchor_check(r.id).await?;
             let found=num(&value["id"])>0;
             if found {queue_lotteries(r,"anchor",vec![value],work,config).await?;}
             Ok(found)
-        }.await);
+        }.await).filter(attempted);
     }
-    if r.red_next==0&&(r.live==1||config.lock().unwrap().offline_red)&&room_current(&config.lock().unwrap(),r) {
-        result.red=Some(poll_red(api,r,work,config).await);
+    if r.red_next==0&&api.cooldown_seconds()==0&&(r.checked||r.live==1)&&discovery_current(&config.lock().unwrap(),r,"red") {
+        result.red=Some(poll_red(api,r,work,config).await).filter(attempted);
     }
     result
 }
 async fn poll_red(api:&Api,r:&Room,work:&mpsc::Sender<Work>,config:&RuntimeConfig)->Result<bool> {
     let red=api.get(LIVE,"/xlive/lottery-interface/v1/popularityRedPocket/RedPocketActiveList",&[("room_id",r.id.to_string())]).await?;
-    if !room_current(&config.lock().unwrap(),r){return Ok(false);}
+    if !discovery_current(&config.lock().unwrap(),r,"red"){return Ok(false);}
     check_red_room(&red,r.id)?;
     let fans=viewer_fans(&red,None);
-    let mut list=red_rows(&red)?.iter().take(100).cloned().collect::<Vec<_>>();
+    let mut list=red_rows(red)?;
+    // 先限制单次发现的处理量，再去除相同条目。每项附带本轮本人资格，供匹配详情时使用。
+    list.truncate(100);
+    dedup_red_rows(&mut list,r.id);
     for v in &mut list {
         ensure!(v.is_object(),"红包列表结构未知");
         v["_fans"]=json!(fans);
     }
-    let found=!list.is_empty();
+    // 这里的布尔值只管唤醒和调频，截止时间未知仍可能有活动。过期、已开奖和跨房条目不计入。
+    // 整批仍会入队，消费端在查账前剔除身份冲突的条目，其余条目可能含有已参与或中奖证据。
+    let time=now();
+    let found=list.iter().any(|value| {
+        let end=policy::end_at_at(value,time);
+        matches!(result_identity("red",r.id,value),Ok(Some(_)))&&num(&value["lot_status"])!=2
+            &&(end==0||end>time)&&!lottery_result::has_winners("red",value)
+    });
     queue_lotteries(r,"red",list,work,config).await?;
     Ok(found)
 }
-// 定时与手动任务都重新核实房间和活动。只有手动操作允许跳过自动参与开关。
+// 每个有效编号只和上一次保留的同号条目比较。内容相同才折叠，状态变化和开奖证据按原顺序保留。
+// 无法确认身份的条目留给消费端处理，避免用零值把互不相关的条目合并。
+fn dedup_red_rows(rows:&mut Vec<Value>,room:u64) {
+    if rows.len()<2 {return;}
+    let mut seen=HashMap::with_capacity(rows.len());
+    let mut kept=0;
+    for i in 0..rows.len() {
+        if let Ok(Some(id))=result_identity("red",room,&rows[i]) {
+            if let Some(&prior)=seen.get(&id) {
+                if rows[prior]==rows[i] {continue;}
+            }
+            seen.insert(id,kept);
+        }
+        if kept!=i {rows.swap(kept,i);}
+        kept+=1;
+    }
+    rows.truncate(kept);
+}
+/// A popped or manually cancelled plan must disappear from the display before any network or
+/// ledger path runs. Keeping this as a scope guard covers every early `?`/`return` in refresh_join.
+struct PlannedTimeGuard(ResultKey);
+impl PlannedTimeGuard {
+    fn clear(key: ResultKey) -> Self {
+        crate::record::set_planned_time(key, None);
+        Self(key)
+    }
+}
+impl Drop for PlannedTimeGuard {
+    fn drop(&mut self) {
+        crate::record::set_planned_time(self.0, None);
+    }
+}
+// 按账本键和原开奖时间确认请求仍有效，再重新核对房间和活动。
+// 手动请求可以跳过自动参与开关和直播状态限制，仍须通过时间、关键词、费用和资格检查。
 async fn refresh_join(req:ManualJoin,manual:bool,api:&Api,cfg:&RuntimeConfig,uid:u64,ledger:&mut Ledger,view:&Shared,stop:&Arc<AtomicBool>)->Result<()> {
-    let (owner,room_id,red,id)=req.key;
+    let _planned_time = PlannedTimeGuard::clear(req.key);
+    let ResultKey { uid: owner, room: room_id, red, id } = req.key;
     ensure!(owner==uid,"记录不属于当前账号");
-    let kind=if red {"red"}else{"anchor"};
-    let row=ledger.lookup(uid,room_id,kind,id)?.context("活动记录已移除")?;
+    let kind=req.key.kind();
+    let mut entry=ledger.entry(uid,room_id,kind,id)?;
+    let row=entry.previous().context("活动记录已移除")?;
     ensure!(matches!(row.status.as_str(),"found"|"skipped")&&row.end==req.end&&row.end>now(),"活动已变化、已提交或已结束");
     let mut room=Room::new(req.source);room.generation=req.generation;
     {let current=cfg.lock().unwrap();
@@ -803,58 +1185,75 @@ async fn refresh_join(req:ManualJoin,manual:bool,api:&Api,cfg:&RuntimeConfig,uid
     let api=api.before(req.end);
     let status=api.get(LIVE,"/room/v1/Room/room_init",&[("id",req.source.to_string())]).await?;
     let info=room_info(&status)?;
-    ensure!(info.id==room_id,"房间身份已变化");
+    ensure!(publish_room_identity(cfg,&mut room,&info)&&room.generation==req.generation&&info.id==room_id,"房间身份已变化");
+    api.record_room(info.id,info.anchor,info.live,std::time::Instant::now());
     ensure!(manual||info.live==1||(red&&cfg.lock().unwrap().offline_red),"房间已下播");
-    room.name=row.info.host.clone();room.manual=manual;
+    room.manual=manual;
     apply_room_info(&mut room,info,&cfg.lock().unwrap(),now());
+    if room.name.is_empty() {room.name.clone_from(&row.info.host);}
     let value=if red {
-        let list=api.get(LIVE,"/xlive/lottery-interface/v1/popularityRedPocket/RedPocketActiveList",&[("room_id",room_id.to_string())]).await?;
-        check_red_room(&list,room_id)?;
-        let (mut item,fans)=red_detail(&list,id,None)?;item["_fans"]=json!(fans);item
+        active_red(&api,room_id,id).await?
     }else{api.anchor_check(room_id).await?};
     ensure!(result_identity(kind,room_id,&value)?==Some(id),"已换场或活动不存在");
-    handle_lottery(&api,cfg,uid,&room,kind,value,ledger,view,stop).await
+    handle_entry(&api,cfg,uid,&room,kind,id,value,&mut entry,view,stop).await
 }
-async fn handle_lottery(api:&Api,cfg:&RuntimeConfig,uid:u64,r:&Room,kind:&str,mut v:Value,ledger:&mut Ledger,view:&Shared,stop:&Arc<AtomicBool>)->Result<()> {
-    // 先丢弃旧房间代次，再检查防重；已提交或结果未知的记录不因重新发现而再次参与。
+#[cfg(test)]
+async fn handle_lottery(api:&Api,cfg:&RuntimeConfig,uid:u64,r:&Room,kind:&str,v:Value,ledger:&mut Ledger,view:&Shared,stop:&Arc<AtomicBool>)->Result<()> {
     if !room_current(&cfg.lock().unwrap(),r){return Ok(());}
-    let id=lottery_id(kind,&v)?;
-    if id==0||stop.load(Ordering::Relaxed){return Ok(());}
-    if kind=="red" {check_red_room(&v,r.id)?;}
-    ensure!(result_identity(kind,r.id,&v)?==Some(id),"抽奖身份不匹配");
-    if ledger.lookup(uid,r.id,kind,id)?.is_some_and(|row|submitted(&row.status)){
+    let Some(id)=result_identity(kind,r.id,&v)? else {return Ok(());};
+    let mut entry=ledger.entry(uid,r.id,kind,id)?;
+    handle_entry(api,cfg,uid,r,kind,id,v,&mut entry,view,stop).await
+}
+/// 轮询、定时参与和手动参与在此汇合。先处理既有提交与开奖证据，再决定是否需要新增关注或参与。
+/// 持有同一账本条目直到本轮处理结束，避免其他来源的消息在查账和保存之间改变防重状态。
+async fn handle_entry(api:&Api,cfg:&RuntimeConfig,uid:u64,r:&Room,kind:&str,id:u64,mut v:Value,ledger:&mut LedgerEntry<'_>,view:&Shared,stop:&Arc<AtomicBool>)->Result<()> {
+    // 先丢弃旧房间代次，再检查防重；已提交或结果未知的记录不因重新发现而再次参与。
+    if !room_current(&cfg.lock().unwrap(),r)||stop.load(Ordering::Relaxed){return Ok(());}
+    if let Some(old)=ledger.previous().filter(|row|submitted(&row.status)){
+        let missing_end=old.end==0 && (old.status=="joined" || (old.status=="result_unknown" && (old.info.joined_before_expiry||server_joined(kind,&v))));
+        if old.awaiting_result() || missing_end || (old.status=="rejected" && server_joined(kind,&v)) {
+            extend_follow(ledger,r,kind,&v,old.end.max(policy::end_at(&v)),view,id);
+        }
         // 已参与的红包即使还没有名单，列表也可能首次提供类型。
-        if kind=="red"||lottery_result::has_winners(kind,&v)||server_joined(kind,&v) {apply_result(ledger,uid,r.id,kind,&v,view,cfg)?;}
+        if missing_end||kind=="red"||lottery_result::has_winners(kind,&v)||server_joined(kind,&v) {apply_entry_result(ledger,&v,view,cfg)?;}
         return Ok(());
     }
+    let previous=ledger.previous().cloned();
     let mut info=crate::lottery_info::LotteryInfo::capture(kind,&r.name,&v);
     let mut awards=if kind=="red" {crate::lottery_info::filter_awards(&v)} else {String::new()};
     let list_end=policy::end_at(&v);
     let ended=num(&v["lot_status"])==2 || (list_end>0 && list_end<=now());
-    let mut detail_verified=false;
+    let mut red_verified=false;
     if kind=="red"&&!ended&&num(&v["user_status"])!=1&&!lottery_result::has_winners(kind,&v)&&(r.manual||cfg.lock().unwrap().auto_red) {
-        // 仅本人资格允许从本次列表补齐，费用和参与限制仍须查验对应红包的详情。
-        let list_fans=v["_fans"].as_bool();
+        // 只为可能参与的活动查询详情。空详情与返回其他场次、请求失败分开处理。
         let response=api.get(LIVE,"/xlive/lottery-interface/v1/popularityRedPocket/RedPocketGetInfo",&[("room_id",r.id.to_string()),("lot_id",id.to_string())]).await;
         if !room_current(&cfg.lock().unwrap(),r){return Ok(());}
         if stop.load(Ordering::Relaxed){return Ok(());}
         if let Ok(detail)=&response {check_red_room(detail,r.id)?;}
-        let (mut fresh,fans)=match response.and_then(|detail| red_detail(&detail,id,list_fans)) {
+        let verified=match response {
+            Ok(detail) if empty_red_detail(&detail) && crate::lottery_info::captain_pool(&v).is_some() => {
+                refresh_captain(api,r.id,id,&v).await.context("舰长红包详情为空，活动列表复核失败")
+            }
+            other=>other.and_then(|detail| red_detail(detail,id,v["_fans"].as_bool())),
+        };
+        if !room_current(&cfg.lock().unwrap(),r)||stop.load(Ordering::Relaxed){return Ok(());}
+        let (mut fresh,fans)=match verified {
             Ok(data)=>data,
             Err(e)=>{
-                let prior=ledger.lookup(uid,r.id,kind,id)?;
-                if let Some(old)=&prior { info.fill_missing(&old.info); }
-                let end=prior.as_ref().map(|o|o.end).filter(|t|*t>0).unwrap_or(list_end);
+                // 尚未提交参与，保留可用的展示资料和跳过原因，下轮重新发现时仍有机会核实。
+                if let Some(old)=&previous { info.fill_missing(&old.info); }
+                let end=previous.as_ref().map(|o|o.end).filter(|t|*t>0).unwrap_or(list_end);
                 let row=Record{uid,room:r.id,kind:kind.into(),id,title:"人气红包".into(),status:"found".into(),detail:String::new(),end,updated:now(),info};
-                if prior.is_none(){notify_discovery(&row,cfg,view);}
-                return skip_row(ledger,view,row,prior.as_ref(),format!("红包详情未确认，未提交，下次发现时复查：{e}"));
+                if previous.is_none(){notify_discovery(&row,cfg,view);}
+                return skip_row(ledger,view,row,previous.as_ref(),e.context("红包详情未确认，未提交，下次发现时复查"));
             }
         };
+        // 详情完全省略时间字段时才沿用已换算的列表截止时间，复用时清除服务端时钟影响。
         if !has_time(&fresh)&&list_end>0 {fresh["end_time"]=json!(list_end);fresh["current_time"]=json!(0);fresh["current_timestamp"]=json!(0);}
         v=fresh;
         check_red_room(&v,r.id)?;
         ensure!(result_identity(kind,r.id,&v)?==Some(id),"红包详情身份不匹配");
-        detail_verified=true;
+        red_verified=true;
         // 同场次详情优先，稀疏详情沿用本轮列表，不能依赖历史中的展示摘要。
         let detail_awards=crate::lottery_info::filter_awards(&v);
         if !detail_awards.is_empty(){awards=detail_awards;}
@@ -865,12 +1264,14 @@ async fn handle_lottery(api:&Api,cfg:&RuntimeConfig,uid:u64,r:&Room,kind:&str,mu
     }
     let title=if kind=="anchor"{text(&v["award_name"])}else{"人气红包"};
     let mut row=Record{uid,room:r.id,kind:kind.into(),id,title:title.chars().take(300).collect(),status:"found".into(),detail:String::new(),end:policy::end_at(&v),updated:now(),info};
-    let previous=ledger.lookup(uid,r.id,kind,id)?;
+    // 先固定本轮筛选条件。历史信息只补充展示，不能改变发送前复核使用的关键词。
+    let mut filter_title=if kind=="red" {red_filter_title(row.display_title(),&awards)} else {title.to_owned()};
     if let Some(previous)=&previous{row.info.fill_missing(&previous.info);}
-    // 已知的开奖时间沿用原记录，不能通过后续响应将补查期限一再向后推迟。
+    // 有效的列表时间和历史时间只可缩短新截止时间。新时间未知时，仅服务端确认已参与的记录
+    // 可恢复原有截止时间，避免拿旧时间为未提交的活动放行。
+    let follow_end=row.end.max(list_end).max(previous.as_ref().map_or(0,|old|old.end));
     if list_end>0 {row.end=row.end.min(list_end);}
     if let Some(previous)=&previous{if previous.end>0&&(row.end>0||server_joined(kind,&v)){row.end=if row.end==0 {previous.end} else {row.end.min(previous.end)};}}
-    let filter_title=if kind=="red" {format!("人气红包 {} {awards}",row.display_title())} else {title.to_owned()};
     let title=filter_title.as_str();
     let joined=server_joined(kind,&v);
     let has_winners=lottery_result::has_winners(kind,&v);
@@ -878,16 +1279,17 @@ async fn handle_lottery(api:&Api,cfg:&RuntimeConfig,uid:u64,r:&Room,kind:&str,mu
         ensure!(result_identity(kind,r.id,&v)?==Some(id),"抽奖身份不匹配");
     }
     if joined {
+        // 恢复已参与记录时可延长同一目标的既有取关任务。没有本程序新增关注的时间就不能新建任务。
+        extend_follow(ledger,r,kind,&v,follow_end,view,id);
         row.status="joined".into();row.detail="服务端确认已参与，恢复结果跟踪".into();
     }
     if has_winners {
-        if let Some(change)=lottery_result::apply(&mut row,&v) {
+        if let Some(change)=apply_draw(&mut row,&v,view) {
             return commit_result(ledger,row,change,view,cfg);
         }
     }
     if joined {
-        event_log(view,LogEvent::Join,format!("抽奖 {id} · {}",row.detail));
-        ledger.put(row)?;return Ok(());
+        return commit_joined(ledger,row,view);
     }
     if previous.is_none()&&!ended&&!has_winners {notify_discovery(&row,cfg,view);}
     if ended||has_winners||row.end<=now()||num(&v["lot_status"])==2{
@@ -897,83 +1299,142 @@ async fn handle_lottery(api:&Api,cfg:&RuntimeConfig,uid:u64,r:&Room,kind:&str,mu
             if !old.info.requirement.is_empty() {row.info.requirement.clone_from(&old.info.requirement);}
             if !old.detail.is_empty() {row.detail.clone_from(&old.detail);}
         }
-        if changed_skip(previous.as_ref(),&row) {event_log(view,LogEvent::Ended,format!("抽奖 {id} · {}",row.detail));}
+        if changed_skip(previous.as_ref(),&row) {room_log(view,LogEvent::Ended,row.room,&row.info.host,format_args!("抽奖 {id} · {}",row.detail));}
         ledger.put(row)?;return Ok(());
     }
     if let Err(e)=write_guard(cfg,r,kind,title,row.end,false,&v) {return skip_row(ledger,view,row,previous.as_ref(),e);}
-    if kind=="red"&&!detail_verified {return skip_row(ledger,view,row,previous.as_ref(),"等待下一轮核实红包详情");}
+    // 开关可能在列表读取后才启用。必须等本场核实完成才能继续。
+    if kind=="red"&&!red_verified {return skip_row(ledger,view,row,previous.as_ref(),anyhow::anyhow!("等待下一轮核实红包详情"));}
     let api=api.before(row.end);
     let check=if kind=="anchor"{policy::anchor_free(&v)}else{policy::red_free(&v,v["_fans"]==true)};
-    let needs_follow=match check{Ok(f)=>f,Err(e)=>{return skip_row_event(ledger,view,row,previous.as_ref(),e.to_string(),policy_event(e));}};
+    let needs_follow=match check{Ok(f)=>f,Err(e)=>{return skip_row(ledger,view,row,previous.as_ref(),e.into());}};
     let mut followed_now=false;
+    let mut checked_target=None;
     if needs_follow{
         // 红包可能要求关注主播，也可能要求关注发包人，先确定目标再查关注关系。
-        let follows_anchor=kind=="anchor"||[3,5].contains(&num(&v["rp_type"]))||v["need_follow"]==true||num(&v["need_follow"])==1;
+        let follows_anchor=kind=="anchor"||requires_anchor(&v);
         let target=match if follows_anchor{Ok(r.anchor)}else{sender_id(&v)} {
             Ok(n) if n>0&&n!=uid=>n,
-            _=>return skip_row(ledger,view,row,previous.as_ref(),"关注目标缺失、冲突或为本人"),
+            _=>return skip_row(ledger,view,row,previous.as_ref(),anyhow::anyhow!("关注目标缺失、冲突或为本人")),
         };
+        checked_target=Some(target);
         let relation=api.get(MAIN,"/x/relation",&[("fid",target.to_string())]).await;
         let already=match relation.and_then(|data| relation_status(&data,target)) {
             Ok(flag)=>flag,Err(e)=>return skip_row(ledger,view,row,previous.as_ref(),e),
         };
-        if !already {
+        if already {
+            ledger.track_follow(target,follow_end,None).with_context(||format!("延长 UID {target} 取关期限失败，已暂停自动取关，请手动核对"))?;
+        } else {
+            // 已有未确认回执时，自动轮询不能重复关注。只有用户主动参与且已查明没有关注时才允许新尝试。
+            let reviewing=ledger.needs_review(target)?;
+            if reviewing {
+                if !r.manual {return skip_row(ledger,view,row,previous.as_ref(),anyhow::anyhow!("关注 UID {target} 的回执未确认，请核对后手动参与"));}
+            }
+            // 已确认旧关注不存在，不能让上一次的任务误删新关注。
+            ledger.forget_follow(target)?;
             if let Err(e)=write_guard(cfg,r,kind,title,row.end,true,&v) {return skip_row(ledger,view,row,previous.as_ref(),e);}
-            if stop.load(Ordering::Relaxed){return skip_row(ledger,view,row,previous.as_ref(),"监控已暂停");}
+            if stop.load(Ordering::Relaxed){return skip_row(ledger,view,row,previous.as_ref(),LocalCancellation("监控已暂停").into());}
             let follow_api=guarded_api(&api,cfg,r,kind,title,row.end,true,&v);
+            let (follow_api,created)=auto_unfollow::observe_send(&follow_api,cfg);
+            let started=Arc::new(AtomicBool::new(false));
+            let follow_api=follow_api.with_write_started(started.clone());
+            // 预登记失败时不得发送。手动重试沿用原核对项，未发送或被拒时也不能替旧请求结案。
+            if !reviewing {ledger.review_follow(target,now()).with_context(||format!("无法保存 UID {target} 关注核对项，未发送关注请求"))?;}
             let followed=if kind=="red"&&!follows_anchor {
                 follow_api.post(LIVE,"/xlive/lottery-interface/v1/popularityRedPocket/FollowSender",&[("uid",uid.to_string()),("target_uid",target.to_string()),("room_id",r.id.to_string()),("spm_id","444.8.tab.envelopes_follow".into()),("jump_from","".into()),("session_id","".into())]).await
             }else{follow_api.post(MAIN,"/x/relation/modify",&[("fid",target.to_string()),("act","1".into()),("re_src","11".into())]).await};
-            if let Err(e)=followed {return skip_row(ledger,view,row,previous.as_ref(),e);}
-            event_log(view,LogEvent::Follow,format!("房间 {} 的抽奖已完成关注",r.id));
+            if let Err(e)=followed {
+                if started.load(Ordering::Relaxed) && !e.is::<crate::api::FollowRejected>() {
+                    return skip_row(ledger,view,row,previous.as_ref(),e.context(format!("关注 UID {target} 回执未知，请手动核对，不自动重发或取关")));
+                }
+                if !reviewing {ledger.resolve_follow(target)?;}
+                return skip_row(ledger,view,row,previous.as_ref(),e);
+            }
+            // 收到关注成功回执后，若发送时启用了自动取关，就在复核前登记。后续取消参与也会保留该任务。
+            let created=created.load(Ordering::Relaxed);
+            ledger.confirm_follow(target,follow_end,created).with_context(||ReceiptSaveFailed(format!("已关注 UID {target}，无法完成关注登记，请手动核对")))?;
+            room_log(view,LogEvent::Follow,r.id,&r.name,format_args!("抽奖 {id} 已完成关注 UID {target}{}",if created>0 {"，已登记结束后取关"}else{""}));
             followed_now=true;
         }
     }
-    if stop.load(Ordering::Relaxed){return skip_row(ledger,view,row,previous.as_ref(),"监控已暂停");}
+    if stop.load(Ordering::Relaxed){return skip_row(ledger,view,row,previous.as_ref(),LocalCancellation("监控已暂停").into());}
     if needs_follow {
+        // 查关系和新增关注都可能耗时。即使原本就已关注，也要重新核对场次与条件，
+        // 若期间已经参与或开奖，则按最新证据更新账本并结束本轮。
         let fresh=match recheck_after_relation(&api,r.id,kind,id,&v).await {
             Ok(value)=>value,
-            Err(e)=>return skip_row(ledger,view,row,previous.as_ref(),format!("参与前复核失败：{e}")),
+            Err(e)=>return skip_row(ledger,view,row,previous.as_ref(),e.context("参与前复核失败")),
         };
         if !room_current(&cfg.lock().unwrap(),r){return Ok(());}
-        if server_joined(kind,&fresh) {
-            row.status="joined".into();row.detail="服务端确认已参与".into();return ledger.put(row);
-        }
         let end=policy::end_at(&fresh);
+        // 参与取较早期限，取关等到较晚期限。复核提前返回中奖或已参与时也要核对目标并续期。
+        if end>follow_end && follow_target(r,kind,&fresh).is_ok_and(|target|target==checked_target) {
+            extend_follow(ledger,r,kind,&fresh,end,view,id);
+        }
         if end>0 {row.end=row.end.min(end);}
+        let joined=server_joined(kind,&fresh);
+        if joined||lottery_result::has_winners(kind,&fresh) {
+            if joined {row.status="joined".into();row.detail="服务端确认已参与".into();}
+            if let Some(change)=apply_draw(&mut row,&fresh,view) {
+                return commit_result(ledger,row,change,view,cfg);
+            }
+            if joined {return commit_joined(ledger,row,view);}
+            return skip_row(ledger,view,row,previous.as_ref(),LocalCancellation("活动已结束").into());
+        }
+        if kind=="red" {
+            filter_title=match rechecked_red_title(&mut row,&fresh,&awards) {
+                Ok(title)=>title,
+                Err(e)=>return skip_row(ledger,view,row,previous.as_ref(),e),
+            };
+        }
         v=fresh;
     }
-    if now()>=row.end{return skip_row(ledger,view,row,previous.as_ref(),"抽奖已结束，取消请求");}
+    let title=filter_title.as_str();
+    if now()>=row.end{return skip_row(ledger,view,row,previous.as_ref(),LocalCancellation("抽奖已结束，取消请求").into());}
     if let Err(e)=write_guard(cfg,r,kind,title,row.end,false,&v) {return skip_row(ledger,view,row,previous.as_ref(),e);}
-    // 开始参与前先持久化不确定状态；崩溃后账本仍能阻止保留记录被自动重提。
+    // 先持久化 uncertain，再尝试参与。首次保存失败就不会发送，崩溃或回执保存失败时，
+    // 留下的这条记录也能阻止自动重提。只在明确没有开始发送时才可改回 skipped。
     row.status="uncertain".into();row.detail="请求可能已发送，等待确认".into();ledger.put(row.clone())?;
     let write_started=Arc::new(AtomicBool::new(false));
     let api=guarded_api(&api.before(row.end),cfg,r,kind,title,row.end,kind=="anchor"&&followed_now,&v).with_write_started(write_started.clone());
     let result=if kind=="anchor"{api.join_anchor(r.id,id,followed_now).await}
     else{api.join_red(uid,r.anchor,r.id,id).await};
-    finish_join(&mut row,result,write_started.load(Ordering::Relaxed));
-    if row.status=="skipped" {let reason=row.detail.clone();return skip_row(ledger,view,row,previous.as_ref(),reason);}
-    let event=if row.status=="joined" {LogEvent::Join}else{LogEvent::Always};
+    let event=finish_join(&mut row,result,write_started.load(Ordering::Relaxed));
+    if row.status=="skipped" {let reason=std::mem::take(&mut row.detail);return skip_row_event(ledger,view,row,previous.as_ref(),reason,event);}
     let key=crate::notification::RecordId::new(&row);
     let (notice,label)=match row.status.as_str(){
         "joined"=>(crate::notification::Kind::Joined(key),"参与成功"),
         "rejected"=>(crate::notification::Kind::Failed(key),"参与被拒绝"),
         _=>(crate::notification::Kind::Failed(key),"参与待确认"),
     };
-    let message=format!("房间 {} · {} · {}",row.room,row.display_title(),row.detail);
-    ledger.put(row)?;
-    event_log(view,event,format!("抽奖 {id} · {label} · {message}"));
+    let room=row.room;
+    let message=room_notice_message(view,room,&row.info.host,format_args!("{} · {}",row.display_title(),row.detail));
+    let log_message=room_message(view,room,&row.info.host,format_args!("抽奖 {id} · {label} · {} · {}",row.display_title(),row.detail));
+    // 先保存最终回执，再发布该次参与的日志和通知，避免保存失败时提前报告成功。
+    ledger.put(row).with_context(||ReceiptSaveFailed(format!("{log_message}，已保留防重记录")))?;
+    view.lock().unwrap().room_event(event,room,&log_message);
     let config=cfg.lock().unwrap().clone();
     crate::notification::enqueue(&mut view.lock().unwrap(),&config,notice,label,message);Ok(())
 }
+// 通过查询恢复的参与状态只记日志，避免把过去的提交再次当作本次参与成功来通知。
+fn commit_joined(ledger:&mut LedgerEntry<'_>,row:Record,view:&Shared)->Result<()> {
+    let room=row.room;
+    let message=room_message(view,room,&row.info.host,format_args!("抽奖 {} · {}",row.id,row.detail));
+    ledger.put(row).with_context(||ReceiptSaveFailed(message.clone()))?;
+    view.lock().unwrap().room_event(LogEvent::Join,room,&message);
+    Ok(())
+}
 fn notify_discovery(row:&Record,cfg:&RuntimeConfig,view:&Shared){
-    let host=if row.info.host.trim().is_empty(){"未知主播"}else{row.info.host.trim()};
-    let message=format!("主播 {host} · {} · {}",if row.kind=="anchor"{"天选"}else{"红包"},row.display_title());
-    event_log(view,LogEvent::Discovery,format!("发现 {message}"));
+    let detail=format!("{} · {}",if row.kind=="anchor"{"天选"}else{"红包"},row.display_title());
+    let message=room_notice_message(view,row.room,&row.info.host,&detail);
+    let log_message=room_message(view,row.room,&row.info.host,&detail);
+    view.lock().unwrap().room_event(LogEvent::Discovery,row.room,&format!("发现抽奖 {} · {log_message}",row.id));
     let config=cfg.lock().unwrap().clone();
-    let kind=if row.kind=="red" {crate::notification::Kind::RedDiscovery(row.room)}else{crate::notification::Kind::Discovery(row.room)};
+    let key=crate::notification::RecordId::new(row);
+    let kind=if key.red {crate::notification::Kind::RedDiscovery(key)}else{crate::notification::Kind::Discovery(key)};
     crate::notification::enqueue(&mut view.lock().unwrap(),&config,kind,"发现新抽奖",message);
 }
+// 只将可识别的开场消息登记为发现。红包内外层有冲突编号时放弃提示，缺失字段可从内层补齐。
 fn socket_hint(room:&Room,cmd:&str,raw:&Value)->Option<Work> {
     let kind=match cmd {
         "ANCHOR_LOT_START"=>"anchor",
@@ -998,7 +1459,8 @@ fn socket_hint(room:&Room,cmd:&str,raw:&Value)->Option<Work> {
 fn id_fields(kind:&str)->&'static [&'static str] {
     if kind=="anchor" {&["id"]} else {&["lot_id","lottery_id","lotteryId","id"]}
 }
-/// 只有按红包 ID 查询的 HTTP 响应允许完全省略 ID，非法值不能当作省略。
+/// 所有出现的房间字段都须指向目标房间，活动编号也必须为有效且一致的正整数。
+/// 完全省略活动编号返回 `Ok(None)`，由具体来源判断能否补齐。非法值直接返回错误。
 fn result_identity(kind:&str,room:u64,v:&Value)->Result<Option<u64>> {
     ensure!(v.is_object(),"开奖响应结构未知");
     for key in ["room_id","roomid","roomId"] {
@@ -1016,6 +1478,7 @@ fn result_identity(kind:&str,room:u64,v:&Value)->Result<Option<u64>> {
     }
     Ok(id)
 }
+// 只有按红包编号发起的补查才能从请求补回缺失编号。按房间查到的天选必须自行证明仍是原场次。
 fn bind_result(row:&Record,v:&mut Value)->Result<()> {
     match result_identity(&row.kind,row.room,v)? {
         Some(id)=>ensure!(id==row.id,"开奖响应ID不匹配"),
@@ -1028,102 +1491,281 @@ fn apply_result(ledger:&mut Ledger,uid:u64,room:u64,kind:&str,v:&Value,view:&Sha
     let id=match result_identity(kind,room,v) {
         Ok(Some(id))=>id,
         Ok(None)=>return Ok(()),
-        Err(e)=>{log(view,format!("房间 {room} 开奖响应已忽略：{e}"));return Ok(());}
+        Err(e)=>{room_log(view,LogEvent::Always,room,"",format_args!("开奖响应已忽略：{e}"));return Ok(());}
     };
-    let Some(previous)=ledger.lookup(uid,room,kind,id)? else{return Ok(());};
+    let mut entry=ledger.entry(uid,room,kind,id)?;
+    // 两个队列同时有数据时结果可能先到。仅明确的本人中奖证据可以独立建账，
+    // 名单不完整时仍可确认本人中奖。没有本人证据时不创建记录，后到的发现仍走正常核验。
+    if entry.previous().is_none() && uid>0 && room>0 && matches!(kind,"anchor"|"red") {
+        let host=view.lock().unwrap().room_host(room).to_owned();
+        let title=if kind=="red" {"人气红包"} else {text(&v["award_name"])};
+        let mut row=Record{uid,room,kind:kind.into(),id,title:title.chars().take(300).collect(),status:"found".into(),
+            detail:String::new(),end:policy::end_at(v),updated:now(),info:crate::lottery_info::LotteryInfo::capture(kind,&host,v)};
+        if let Some(Change::Won)=lottery_result::apply(&mut row,v) {
+            lottery_result::log_draw(&row,v,view);
+            return commit_result(&mut entry,row,Change::Won,view,config);
+        }
+        return Ok(());
+    }
+    apply_entry_result(&mut entry,v,view,config)
+}
+fn apply_draw(row:&mut Record,raw:&Value,view:&Shared)->Option<Change> {
+    let change=lottery_result::apply(row,raw);
+    // 名单日志和本人结果分开判断。即使本人状态未变，仍可按日志设置展示这次收到的名单。
+    lottery_result::log_draw(row,raw,view);
+    change
+}
+fn apply_entry_result(ledger:&mut LedgerEntry<'_>,v:&Value,view:&Shared,config:&RuntimeConfig)->Result<()> {
+    let Some(previous)=ledger.previous() else{return Ok(());};
     let mut row=previous.clone();
-    let recovered=matches!(row.status.as_str(),"uncertain"|"rejected")&&server_joined(kind,v);
+    // 接口明确确认已参与时，可把提交结果未知或先前收到拒绝的记录恢复为待查状态。
+    // 同一响应还可能包含名单，优先一次保存判奖结果。只补齐展示字段时也需落盘。
+    let recovered=matches!(row.status.as_str(),"uncertain"|"rejected")&&server_joined(&row.kind,v);
     if recovered {
         row.status="joined".into();row.detail="服务端确认已参与，恢复结果跟踪".into();
         if row.end==0 {row.end=policy::end_at(v);}
     }
-    if let Some(change)=lottery_result::apply(&mut row,v) {commit_result(ledger,row,change,view,config)?;}
-    else if recovered {ledger.put(row)?;event_log(view,LogEvent::Join,format!("抽奖 {id} 已同步服务端参与状态"));}
-    else if row.info!=previous.info {ledger.put(row)?;}
+    // 同场时间可以晚于参与证据到达。仅恢复因缺时间退出的记录，截止仍从原开奖时刻计算。
+    if row.end==0 && (row.status=="joined" || (row.status=="result_unknown" && (row.info.joined_before_expiry||server_joined(&row.kind,v)))) {
+        row.end=policy::end_at(v);
+        if row.end>0 && row.status=="result_unknown" {
+            row.info.joined_before_expiry=true;
+            if now()<row.result_deadline() {
+                row.status="joined".into();row.detail="已补齐开奖时间，恢复结果跟踪".into();
+                row.info.joined_before_expiry=false;
+            } else {row.detail="开奖已满24小时，已停止主动补查；结果未知，请手动核对官方记录".into();}
+        }
+    }
+    if let Some(change)=apply_draw(&mut row,v,view) {commit_result(ledger,row,change,view,config)?;}
+    else if recovered {commit_joined(ledger,row,view)?;}
+    else if row.info!=previous.info||row.end!=previous.end {ledger.put(row)?;}
     Ok(())
 }
-fn commit_result(ledger:&mut Ledger,row:Record,change:Change,view:&Shared,config:&RuntimeConfig)->Result<()> {
-    let host=if row.info.host.trim().is_empty(){"未知主播"}else{row.info.host.trim()};
-    let message=format!("主播 {host} · {} · 抽奖 {} · {}",row.display_title(),row.id,row.detail);
+// 先持久化判奖变化。只有首次进入中奖状态才发通知，补齐个人奖品明细时只更新日志。
+fn commit_result(ledger:&mut LedgerEntry<'_>,row:Record,change:Change,view:&Shared,config:&RuntimeConfig)->Result<()> {
+    let room=row.room;
+    let message=room_notice_message(view,room,&row.info.host,format_args!("{} · {}",row.display_title(),row.detail));
+    let log_message=room_message(view,room,&row.info.host,format_args!("抽奖 {} · {} · {}",row.id,row.display_title(),row.detail));
     let key=crate::notification::RecordId::new(&row);
-    ledger.put(row)?;
+    ledger.put(row).with_context(||ReceiptSaveFailed(log_message.clone()))?;
     match change {
         Change::Won=>{
-            event_log(view,LogEvent::Win,format!("中奖：{message}"));
+            view.lock().unwrap().room_event(LogEvent::Win,room,&format!("中奖：{log_message}"));
             let cfg=config.lock().unwrap().clone();
-            crate::notification::enqueue(&mut view.lock().unwrap(),&cfg,crate::notification::Kind::Win(key),"本人中奖提醒",message);
+            crate::notification::enqueue(&mut view.lock().unwrap(),&cfg,crate::notification::Kind::Win(key),"中奖提醒",message);
         }
-        Change::PrizeUpdated=>event_log(view,LogEvent::Win,format!("中奖明细更新：{message}")),
-        Change::Lost=>event_log(view,LogEvent::Ended,message),
+        Change::PrizeUpdated=>view.lock().unwrap().room_event(LogEvent::Win,room,&format!("中奖明细更新：{log_message}")),
+        Change::Lost=>view.lock().unwrap().room_event(LogEvent::Ended,room,&log_message),
     }
     Ok(())
 }
-/// 多个兼容字段可以缺失，但存在的非零 ID 必须一致，防止串用活动身份。
+/// 在详情列表中定位候选项，只比较可解析的非零编号。选中后仍由 `result_identity` 严格核验。
 fn lottery_id(kind:&str,v:&Value)->Result<u64>{
     let keys=id_fields(kind);
     let mut id=0;
     for key in keys{let n=num(&v[*key]);if n>0{ensure!(id==0||id==n,"抽奖ID字段冲突");id=n;}}
     Ok(id)
 }
-/// 这些状态已有提交或结果证据；仅发现、跳过及未参与的结束状态不阻止后续重新判断。
-fn submitted(status:&str)->bool { ["uncertain","rejected","joined","win","lose","result_unknown"].contains(&status) }
+/// 防重范围比主动补查更广。明确拒绝、已判奖和补查过期的记录也阻止重提，
+/// 其中只有 joined 和 uncertain 会进入主动补查候选集。
+fn submitted(status:&str)->bool { SUBMITTED_STATUSES.contains(&status) }
+// 两类活动的本人参与标记不同。红包的 lot_status 描述活动进度，不能代替本人的 user_status。
 fn server_joined(kind:&str,v:&Value)->bool {
     (kind=="anchor"&&num(&v["status"])==2)||(kind=="red"&&num(&v["user_status"])==1)
 }
+fn follow_target(room:&Room,kind:&str,v:&Value)->Result<Option<u64>> {
+    match kind {
+        "anchor" if num(&v["require_type"])==1=>Ok(Some(room.anchor)),
+        "red" if requires_anchor(v)=>Ok(Some(room.anchor)),
+        "red" if num(&v["join_requirement"])==1=>sender_id(v).map(Some),
+        _=>Ok(None),
+    }
+}
+// 续期和判奖使用不同的身份字段。关注对象冲突或续期写入失败时提示核对，仍处理本人中奖证据。
+fn extend_follow(entry:&LedgerEntry<'_>,room:&Room,kind:&str,v:&Value,end:u64,view:&Shared,id:u64) {
+    if end<=now() {return;}
+    if let Err(error)=follow_target(room,kind,v).and_then(|target| {
+        let Some(target)=target.filter(|t|*t>0) else {return Ok(());};
+        entry.track_follow(target,end,None).with_context(||format!("UID {target} 自动取关已暂停，拟延期至 {end}"))
+    }) {
+        room_log(view,LogEvent::Always,room.id,&room.name,format_args!("抽奖 {id} 未能延长取关期限，请手动核对关注对象：{error:#}"));
+    }
+}
+// 已确定需要关注时，再用红包类型和关注标志区分主播与发包人。
+fn requires_anchor(v:&Value)->bool {
+    [3,5].contains(&num(&v["rp_type"]))||v["need_follow"]==true||num(&v["need_follow"])==1
+}
+// 发包人可能出现在多种结构中。忽略取不到正整数的字段，有效值必须一致。返回零时尚未确认目标。
 fn sender_id(v:&Value)->Result<u64> {
     let mut uid=0;
     for field in [&v["sender_uinfo"]["uid"],&v["sender_info"]["uid"],&v["senderInfo"]["uid"],&v["sender_uid"]] {
         let candidate=num(field);
-        if candidate>0 {ensure!(uid==0||uid==candidate,"红包发送人身份冲突，取消关注");uid=candidate;}
+        if candidate>0 {ensure!(uid==0||uid==candidate,"红包发送人身份冲突");uid=candidate;}
     }
     Ok(uid)
 }
+// 遇到无法识别的关系时不能假定尚未关注。取关还要单独核验目标、关系类型和建立时间。
 fn relation_status(data:&Value,target:u64)->Result<bool> {
-    ensure!(data.get("mid").is_none_or(|mid|lottery_result::positive(mid)==Some(target)),"关注关系目标不匹配");
-    match &data["attribute"] {
-        n if n==0||n=="0"=>Ok(false),
-        n if [1,2,6].contains(&num(n))=>Ok(true),
+    let following=match &data["attribute"] {
+        n if n==0||n=="0"=>false,
+        n if [1,2,6].contains(&num(n))=>true,
         _=>anyhow::bail!("关注关系异常或受限，已取消新增关注和参与"),
-    }
-}
-async fn recheck_after_relation(api:&Api,room:u64,kind:&str,id:u64,old:&Value)->Result<Value> {
-    let fresh=if kind=="anchor" {api.anchor_check(room).await?} else {
-        let list=api.get(LIVE,"/xlive/lottery-interface/v1/popularityRedPocket/RedPocketActiveList",&[("room_id",room.to_string())]).await?;
-        check_red_room(&list,room)?;
-        let (mut item,fans)=red_detail(&list,id,None)?;
-        item["_fans"]=json!(fans);item
     };
+    // 无关系时接口可能返回全零记录。只有明确未关注时，0 才是空目标占位值。
+    ensure!(target>0 && data.get("mid").is_none_or(|mid|lottery_result::positive(mid)==Some(target)
+        || (!following && (mid==0 || mid=="0"))),"关注关系目标不匹配");
+    Ok(following)
+}
+fn red_filter_title(display_title:&str,awards:&str)->String {
+    format!("人气红包 {display_title} {awards}")
+}
+// 复核以本次完整奖池为准。已知奖池消失或出现相互冲突的别名时等下一轮发现，
+// 不拿旧奖品或已裁剪的历史摘要替代。无礼物列表的电池红包仍可按明确类型判断。
+fn rechecked_red_title(row:&mut Record,fresh:&Value,old_awards:&str)->Result<String> {
+    let mut pool=None;
+    for key in ["awards","award_list","awardList"] {
+        let Some(raw)=fresh.get(key).filter(|v|!v.is_null()) else {continue;};
+        let gifts=raw.as_array().context("复核红包奖池格式未知，等待下次核实")?;
+        if gifts.is_empty() {continue;}
+        ensure!(pool.is_none_or(|other|other==gifts),"复核红包奖池冲突，等待下次核实");
+        pool=Some(gifts);
+        for gift in gifts {
+            let a=text(&gift["gift_name"]).trim();let b=text(&gift["giftName"]).trim();
+            ensure!(!a.is_empty()||!b.is_empty(),"复核红包奖品名称缺失，等待下次核实");
+            ensure!(a.is_empty()||b.is_empty()||a==b,"复核红包奖品名称冲突，等待下次核实");
+        }
+    }
+    let awards=crate::lottery_info::filter_awards(fresh);
+    ensure!(old_awards.is_empty()||!awards.is_empty(),"复核红包奖池缺失，等待下次核实");
+    let mut info=crate::lottery_info::LotteryInfo::capture("red",&row.info.host,fresh);
+    // 先计算筛选文案，再补足展示字段，防止历史推断的红包类型影响本次参与。
+    let title=red_filter_title(info.red_title().unwrap_or("人气红包"),&awards);
+    info.fill_missing(&row.info);row.info=info;
+    Ok(title)
+}
+// 只接受空数组，或至少带一个列表字段且列表均为空数组或 null 的对象。外层房间号由调用方核对。
+// 非空列表即使没有匹配项也不走此分支，防止错号、重复或额外限制被当成详情缺失。
+fn empty_red_detail(detail:&Value)->bool {
+    if let Some(rows)=detail.as_array() {return rows.is_empty();}
+    let Some(fields)=detail.as_object() else {return false;};
+    fields.keys().any(|key|matches!(key.as_str(),"lot_info"|"list")) && fields.iter().all(|(key,v)|match key.as_str() {
+        "lot_info"|"list"=>v.is_null()||v.as_array().is_some_and(Vec::is_empty),
+        "room_id"|"roomid"|"roomId"|"is_fansclub"=>true,
+        _=>false,
+    })
+}
+// 本次列表必须能独立定位同一房间的唯一场次。本人资格也取自这次响应，不沿用上轮缓存。
+async fn active_red(api:&Api,room:u64,id:u64)->Result<Value> {
+    let list=api.get(LIVE,"/xlive/lottery-interface/v1/popularityRedPocket/RedPocketActiveList",&[("room_id",room.to_string())]).await?;
+    check_red_room(&list,room)?;
+    let (mut item,fans)=red_detail(list,id,None)?;
+    ensure!(result_identity("red",room,&item)?==Some(id),"红包列表身份不匹配");
+    item["_fans"]=json!(fans);
+    Ok(item)
+}
+fn same_red_conditions(old:&Value,fresh:&Value)->Result<()> {
+    ensure!(fresh["rp_type"]==old["rp_type"]&&fresh["join_requirement"]==old["join_requirement"]&&requires_anchor(fresh)==requires_anchor(old)&&sender_id(fresh)?==sender_id(old)?,"红包类型、发包人或条件变化");
+    if let Some(pool)=crate::lottery_info::captain_pool(old) {
+        ensure!(crate::lottery_info::captain_pool(fresh)==Some(pool),"舰长红包奖池变化");
+        ensure!(policy::end_at(fresh)>now(),"舰长红包已结束或截止时间未知");
+    }
+    Ok(())
+}
+// 部分上舰奖池只在活动列表中出现。继续参与前两轮都须独立确认免费、要求关注且仍在有效期内。
+// 若第二轮已返回参与或开奖证据，直接交回调用方判定，避免用新的参与限制挡住结果恢复。
+async fn refresh_captain(api:&Api,room:u64,id:u64,old:&Value)->Result<(Value,Option<bool>)> {
+    let end=policy::end_at(old);
+    ensure!(end>now() && old["join_requirement"]==1 && matches!(old["rp_type"].as_u64(),Some(0..=2|5)),"舰长红包时间、类型或关注条件未确认");
+    policy::red_free(old,false)?;
+    let fresh=active_red(&api.before(end),room,id).await?;
+    if !server_joined("red",&fresh)&&!lottery_result::has_winners("red",&fresh) {
+        same_red_conditions(old,&fresh)?;
+        ensure!(num(&fresh["lot_status"])!=2,"舰长红包已结束");
+        policy::red_free(&fresh,false)?;
+    }
+    let fans=fresh["_fans"].as_bool();
+    Ok((fresh,fans))
+}
+// 关注关系处理完后重新读取天选或红包活动列表。若仍须参与，重新校验免费条件，
+// 并检查天选奖品和资格、红包类型及关注对象是否与此前一致。
+async fn recheck_after_relation(api:&Api,room:u64,kind:&str,id:u64,old:&Value)->Result<Value> {
+    let fresh=if kind=="anchor" {api.anchor_check(room).await?} else {active_red(api,room,id).await?};
     ensure!(result_identity(kind,room,&fresh)?==Some(id),"活动已更换");
-    if server_joined(kind,&fresh){return Ok(fresh);}
-    ensure!(num(&fresh["lot_status"])!=2&&!lottery_result::has_winners(kind,&fresh),"活动已结束");
+    if server_joined(kind,&fresh)||lottery_result::has_winners(kind,&fresh){return Ok(fresh);}
+    ensure!(num(&fresh["lot_status"])!=2,LocalCancellation("活动已结束"));
     if kind=="anchor" {
-        policy::anchor_free(&fresh).map_err(|e|anyhow::anyhow!(e.to_string()))?;
+        policy::anchor_free(&fresh)?;
         ensure!(fresh["award_name"]==old["award_name"]&&fresh["require_type"]==old["require_type"],"天选奖品或资格变化");
     }else{
-        policy::red_free(&fresh,fresh["_fans"]==true).map_err(|e|anyhow::anyhow!(e.to_string()))?;
-        ensure!(fresh["rp_type"]==old["rp_type"]&&fresh["join_requirement"]==old["join_requirement"]&&sender_id(&fresh)?==sender_id(old)?,"红包类型、发包人或条件变化");
+        policy::red_free(&fresh,fresh["_fans"]==true)?;
+        same_red_conditions(old,&fresh)?;
     }
     Ok(fresh)
 }
-fn red_rows(raw:&Value)->Result<&[Value]> {
-    if let Some(rows)=raw.as_array().or_else(||raw["lot_info"].as_array()).or_else(||raw["list"].as_array()) {return Ok(rows);}
-    if ["list","lot_info"].iter().any(|k|raw.get(*k).is_some())&&raw["list"].is_null()&&raw["lot_info"].is_null(){return Ok(&[]);}
+// 接受裸数组或已知字段中的数组。显式空列表可表示当前没有活动，完全缺少列表字段则报告格式错误。
+fn red_rows(mut raw:Value)->Result<Vec<Value>> {
+    if let Value::Array(rows)=raw {return Ok(rows);}
+    for key in ["lot_info","list"] {
+        if let Some(Value::Array(rows))=raw.get_mut(key) {return Ok(std::mem::take(rows));}
+    }
+    if ["list","lot_info"].iter().any(|k|raw.get(*k).is_some())&&raw["list"].is_null()&&raw["lot_info"].is_null(){return Ok(Vec::new());}
     anyhow::bail!("红包列表结构未知")
 }
-fn red_detail(detail:&Value,id:u64,list_fans:Option<bool>)->Result<(Value,Option<bool>)> {
+// 详情必须唯一匹配请求的编号。即便重复项内容相同也拒绝，避免依赖列表顺序选择参与条件。
+fn red_detail(detail:Value,id:u64,list_fans:Option<bool>)->Result<(Value,Option<bool>)> {
+    let fans=viewer_fans(&detail,list_fans);
     let mut matched=None;
     for item in red_rows(detail)? {
-        if lottery_id("red",item)?==id {ensure!(matched.is_none(),"红包详情ID重复");matched=Some(item);}
+        if lottery_id("red",&item)?==id {ensure!(matched.is_none(),"红包详情ID重复");matched=Some(item);}
     }
-    Ok((matched.context("红包详情未匹配当前ID")?.clone(),viewer_fans(detail,list_fans)))
+    Ok((matched.context("红包详情未匹配当前ID")?,fans))
 }
+// 这里只判断字段是否出现。显式空值或格式异常也会阻止沿用列表时间，随后由时间换算逻辑处理。
 fn has_time(v:&Value)->bool {
     ["end_time","endTime","time","start_time","startTime","last_time","lastTime"].iter().any(|k|v.get(*k).is_some())
 }
 // 本地服务与纯状态测试覆盖热更新、别名、公平调度、队列背压、取消及补查截止边界。
+#[cfg(test)]
+#[path = "live_time_tests.rs"]
+mod live_time_tests;
+
 #[cfg(test)]mod tests{
     use super::*;
     mod parity { include!("lottery_parity_tests.rs"); }
+    #[test]
+    fn monitor_runs_during_synchronous_ledger_wait() -> Result<()> {
+        run_background(async {
+            let (begin, started) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel();
+            let monitor = async move {
+                started.await?;
+                // 确保监控至少经过一次独立唤醒，不能依赖账本线程继续轮询。
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                release.send(())?;
+                Ok(())
+            };
+            let worker = async move {
+                begin.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(3))?;
+                Ok(())
+            };
+            supervise_monitor(monitor, worker, &AtomicBool::new(false)).await
+        })
+    }
+    // 消费端必须等到监控退出信号才返回错误。若监控失败时丢弃消费端，最终错误链就会缺少保存失败。
+    #[tokio::test]
+    async fn failed_monitor_waits_for_receipt_and_reports_both_errors() {
+        let done = AtomicBool::new(false);
+        let worker = async {
+            while !done.load(Ordering::Relaxed) { tokio::task::yield_now().await; }
+            anyhow::bail!("回执保存失败")
+        };
+        let result = supervise_monitor(async { anyhow::bail!("房间离线") }, worker, &done);
+        let error = tokio::time::timeout(Duration::from_secs(3), result).await.unwrap().unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("房间离线") && message.contains("回执保存失败"));
+    }
+    // 本例用独立阻塞任务模拟迟迟不返回的系统调用。即使它尚未退出，也应按时拿到原业务错误。
     #[test]fn background_shutdown_does_not_wait_forever_for_started_blocking_io(){
         let (release,blocked)=std::sync::mpsc::channel();
         let (unblocked,exited)=std::sync::mpsc::channel();
@@ -1147,6 +1789,7 @@ fn has_time(v:&Value)->bool {
         exited.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(result.expect("runtime cleanup must be bounded").unwrap_err().to_string(),"completed business error");
     }
+    // 对照上一例，这次让业务任务本身等待超过一秒。运行时的清理期限不能提前截断业务提交。
     #[test]fn background_shutdown_waits_for_business_completion_before_cleanup(){
         let (started,ready)=std::sync::mpsc::channel();
         let (release,pending)=tokio::sync::oneshot::channel();
@@ -1169,24 +1812,116 @@ fn has_time(v:&Value)->bool {
         result.unwrap().unwrap();assert!(committed.load(Ordering::Relaxed));
     }
     fn sample_row()->Record {Record{uid:1,room:2,kind:"anchor".into(),id:3,title:"test".into(),status:"joined".into(),detail:String::new(),end:100,updated:1,info:Default::default()}}
+    #[test]
+    fn notice_names_preserve_real_prefixes_and_fall_back_without_changing_logs() {
+        let view=Shared::default();
+        let detail="奖品 · 本人中奖：6 电池";
+        assert_eq!(room_notice_message(&view,2,"",detail),"未知主播 · 奖品 · 本人中奖：6 电池");
+        view.lock().unwrap().rooms.push(RoomSnapshot{source:2,id:2,name:" 星河 ".into(),..Default::default()});
+        assert_eq!(room_notice_message(&view,2," ",detail),"星河 · 奖品 · 本人中奖：6 电池");
+        for name in ["东爱璃Lovely","主播 星河","超级主播","主播  A"] {
+            assert_eq!(room_notice_message(&view,2,name,detail),format!("{name} · {detail}"));
+            assert_eq!(room_message(&view,2,name,detail),format!("主播 {name} · {detail}"));
+        }
+    }
+    // 构造同房同号的天选和红包，再加一场不同编号的红包，检查通知跳转仍能唯一定位账本条目。
+    #[test]
+    fn discovery_notices_keep_full_record_identity_and_lottery_kind() {
+        let cfg = runtime_config(Config { notify_discovery: true, ..Default::default() });
+        let view = Shared::default();
+        let anchor = Record { uid: 3, room: 42, kind: "anchor".into(), id: 77, status: "found".into(),
+            info:crate::lottery_info::LotteryInfo{host:"主播 星河".into(),..Default::default()},..sample_row() };
+        let red = Record { kind: "red".into(), ..anchor.clone() };
+        let other_red = Record { id: 78, ..red.clone() };
+        for row in [&anchor, &red, &other_red] { notify_discovery(row, &cfg, &view); }
+        let state = view.lock().unwrap();
+        let anchor_key = crate::notification::RecordId::new(&anchor);
+        let red_key = crate::notification::RecordId::new(&red);
+        let other_key = crate::notification::RecordId::new(&other_red);
+        assert!(!anchor_key.red && red_key.red && red_key != other_key && red_key.room == other_key.room);
+        let expected = [
+            crate::notification::Kind::Discovery(anchor_key),
+            crate::notification::Kind::RedDiscovery(red_key),
+            crate::notification::Kind::RedDiscovery(other_key),
+        ];
+        assert_eq!(state.notifications.len(), expected.len());
+        for (notice, kind) in state.notifications.iter().zip(expected) {
+            let label=if matches!(kind,crate::notification::Kind::Discovery(_)){"天选"}else{"红包"};
+            assert_eq!(notice.title,"发现新抽奖");
+            assert_eq!(notice.body,format!("主播 星河 · {label} · test"));
+            assert_eq!(notice.kind, kind);
+            assert_eq!(notice.kind.target(), crate::notification::Target::Record(match kind {
+                crate::notification::Kind::Discovery(key) | crate::notification::Kind::RedDiscovery(key) => key,
+                _ => unreachable!(),
+            }));
+        }
+        assert!(state.logs.iter().any(|log|log.contains("发现抽奖 77 · 主播 主播 星河 · 天选 · test")));
+    }
+    #[test]
+    fn join_notices_keep_receipt_details_and_targets_without_host_labels() {
+        // 独立临时账本和本地 HTTP 回执，不读取真实账号，也不向系统派发通知。
+        let dir=std::env::temp_dir().join(format!("bili-join-notice-{}-{}",std::process::id(),now()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut ledger=Ledger::open(&dir).unwrap();
+        let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for (index,truncated) in [false,true].into_iter().enumerate() {
+            let id=100+index as u64;
+            let packet=json!({"lot_id":id,"room_id":12,"end_time":now()+600,"join_requirement":0,"receive_type":0,"rp_type":0});
+            let detail=packet.clone();
+            let server=local_server_with_body(move |request,_| {
+                if request.contains("RedPocketGetInfo") {return json!([detail]);}
+                assert!(request.starts_with("POST ")&&request.contains("RedPocketDraw"),"{request}");json!({})
+            },move |request|truncated&&request.starts_with("POST "));
+            let cfg=runtime_config(Config{rooms:vec![12],auto_red:true,notify_discovery:false,notify_joined:true,notify_failed:true,..Default::default()});
+            let mut room=configured_room(&cfg,12);room.anchor=77;room.name="主播 星河".into();
+            let stop=Arc::new(AtomicBool::new(false));
+            let api=Api::new("bili_jct=mock".into(),stop.clone()).unwrap().with_test_endpoint(server.endpoint.clone());
+            let view=Shared::default();
+            rt.block_on(handle_lottery(&api,&cfg,1,&room,"red",packet,&mut ledger,&view,&stop)).unwrap();
+            let row=ledger.find(1,12,"red",id).unwrap();
+            assert_eq!(row.status,if truncated {"uncertain"} else {"joined"});
+            let state=view.lock().unwrap();
+            assert_eq!(state.notifications.len(),1);
+            let notice=&state.notifications[0];
+            assert_eq!(notice.title,if truncated {"参与待确认"} else {"参与成功"});
+            assert_eq!(notice.body,format!("主播 星河 · {} · {}",row.display_title(),row.detail));
+            let key=crate::notification::RecordId::new(row);
+            assert_eq!(notice.kind,if truncated {crate::notification::Kind::Failed(key)} else {crate::notification::Kind::Joined(key)});
+            assert_eq!(notice.kind.target(),crate::notification::Target::Record(key));
+            assert!(state.logs.iter().any(|log|log.contains(&format!("主播 主播 星河 · 抽奖 {id} · {}",notice.title))));
+            assert_eq!(server.requests.lock().unwrap().iter().filter(|request|request.starts_with("POST ")).count(),1);
+        }
+        drop(ledger);std::fs::remove_dir_all(dir).unwrap();
+    }
     fn configured_room(config:&RuntimeConfig,source:u64)->Room {let mut rooms=Vec::new();sync_rooms(&mut rooms,&config.lock().unwrap());rooms.into_iter().find(|room|room.source==source).unwrap()}
     struct LocalServer {endpoint:String,requests:Arc<Mutex<Vec<String>>>,stop:Arc<AtomicBool>,thread:Option<std::thread::JoinHandle<()>>}
     impl Drop for LocalServer {fn drop(&mut self){self.stop.store(true,Ordering::Relaxed);if let Some(thread)=self.thread.take(){let result=thread.join();if !std::thread::panicking(){result.unwrap();}}}}
+    // 每条本地连接由独立线程处理。先记录请求再调用处理函数，便于用例在响应前修改配置或停止任务，
+    // 同时让其他房间照常收发，避免模拟服务器自己造成串行阻塞。
     fn local_server(handler:impl Fn(&str,&AtomicBool)->Value+Send+Sync+'static)->LocalServer {
+        local_server_with_body(handler, |_| false)
+    }
+    // 按请求选择是否只发半段正文，响应头仍声明完整长度，模拟服务端已收到写入但客户端拿不到完整回执。
+    fn local_server_with_body(handler:impl Fn(&str,&AtomicBool)->Value+Send+Sync+'static,
+        truncate:impl Fn(&str)->bool+Send+Sync+'static)->LocalServer {
         use std::io::{Read,Write};
+        let truncate=Arc::new(truncate);
         let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();let endpoint=format!("http://{}",listener.local_addr().unwrap());
         let stop=Arc::new(AtomicBool::new(false));let flag=stop.clone();let requests=Arc::new(Mutex::new(Vec::new()));let received=requests.clone();let handler=Arc::new(handler);
         let thread=std::thread::spawn(move||{
             let mut clients=Vec::new();while !flag.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((mut stream,_))=>{let received=received.clone();let handler=handler.clone();let flag=flag.clone();clients.push(std::thread::spawn(move||{
+                    Ok((mut stream,_))=>{let received=received.clone();let handler=handler.clone();let flag=flag.clone();let truncate=truncate.clone();clients.push(std::thread::spawn(move||{
                         stream.set_nonblocking(false).unwrap();stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();let mut input=Vec::new();let mut buffer=[0;4096];
                         let header_end=loop {if let Some(end)=input.windows(4).position(|part|part==b"\r\n\r\n"){break end+4;}let count=stream.read(&mut buffer).unwrap_or(0);if count==0||input.len()>65536{return;}input.extend_from_slice(&buffer[..count]);};
                         let headers=String::from_utf8_lossy(&input[..header_end]);let request=headers.lines().next().unwrap_or("").to_string();
                         let length=headers.lines().find_map(|line|{let (key,value)=line.split_once(':')?;key.eq_ignore_ascii_case("content-length").then(||value.trim().parse::<usize>().unwrap())}).unwrap_or(0);
                         while input.len()<header_end+length {let count=stream.read(&mut buffer).unwrap_or(0);if count==0||input.len()>65536{return;}input.extend_from_slice(&buffer[..count]);}
-                        received.lock().unwrap().push(request.clone());let data=handler(&request,&flag);let body=json!({"code":0,"data":data}).to_string();
-                        let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);let _=stream.write_all(response.as_bytes());
+                        let form=String::from_utf8_lossy(&input[header_end..header_end+length]);
+                        received.lock().unwrap().push(if form.is_empty(){request.clone()}else{format!("{request}\n{form}")});let data=handler(&request,&flag);let body=json!({"code":0,"data":data}).to_string();
+                        let header=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len());
+                        let length=if truncate(&request) {body.len()/2} else {body.len()};
+                        let _=stream.write_all(header.as_bytes()).and_then(|_|stream.write_all(&body.as_bytes()[..length]));
                     }));},
                     Err(error) if error.kind()==std::io::ErrorKind::WouldBlock=>std::thread::sleep(Duration::from_millis(5)),
                     Err(error)=>panic!("mock accept failed: {error}"),
@@ -1207,6 +1942,18 @@ fn has_time(v:&Value)->bool {
         assert!(batch_room_info(&json!({"by_room_ids":{"631":{"room_id":999,"uid":1,"live_status":1}}}),&room).is_err());
         assert!(room_info(&json!({"room_id":1,"uid":1})).is_err());
     }
+    #[test]fn cached_name_is_only_used_for_the_same_canonical_room_without_a_new_name(){
+        for (id,name,expected) in [(41682," ","星河"),(41682,"新名","新名"),(777,"","")] {
+            let mut room=Room::new(631);
+            room.name="星河".into();
+            let mut info=room_info(&json!({"room_id":id,"uid":9,"live_status":1,"uname":name})).unwrap();
+            fill_saved_host(&mut info,Some((41682,"星河".into())));
+            apply_room_info(&mut room,info,&Config::default(),100);
+            assert_eq!(room.name,expected);
+            assert_eq!(room.id,id);
+        }
+    }
+    // 同一个规范房间仍保留两条配置来源。对照标题缺失与显式清空，检查重复发布是否改变视图版本。
     #[test]fn room_snapshots_keep_alias_name_and_title_separate(){
         let config=runtime_config(Config{rooms:vec![631,41682],..Default::default()});let mut rooms=Vec::new();sync_rooms(&mut rooms,&config.lock().unwrap());
         let view=Arc::new(Mutex::new(crate::model::View::default()));refresh_rooms(&view,&rooms);
@@ -1214,7 +1961,7 @@ fn has_time(v:&Value)->bool {
         let value=json!({"by_room_ids":{"41682":{"room_id":41682,"short_id":631,"uid":1950658,"uname":"主播  A","title":"直播标题 · B","live_status":"1"}}});
         for room in &mut rooms {let info=batch_room_info(&value,room).unwrap();apply_room_info(room,info,&config.lock().unwrap(),100);room.connected=true;}
         refresh_rooms(&view,&rooms);
-        let expected=vec![RoomSnapshot{source:631,id:41682,name:"主播  A".into(),title:"直播标题 · B".into(),live:Some(1),connected:true},RoomSnapshot{source:41682,id:41682,name:"主播  A".into(),title:"直播标题 · B".into(),live:Some(1),connected:true}];
+        let expected=vec![RoomSnapshot{source:631,id:41682,name:"主播  A".into(),title:"直播标题 · B".into(),live_time:None,live:Some(1),connected:true},RoomSnapshot{source:41682,id:41682,name:"主播  A".into(),title:"直播标题 · B".into(),live_time:None,live:Some(1),connected:true}];
         assert_eq!(view.lock().unwrap().rooms,expected);let revision=view.lock().unwrap().revision;refresh_rooms(&view,&rooms);assert_eq!(view.lock().unwrap().revision,revision);
         apply_room_info(&mut rooms[0],room_info(&json!({"room_id":41682,"uid":1950658,"live_status":1})).unwrap(),&config.lock().unwrap(),101);
         assert_eq!(rooms[0].title,"直播标题 · B","room_init without metadata must not erase the batch title");
@@ -1237,6 +1984,7 @@ fn has_time(v:&Value)->bool {
         apply_room_info(&mut rooms[0],room_info(&json!({"room_id":41682,"uid":1950658,"live_status":1})).unwrap(),&config.lock().unwrap(),100);
         assert_eq!(next_poll(&rooms,&HashSet::new(),100),Some(0),"newly resolved live room must be polled immediately");
     }
+    // 同版快照检查引用是否共享。删后重加再比较新旧快照，确认旧快照仍自洽且新版本能拒绝旧来源。
     #[test]fn monitor_snapshots_share_unchanged_config_and_preserve_generation_isolation(){
         let initial=Config{rooms:vec![12,99],..Default::default()};let config=runtime_config(initial.clone());
         let snapshot=config.lock().unwrap().clone();let again=config.lock().unwrap().clone();
@@ -1247,6 +1995,7 @@ fn has_time(v:&Value)->bool {
         assert!(room_current(&snapshot,&old));assert!(!room_current(&current,&old));assert!(room_current(&current,&survivor));
         assert!(!Arc::ptr_eq(&snapshot.config,&current.config));assert!(!Arc::ptr_eq(&snapshot.room_generations,&current.room_generations));
     }
+    // 用持续等待的任务代替真实连接，通过任务取消结果验证只有删除最后一个别名时才释放连接。
     #[test]fn removing_the_last_alias_aborts_its_socket(){
         let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();rt.block_on(async {
             let mut sockets=JoinSet::new();let handle=sockets.spawn(std::future::pending::<()>());let mut active=HashMap::from([(41682,(1,handle))]);
@@ -1268,6 +2017,7 @@ fn has_time(v:&Value)->bool {
             let cancelled=tokio::time::timeout(Duration::from_secs(1),sockets.join_next()).await.unwrap().unwrap().unwrap_err();assert!(cancelled.is_cancelled());
         });
     }
+    // 删除编号较小的房间并同时缩减连接数。若先按编号裁剪连接，会误关仍需保留的房间。
     #[test]fn removed_sockets_do_not_displace_survivors_when_connection_limit_shrinks(){
         let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();rt.block_on(async {
             let config=runtime_config(Config{rooms:vec![1,2],websocket_limit:2,..Default::default()});let mut rooms=Vec::new();sync_rooms(&mut rooms,&config.lock().unwrap());
@@ -1280,6 +2030,7 @@ fn has_time(v:&Value)->bool {
             sockets.abort_all();while sockets.join_next().await.is_some(){}
         });
     }
+    // 容量设为一，让第二条消息停在预留容量的步骤。此时删除再重加房间，释放容量后应丢弃旧消息。
     #[test]fn deleted_and_readded_room_cannot_fill_a_waiting_work_queue(){
         let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();rt.block_on(async {
             let config=runtime_config(Config{rooms:vec![12],..Default::default()});let room=configured_room(&config,12);let current=config.clone();let (tx,mut rx)=mpsc::channel(1);
@@ -1309,6 +2060,83 @@ fn has_time(v:&Value)->bool {
             assert_eq!(ledger.rows,before);assert!(view.lock().unwrap().logs.is_empty());assert!(matches!(listener.accept(),Err(error) if error.kind()==std::io::ErrorKind::WouldBlock));
         });
     }
+    // 先确认整个冷却阶段没有请求，再清除冷却并观察状态、两类轮询和弹幕节点查询是否都恢复。
+    // 模拟服务返回空节点列表，测试止于连接准备阶段。
+    #[tokio::test]
+    async fn room_reads_and_connections_resume_after_shared_cooldown() -> Result<()> {
+        let server=local_server(|request,_| {
+            assert!(request.starts_with("GET "));
+            if request.contains("getRoomBaseInfo") {
+                json!({"by_room_ids":{"12":{"room_id":12,"uid":112,"live_status":1}}})
+            } else if request.contains("RedPocketActiveList") {json!({"list":[]})}
+            else if request.contains("/nav") {json!({"wbi_img":{"img_url":"https://i0.hdslb.com/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/4932caff0ff746eab6f01bf08b70ac45.png"}})}
+            else if request.contains("getDanmuInfo") {json!({"host_list":[]})}
+            else {assert!(request.contains("Anchor/Check"));json!({})}
+        });
+        let stop=Arc::new(AtomicBool::new(false));
+        let api=Api::new(String::new(),stop.clone())?.with_test_endpoint(server.endpoint.clone());
+        api.set_test_cooldown_until(now()+300);
+        let cfg=runtime_config(Config{rooms:vec![12],websocket_limit:1,result_check_enabled:false,..Default::default()});
+        let view=Shared::default();
+        let (work,_rx)=mpsc::channel(4);
+        let (results,_results)=mpsc::channel(4);
+        let monitor=monitor_rooms(&cfg,&api,1,&stop,&view,work,results);
+        tokio::pin!(monitor);
+        assert!(tokio::time::timeout(Duration::from_millis(250),&mut monitor).await.is_err());
+        assert!(server.requests.lock().unwrap().is_empty());
+        api.set_test_cooldown_until(0);
+        tokio::select! {
+            result=&mut monitor=>panic!("monitor exited early: {result:?}"),
+            observed=locally_observed(|| {
+                let requests=server.requests.lock().unwrap();
+                ["getRoomBaseInfo","Anchor/Check","RedPocketActiveList","getDanmuInfo"].iter().all(|path|requests.iter().any(|r|r.contains(path)))
+            })=>observed?,
+        }
+        assert_eq!(api.cooldown_seconds(),0);
+        let medal = api.for_medals(Default::default())?;
+        let read = medal.recent_room(112, 12).expect("监控已确认的状态应供同账号勋章墙复用");
+        assert_eq!((read.room, read.anchor, read.live), (12, 112, 1));
+        stop.store(true,Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(1),monitor).await??;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn cooldown_defers_room_queries_without_warning_fanout() -> Result<()> {
+        let server=local_server(|request,_| {
+            assert!(request.starts_with("GET "));
+            if request.contains("getRoomBaseInfo") {
+                json!({"by_room_ids":{"12":{"room_id":12,"uid":112,"live_status":1}}})
+            } else if request.contains("RedPocketActiveList") {json!({"list":[]})}
+            else {assert!(request.contains("Anchor/Check"));json!({})}
+        });
+        let stop=Arc::new(AtomicBool::new(false));
+        let api=Api::new(String::new(),stop.clone())?.with_test_endpoint(server.endpoint.clone());
+        let cfg=runtime_config(Config{rooms:vec![12],websocket_limit:0,result_check_enabled:false,..Default::default()});
+        let view=Arc::new(Mutex::new(crate::model::View::default()));
+        let (work,_rx)=mpsc::channel(4);
+        let (results,_results)=mpsc::channel(4);
+        api.set_test_cooldown_until(now()+300);
+        let mut room=configured_room(&cfg,12);
+        room.live=1;room.next=0;room.red_next=0;
+        let blocked=poll_room(&api,&room,&work,&cfg).await;
+        assert!(blocked.anchor.is_none()&&blocked.red.is_none());
+        let monitor=monitor_rooms(&cfg,&api,1,&stop,&view,work,results);
+        tokio::pin!(monitor);
+        assert!(tokio::time::timeout(Duration::from_millis(350),&mut monitor).await.is_err());
+        assert!(server.requests.lock().unwrap().is_empty());
+        assert!(!view.lock().unwrap().logs.iter().any(|e|e.contains("风控冷却")));
+        api.set_test_cooldown_until(0);
+        tokio::select! {
+            result=&mut monitor=>panic!("monitor exited early: {result:?}"),
+            observed=locally_observed(||server.requests.lock().unwrap().iter().any(|r|r.contains("RedPocketActiveList")))=>observed?,
+        }
+        stop.store(true,Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(1),monitor).await??;
+        assert_eq!(server.requests.lock().unwrap().len(),3);
+        Ok(())
+    }
+    // 分别挂起首批房间状态和一个房间的活动查询，再交错发布删除、新增、重加配置。
+    // 旧响应不能覆盖新标题或产生新的发现，已移除房间的账本记录仍应收到补查结果。
     #[test]fn monitor_hot_add_remove_rejects_stale_reads_and_keeps_result_checks(){
         let release_status=Arc::new(AtomicBool::new(false));let status_flag=release_status.clone();let release_poll=Arc::new(AtomicBool::new(false));let poll_flag=release_poll.clone();
         let first_status=Arc::new(AtomicBool::new(true));let first=first_status.clone();
@@ -1351,6 +2179,7 @@ fn has_time(v:&Value)->bool {
         });
         outcome.with_context(||format!("local requests={:?}",server.requests.lock().unwrap())).unwrap();
     }
+    // 等回环服务确认收到了参与请求再移除房间，验证回执仍能把该次提交判为已参与。
     #[test]fn deleting_a_room_preserves_an_already_sent_participation_response(){
         let release=Arc::new(AtomicBool::new(false));let release_server=release.clone();let server=local_server(move |request,stop|{
             assert!(request.starts_with("POST ")&&request.contains("RedPocketDraw"));while !release_server.load(Ordering::Relaxed)&&!stop.load(Ordering::Relaxed){std::thread::sleep(Duration::from_millis(5));}json!({"accepted":true})
@@ -1400,11 +2229,13 @@ fn has_time(v:&Value)->bool {
         assert_eq!(crate::store::dir(),dir.join("BiliLotteryRust"));
         assert!(dir.starts_with(std::env::temp_dir())&&!crate::store::dir().exists());
         let end=now()+600;
+        // 31 沿用列表资格，32 被详情否决，33 另有付费条件，34 缺少资格证据。
+        // 35 至 37 分别在不同层次放入冲突的房间号，均不应留下账本记录。
         let packet=move |id| json!({"lot_id":id,"room_id":12,"end_time":end,"join_requirement":2,"receive_type":0,"rp_type":0});
         let server=local_server(move |request,_| {
             if request.contains("Anchor/Check") {return json!({});}
             if request.contains("RedPocketActiveList") {
-                return json!({"is_fansclub":" TRUE ","list":[packet(31),packet(32),packet(33)]});
+                return json!({"is_fansclub":" TRUE ","list":[packet(31),packet(32),packet(33),packet(32)]});
             }
             if request.contains("RedPocketGetInfo") {
                 if request.contains("lot_id=31") {return json!({"lot_info":[packet(99),packet(31)]});}
@@ -1499,23 +2330,55 @@ fn has_time(v:&Value)->bool {
         let mut rooms:Vec<_>=(1..=47).map(Room::new).collect();
         for room in &mut rooms {room.checked=true;room.live=if room.source>=45{1}else{0};}
         assert_eq!(next_poll(&rooms,&HashSet::new(),100),Some(44));
-        rooms[46].urgent=true;assert_eq!(next_poll(&rooms,&HashSet::new(),100),Some(46));
+        rooms[46].hint(false,100);assert_eq!(next_poll(&rooms,&HashSet::new(),100),Some(46));
         let busy=HashSet::from([47,45]);assert_eq!(next_poll(&rooms,&busy,100),Some(45));
         rooms[45].next=101;assert!(next_poll(&rooms,&busy,100).is_none());
         rooms[45].next=100;assert_eq!(next_poll(&rooms,&busy,100),Some(45));
     }
+    // 列表中同一编号的更新要按顺序保留，详情中出现两条同号候选则无法确定应采信哪一条。
+    #[test]fn red_list_dedup_preserves_updates_and_rejects_ambiguous_details(){
+        let original=json!({"lot_id":7,"room_id":12});
+        let other=json!({"lot_id":8});
+        let ended=json!({"lot_id":7,"room_id":12,"lot_status":2,"winner_list":[{"uid":4}]});
+        let mut rows=vec![original.clone(),other.clone(),original.clone(),ended.clone(),ended.clone()];
+        dedup_red_rows(&mut rows,12);
+        assert_eq!(rows,vec![original.clone(),other,ended.clone()]);
+        assert!(red_detail(json!({"list":[original,ended]}),7,None).is_err());
+        assert!(red_rows(json!({"list":null})).unwrap().is_empty());
+        assert!(red_rows(json!({"lot_info":"unexpected"})).is_err());
+    }
     #[test]fn one_socket_hint_is_consumed_for_all_room_aliases(){
         let mut rooms=vec![Room::new(631),Room::new(41682)];
-        for room in &mut rooms {room.id=41682;room.checked=true;room.live=1;room.next=0;room.urgent=true;}
+        for room in &mut rooms {room.id=41682;room.checked=true;room.live=1;room.hint(false,100);}
         let index=next_poll(&rooms,&HashSet::new(),100).unwrap();let id=rooms[index].id;
         poll_started(&mut rooms,id);
         assert!(next_poll(&rooms,&HashSet::from([id]),100).is_none());
         // 完成时推进所有别名；若准入后又到达新提示，则保留新一轮紧急轮询。
-        for room in rooms.iter_mut().filter(|r|r.id==id&&!r.urgent) {room.next=160;}
+        for room in rooms.iter_mut().filter(|r|r.id==id&&!r.urgent()) {room.next=160;}
         assert!(next_poll(&rooms,&HashSet::new(),100).is_none(),"one hint must not create a second poll through another alias");
-        for room in &mut rooms {room.next=0;room.urgent=true;}
+        for room in &mut rooms {room.hint(false,100);}
         assert!(next_poll(&rooms,&HashSet::new(),100).is_some(),"a subsequent hint must still wake the room");
     }
+    #[test]fn hints_during_poll_do_not_cancel_the_other_kinds_backoff(){
+        let cfg=Config{poll_seconds:10,red_poll_seconds:12,..Default::default()};
+        let mut room=Room::new(7);room.checked=true;room.live=1;room.red_next=0;
+        let outcome=PollOutcome{anchor:Some(Err(anyhow::anyhow!("busy"))),red:Some(Ok(false))};
+        room.hint(true,99);
+        outcome.schedule(&mut room,&cfg,100);
+        assert_eq!((room.next,room.red_next),(130,0));
+        poll_started(std::slice::from_mut(&mut room),7);
+        room.hint(false,101);
+        outcome.schedule(&mut room,&cfg,101);
+        assert_eq!((room.next,room.red_next),(0,113));
+        room.hint(true,102);
+        outcome.schedule(&mut room,&cfg,102);
+        assert_eq!((room.next,room.red_next),(0,0));
+        poll_started(std::slice::from_mut(&mut room),7);
+        outcome.schedule(&mut room,&cfg,103);
+        assert_eq!((room.next,room.red_next),(133,115));
+        assert!(!room.urgent());
+    }
+    // 101 间超过两个整批。即使第一批已再次到期，尚未查询的第 101 间仍应排在第三批首位。
     #[test]fn slow_status_batches_finish_initial_scan_before_refreshing_earlier_rooms(){
         let cfg=Config{poll_seconds:10,..Default::default()};let mut rooms:Vec<_>=(1..=101).map(Room::new).collect();
         let mut time=0;
@@ -1524,7 +2387,7 @@ fn has_time(v:&Value)->bool {
             assert!(batch);assert_eq!(sources.first().copied(),Some(expected_first));assert!(sources.len()<=ROOM_BATCH_SIZE);
             time+=12; // 每次成功响应都比已开播房间的状态检查周期更慢。
             for room in rooms.iter_mut().filter(|r|sources.contains(&r.source)) {
-                let id=room.source;apply_room_info(room,RoomInfo{id,anchor:id+100,name:String::new(),title:None,live:1},&cfg,time);
+                let id=room.source;apply_room_info(room,RoomInfo{id,anchor:id+100,name:String::new(),title:None,live_time:None,live:1},&cfg,time);
             }
         }
         assert!(rooms.iter().all(|r|r.checked));
@@ -1564,6 +2427,8 @@ fn has_time(v:&Value)->bool {
             assert!(ends.iter().all(|end|*end==ends[0]),"one response must keep the same deadline despite queue wait: {ends:?}");
         });
     }
+    // 挂住房间 45 的天选请求，同时等待房间 47 完成红包请求的发送，再调整连接上限并停止监控。
+    // 单个慢响应不能占住整个监控请求队列，也不能让退出流程等待该响应。
     #[test]fn slow_room_reads_do_not_delay_other_rooms_or_pause(){
         use std::io::{Read,Write};
         let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
@@ -1618,7 +2483,7 @@ fn has_time(v:&Value)->bool {
             tokio::pin!(observed);
             let mut result=tokio::select! {result=&mut monitor=>Err(anyhow::anyhow!("monitor exited early: {result:?}")),result=&mut observed=>result.context("fast room blocked behind stalled room")};
             if result.is_ok() {
-                // 调高连接上限后应立即准备令牌，不等待 60 秒轮询周期或阻塞中的读取。
+                // 调高连接上限后，两秒内应观察到弹幕节点查询，无需等待下一轮活动查询或慢请求返回。
                 config.lock().unwrap().websocket_limit=1;
                 let started=tokio::time::timeout(Duration::from_secs(2),async {
                     loop {if requests.lock().unwrap().iter().any(|r|r.contains("getDanmuInfo")){break;}tokio::time::sleep(Duration::from_millis(10)).await;}
@@ -1638,6 +2503,32 @@ fn has_time(v:&Value)->bool {
         assert!(!rows.iter().any(|r|r.contains("room_init")||r.contains("getInfoByRoom")),"batch must replace per-room metadata reads");
         assert!(rows.iter().filter(|r|r.contains("Anchor/Check")||r.contains("RedPocketActiveList")).all(|r|[45,46,47].iter().any(|id|r.contains(&format!("roomid={id}&_="))||r.contains(&format!("room_id={id} ")))));
     }
+    // 两种补查途径都排除发现、跳过和明确拒绝的记录。提交未知改为明确拒绝后须从候选中移除。
+    #[test]
+    fn result_checks_skip_unjoined_lotteries_and_drop_rejected_submissions() {
+        let cfg=Config::default();
+        let mut schedule=ResultSchedule::default();
+        let mut view=crate::model::View::default();
+        let mut room=Room::new(2);
+        room.checked=true;
+        room.anchor=42;
+        for kind in ["anchor","red"] {
+            for (id,status) in ["rejected","skipped","found"].into_iter().enumerate() {
+                view.records.push(Record{kind:kind.into(),id:id as u64+4,status:status.into(),..sample_row()});
+            }
+        }
+        view.records.push(Record{status:"uncertain".into(),..sample_row()});
+        assert_eq!(schedule.next(&cfg,&view,1,100).unwrap().id,3);
+        assert_eq!(schedule.pending,[6]);
+        assert!(award_history::candidates(&view.records,&[room.clone()],1,100).contains_key(&3));
+        view.records[6].status="rejected".into();
+        view.records_revision+=1;
+        assert!(schedule.next(&cfg,&view,1,101).is_none());
+        assert!(schedule.pending.is_empty());
+        assert!(award_history::candidates(&view.records,&[room],1,101).is_empty());
+    }
+    // 在大量已结束记录后放入同号的不同类别和不同账号。裁剪前缀改变下标，再切换账号，
+    // 验证索引重建时不会沿用旧行的位置，各活动的计时也互不干扰。
     #[test]
     fn result_index_tracks_revisions_accounts_and_deadlines() {
         let cfg=Config::default();
@@ -1702,13 +2593,15 @@ fn has_time(v:&Value)->bool {
         assert_eq!(crate::store::dir(),dir.join("BiliLotteryRust"));
         assert!(dir.starts_with(std::env::temp_dir())&&!crate::store::dir().exists());
         let cfg=runtime_config(Config{rooms:vec![2],auto_red:true,..Default::default()});
-        let room=configured_room(&cfg,2);
+        let mut room=configured_room(&cfg,2);
+        room.name="星河放映厅".into();
         let stop=Arc::new(AtomicBool::new(false));
         let view=Arc::new(Mutex::new(crate::model::View::default()));
         let server=local_server(|_,_|panic!("已开奖活动不能触发详情或参与"));
         let api=Api::new(String::new(),stop.clone()).unwrap().with_test_endpoint(server.endpoint.clone());
         let mut ledger=Ledger::load().unwrap();ledger.attach_view(view.clone());
         let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // 先用完整名单判为未中，再用包含本人的部分名单修正。重载账本并重放证据后应只通知一次。
         let list=json!({"lot_id":3,"room_id":2,"user_status":1,"lot_status":2,"award_num":1,"total_num":100,"winners":[[8]]});
         rt.block_on(handle_lottery(&api,&cfg,1,&room,"red",list,&mut ledger,&view,&stop)).unwrap();
         assert_eq!(ledger.rows[0].status,"lose");
@@ -1725,9 +2618,14 @@ fn has_time(v:&Value)->bool {
         assert_eq!(state.records[0].status,"win");
         assert!(state.records[0].detail.contains("6 电池"));
         assert_eq!(state.notifications.len(),1);
-        assert!(state.notifications[0].body.contains("6 电池"));
+        assert_eq!(state.notifications[0].title,"中奖提醒");
+        assert_eq!(state.notifications[0].body,format!("星河放映厅 · {} · {}",state.records[0].display_title(),state.records[0].detail));
         assert_eq!(state.notifications[0].kind.target(),crate::notification::Target::Record(crate::notification::RecordId::new(&state.records[0])));
-        assert_eq!(state.logs.iter().filter(|log|log.contains("6 电池")).count(),1);
+        assert_eq!(state.logs.iter().filter(|log|log.event==LogEvent::Win && log.contains("6 电池")).count(),1);
+        assert!(state.logs.iter().any(|log|log.event==LogEvent::Win && log.contains("中奖：主播 星河放映厅 · 抽奖 3 · ")));
+        let draws:Vec<_>=state.logs.iter().filter(|log|log.event==LogEvent::Winners).collect();
+        assert!(draws.iter().any(|log|log.contains("完整名单 1 人") && log.contains("UID 8")));
+        assert_eq!(draws.iter().filter(|log|log.contains("6 电池") && log.contains("UID 1（本人）")).count(),1);
         drop(state);
         // 重放时仅补充类型，持久化后不再次提醒，也不改写个人所得。
         let typed=json!({"lot_id":3,"rp_type":3,"winner_info":[[1]]});
@@ -1785,7 +2683,7 @@ fn has_time(v:&Value)->bool {
         let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();rt.block_on(async {
             let api=Api::new(String::new(),Arc::new(AtomicBool::new(false))).unwrap().with_test_endpoint(server.endpoint.clone());
             api.get(LIVE,"/prime",&[]).await.unwrap();api.set_request_gap_ms(1500);
-            // 固定补查截止时间只剩最多一秒，而限速等待至少 1.5 秒，发送前必须过期。
+            // 上一次放行后需间隔 1.5 秒，补查窗口最多还剩一秒。回环服务应只收到预热请求。
             let row=Record{kind:"red".into(),end:now()-crate::ledger::RESULT_RECOVERY_SECONDS+1,..sample_row()};
             let response=tokio::time::timeout(Duration::from_secs(3),api.before(row.result_deadline()).get(LIVE,"/xlive/lottery-interface/v1/popularityRedPocket/RedPocketGetWinners",&[("lot_id",row.id.to_string())])).await.unwrap();
             assert_eq!(response.unwrap_err().to_string(),"抽奖已结束，取消请求");
@@ -1799,6 +2697,7 @@ fn has_time(v:&Value)->bool {
         row=Record{kind:"red".into(),..sample_row()};assert_eq!(lottery_result::apply(&mut row,&json!({"winner_list":[{"uid":9}]})),None);assert_eq!(row.status,"joined");assert_eq!(lottery_result::apply(&mut row,&json!({"winner_list":[{"uid":1}]})),Some(Change::Won));
         assert_eq!(lottery_result::apply(&mut row,&json!({"winner_list":[{"uid":1}]})),None);
     }
+    // 普通错误即使文案与本地取消相同也要可见，带上下文的本地取消仍按实际错误类型分类。
     #[test]fn optional_logs_read_hot_config_and_keep_errors_visible(){
         let config=runtime_config(Config::default());let view=Arc::new(Mutex::new(crate::model::View::default()));
         for event in [LogEvent::Discovery,LogEvent::Skipped,LogEvent::Room] {event_log(&view,event,"visible");}
@@ -1807,8 +2706,11 @@ fn has_time(v:&Value)->bool {
         view.lock().unwrap().configure_logs(config.lock().unwrap().config.clone());
         for event in [LogEvent::Discovery,LogEvent::Skipped,LogEvent::Room] {event_log(&view,event,"hidden");}
         event_log(&view,LogEvent::Always,"network/safety/win");assert_eq!(view.lock().unwrap().logs.len(),4);
-        assert!(!local_skip("网络连接失败或超时"));assert!(!local_skip("资格字段缺失"));assert!(!local_skip("弹幕认证失败"));assert!(!local_skip("提交网络异常，结果未知；不自动重提"));
-        assert!(local_skip("监控已暂停"));assert!(local_skip("自动关注已关闭，取消未发送请求"));
+        for reason in ["网络连接失败或超时","资格字段缺失","弹幕认证失败","提交网络异常，结果未知；不自动重提","监控已暂停"] {
+            assert_eq!(skip_event(&anyhow::anyhow!(reason)),LogEvent::Always);
+        }
+        let local=anyhow::Error::new(LocalCancellation("本地取消文案可独立调整")).context("复核失败");
+        assert_eq!(skip_event(&local),LogEvent::Skipped);
         config.lock().unwrap().log_skipped=true;
         view.lock().unwrap().configure_logs(config.lock().unwrap().config.clone());
         event_log(&view,LogEvent::Skipped,"restored");assert_eq!(view.lock().unwrap().logs.len(),5);
@@ -1816,6 +2718,7 @@ fn has_time(v:&Value)->bool {
     #[test]fn policy_skips_distinguish_known_conditions_from_unsafe_payloads(){
         for (kind,v) in [
             ("anchor",json!({"join_type":1})),
+            ("anchor",json!({"join_type":2,"require_type":1})),
             ("anchor",json!({"join_type":0,"gift_num":1})),
             ("red",json!({"receive_type":1})),
             ("red",json!({"receive_type":0,"rp_type":3,"join_requirement":2,"_fans":false})),
@@ -1844,8 +2747,10 @@ fn has_time(v:&Value)->bool {
         let mut ledger=Ledger::default();ledger.rows=vec![row.clone()];let config=runtime_config(Config{log_skipped:false,..Default::default()});let view=Arc::new(Mutex::new(crate::model::View::default()));
         // 相同记录在访问存储前返回，因此本测试既不写真实历史文件，也不使用网络。
         view.lock().unwrap().configure_logs(config.lock().unwrap().config.clone());
-        skip_row(&mut ledger,&view,row.clone(),Some(&row),row.detail.clone()).unwrap();assert_eq!(ledger.rows,vec![row]);assert!(view.lock().unwrap().logs.is_empty());
+        let mut entry=ledger.entry(1,2,"anchor",3).unwrap();
+        skip_row(&mut entry,&view,row.clone(),Some(&row),LocalCancellation(crate::ledger::MONITOR_ONLY).into()).unwrap();assert_eq!(ledger.rows,vec![row]);assert!(view.lock().unwrap().logs.is_empty());
     }
+    // 这里验证下一次发现是否允许重新判断。发送标记决定是否保留防重状态，用例本身不会发起重试。
     #[test]fn participation_failure_retries_only_when_post_never_started(){
         let mut row=Record{status:"uncertain".into(),end:now()+600,updated:now(),..sample_row()};
         for message in ["监控已暂停","缺少CSRF凭据","设置关闭","签名GET失败"] {
@@ -1872,6 +2777,7 @@ fn has_time(v:&Value)->bool {
         {let mut cfg=shared.lock().unwrap();cfg.auto_anchor=true;cfg.ignore_follow=true;}
         assert!(write_guard(&shared,&room,"anchor","奖品",end,false,&v).is_err());
     }
+    // 用单槽队列依次验证容量恢复后的顺序、主动停止时的正常放弃和接收端意外退出时的错误。
     #[tokio::test]async fn result_pressure_waits_in_order_and_distinguishes_stop_and_close(){
         let (tx,mut rx)=mpsc::channel(1);
         let stop=AtomicBool::new(false);
@@ -1891,6 +2797,96 @@ fn has_time(v:&Value)->bool {
         drop(rx);stop.store(false,Ordering::Relaxed);
         assert!(send_result(&tx,event(5),&stop).await.is_err());
     }
+    #[test]
+    fn offline_red_tracks_activity_without_changing_live_status() {
+        let cfg=Config{offline_red:true,red_poll_seconds:60,offline_poll_seconds:240,..Default::default()};
+        let status=|live|RoomInfo{id:12,anchor:77,name:String::new(),title:None,live_time:None,live};
+        let found=PollOutcome{anchor:None,red:Some(Ok(true))};
+        let empty=PollOutcome{anchor:None,red:Some(Ok(false))};
+        for live in [0,2] {
+            let mut room=Room::new(12);
+            apply_room_info(&mut room,status(1),&cfg,100);
+            found.schedule(&mut room,&cfg,101);
+            apply_room_info(&mut room,status(live),&cfg,110);
+            assert_eq!(room.due(),0);
+            assert!(room.wants_socket()&&room.accepts_hint(true)&&!room.accepts_hint(false));
+            found.schedule(&mut room,&cfg,111);
+            assert_eq!((room.live,room.due(),room.status_next),(live,171,350));
+            assert!(!went_live(&room,&status(live))&&went_live(&room,&status(1)));
+            PollOutcome{anchor:None,red:Some(Err(anyhow::anyhow!("timeout")))}.schedule(&mut room,&cfg,171);
+            assert!(room.wants_socket());
+            assert_eq!(room.due(),231);
+            room.hint(true,190);
+            empty.schedule(&mut room,&cfg,191);
+            assert!(room.wants_socket()&&room.due()==0);
+            poll_started(std::slice::from_mut(&mut room),12);
+            empty.schedule(&mut room,&cfg,192);
+            assert_eq!((room.due(),room.status_next),(432,350));
+            assert!(!room.wants_socket());
+            found.schedule(&mut room,&cfg,432);
+            assert!(room.wants_socket());
+            assert_eq!(room.due(),492);
+            apply_room_info(&mut room,RoomInfo{anchor:78,..status(live)},&cfg,440);
+            assert!(!room.wants_socket());
+            assert_eq!(room.due(),0);
+        }
+    }
+
+    #[test]
+    fn offline_red_settings_preserve_elapsed_time_and_disable_pending_hints() {
+        let cfg=Config{offline_red:true,red_poll_seconds:60,offline_poll_seconds:240,..Default::default()};
+        let mut room=Room::new(12);
+        apply_room_info(&mut room,RoomInfo{id:12,anchor:77,name:String::new(),title:None,live_time:None,live:2},&cfg,100);
+        let found=PollOutcome{anchor:None,red:Some(Ok(true))};
+        found.schedule(&mut room,&cfg,100);
+        let faster=Config{red_poll_seconds:30,..cfg.clone()};
+        timing::reschedule(&mut room,&cfg,&faster,115);
+        assert_eq!((room.due(),room.status_next),(130,340));
+        let shorter=Config{red_poll_seconds:120,offline_poll_seconds:45,..cfg.clone()};
+        timing::reschedule(&mut room,&faster,&shorter,116);
+        assert_eq!((room.due(),room.status_next),(145,145));
+        room.hint(true,117);
+        let disabled=Config{offline_red:false,..shorter.clone()};
+        timing::reschedule(&mut room,&shorter,&disabled,118);
+        found.schedule(&mut room,&disabled,119);
+        assert!(!room.urgent()&&!room.wants_socket());
+        assert_eq!(room.due(),u64::MAX);
+        timing::reschedule(&mut room,&disabled,&shorter,120);
+        assert!(!room.wants_socket());
+        assert_eq!(room.due(),0);
+    }
+
+    #[tokio::test]
+    async fn offline_red_only_polls_valid_active_packets_and_never_checks_anchor() -> Result<()> {
+        let server=local_server(|request,_| {
+            assert!(request.starts_with("GET ")&&request.contains("RedPocketActiveList"));
+            if request.contains("room_id=12") {json!({"list":[{"lot_id":3,"time":90}]})}
+            else {json!({"list":[{"lot_id":4,"lot_status":2},{"lot_id":5,"time":0},
+                {"lot_id":6,"winner_list":[{"uid":7}]},{"lot_id":7,"room_id":99}]})}
+        });
+        let api=Api::new(String::new(),Arc::new(AtomicBool::new(false)))?.with_test_endpoint(server.endpoint.clone());
+        let cfg=Config{rooms:vec![12,13],offline_red:true,websocket_limit:0,..Default::default()};
+        let config=runtime_config(cfg.clone());
+        let (tx,mut rx)=mpsc::channel(8);
+        for (id,live) in [(12,0),(13,2)] {
+            let mut room=configured_room(&config,id);
+            apply_room_info(&mut room,RoomInfo{id,anchor:77,name:String::new(),title:None,live_time:None,live},&cfg,100);
+            let result=poll_room(&api,&room,&tx,&config).await;
+            assert!(result.anchor.is_none());
+            result.schedule(&mut room,&cfg,100);
+            assert_eq!(room.due(),if id==12 {160}else{340});
+            assert_eq!(room.red_active,id==12);
+        }
+        assert!(matches!(rx.try_recv(),Ok(Work::Lottery{kind:"red",value,..}) if value["lot_id"]==3));
+        let disabled=Config{offline_red:false,..cfg.clone()};
+        publish_config(&config,disabled)?;
+        let mut room=configured_room(&config,12);
+        apply_room_info(&mut room,RoomInfo{id:12,anchor:77,name:String::new(),title:None,live_time:None,live:0},&cfg,200);
+        assert!(poll_room(&api,&room,&tx,&config).await.red.is_none());
+        assert_eq!(server.requests.lock().unwrap().len(),2);
+        Ok(())
+    }
+
     #[test]fn poll_results_reset_idle_and_back_off_only_the_failed_kind(){
         let cfg=Config{poll_seconds:10,red_poll_seconds:12,idle_enabled:true,idle_after_seconds:60,..Default::default()};
         let mut room=Room::new(1);room.live=1;room.checked=true;room.last_red=1;
@@ -1903,6 +2899,7 @@ fn has_time(v:&Value)->bool {
         PollOutcome{anchor:None,red:Some(Ok(false))}.schedule(&mut room,&cfg,521);
         assert_eq!((room.next,room.red_next,room.last_red),(530,533,500));
     }
+    // 把关键词分别放到奖品数量、单个名称长度和总展示长度的截断点之外，筛选仍应命中完整奖池。
     #[test]fn full_pool_matches_beyond_every_display_limit(){
         for (count,width,prefix) in [(12,1,0),(0,1,36),(6,30,0)] {
             let mut gifts=vec![json!({"gift_name":"星".repeat(width)});count];
@@ -1949,4 +2946,9 @@ fn has_time(v:&Value)->bool {
     #[test]fn polling_uses_the_correct_live_state(){let cfg=Config{poll_seconds:15,offline_poll_seconds:90,..Default::default()};assert_eq!(poll_interval(&cfg,1),15);assert_eq!(poll_interval(&cfg,0),90);}
     #[test]fn conflicting_lottery_ids_are_rejected(){assert!(lottery_id("red",&json!({"lot_id":10,"lottery_id":20})).is_err());assert_eq!(lottery_id("red",&json!({"lottery_id":"10"})).unwrap(),10);}
     #[test]fn monitor_records_do_not_block_later_participation(){for status in ["found","skipped","ended"]{assert!(!submitted(status));}for status in ["uncertain","joined","win","lose","result_unknown"]{assert!(submitted(status));}}
+    #[test]fn submitted_matches_shared_statuses_for_every_state(){
+        for status in ["found","skipped","ended","uncertain","rejected","joined","win","lose","result_unknown","other",""] {
+            assert_eq!(submitted(status),SUBMITTED_STATUSES.contains(&status),"status {status:?}");
+        }
+    }
 }

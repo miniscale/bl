@@ -1,3 +1,5 @@
+//! 用内存中的对端控制消息顺序，并从调度器接收端核对事件及连接代次。
+//! 收发测试缩短心跳周期。退避测试直接设置认证与回复时间，沿用生产环境的周期计算。
 use super::*;
 use std::sync::{Arc, Mutex};
 use tokio::io::{duplex, DuplexStream};
@@ -7,6 +9,7 @@ const PERIOD: Duration = Duration::from_millis(100);
 type Events = mpsc::Receiver<(u64, u64, SocketEvent)>;
 type Peer = WebSocketStream<DuplexStream>;
 
+// 固定房间和连接代次，接收辅助函数逐次断言这两个值，避免事件内容正确却投递到另一连接的假通过。
 fn mock_session() -> (Session, Events) {
     let (sender, receiver) = mpsc::channel(8);
     let session = Session {
@@ -21,14 +24,17 @@ fn mock_session() -> (Session, Events) {
     (session, receiver)
 }
 
-// 双向内存流通过真实 WebSocket 编解码，不需要账号或外部服务器。
-async fn start() -> (Peer, Events) {
+// 双向内存流跳过网络握手，保留 WebSocket 帧和业务包编解码。先读走首个请求，
+// 由各用例决定何时回复，便于分别观察认证前后的行为。
+async fn start() -> (Peer, Events, Api) {
     let (local, remote) = duplex(8192);
     let client = WebSocketStream::from_raw_socket(local, Role::Client, None).await;
     let mut server = WebSocketStream::from_raw_socket(remote, Role::Server, None).await;
     let (mut session, events) = mock_session();
+    let api = Api::new(String::new(), Default::default()).unwrap();
+    let worker = api.clone();
     tokio::spawn(async move {
-        let result = session.exchange(client, 12, "mock-key", PERIOD).await;
+        let result = session.exchange(client, 12, "mock-key", PERIOD, &worker).await;
         session.finish(0, result).await;
     });
     let auth = recv(&mut server).await.into_data();
@@ -36,7 +42,7 @@ async fn start() -> (Peer, Events) {
     let data: Value = serde_json::from_slice(&auth[16..]).unwrap();
     assert_eq!(data["roomid"], 31368705);
     assert_eq!(data["key"], "mock-key");
-    (server, events)
+    (server, events, api)
 }
 
 async fn recv(peer: &mut Peer) -> Message {
@@ -60,9 +66,11 @@ fn packet(op: u32, body: &[u8]) -> Message {
     Message::Binary(codec::encode(op, body).into())
 }
 
+// 先发送一条过早的业务消息，再把两份认证回复拼在同一帧中。
+// 最后一条开奖消息应排在正常关闭之前，且队列中只能出现一次 Open。
 #[tokio::test]
 async fn auth_precedes_heartbeat_and_last_lottery_precedes_close() {
-    let (mut peer, mut events) = start().await;
+    let (mut peer, mut events, _) = start().await;
     peer.send(packet(5, br#"{"cmd":"ANCHOR_LOT_START"}"#))
         .await
         .unwrap();
@@ -92,9 +100,10 @@ async fn auth_precedes_heartbeat_and_last_lottery_precedes_close() {
     assert!(events.is_empty());
 }
 
+// 每次收到心跳都返回普通聊天消息，验证有网络流量也不能代替业务心跳回复。
 #[tokio::test]
 async fn ordinary_messages_do_not_hide_missing_heartbeat_replies() {
-    let (mut peer, mut events) = start().await;
+    let (mut peer, mut events, _) = start().await;
     peer.send(packet(8, br#"{"code":0}"#)).await.unwrap();
     assert!(matches!(event(&mut events).await, SocketEvent::Open));
     for _ in 0..2 {
@@ -108,9 +117,10 @@ async fn ordinary_messages_do_not_hide_missing_heartbeat_replies() {
     );
 }
 
+// 认证被拒时只应收到带错误码的关闭事件，服务端原文不应出现在错误说明里。
 #[tokio::test]
 async fn rejected_auth_never_reports_connected_or_exposes_server_text() {
-    let (mut peer, mut events) = start().await;
+    let (mut peer, mut events, api) = start().await;
     peer.send(packet(8, br#"{"code":-101,"message":"mock-key"}"#))
         .await
         .unwrap();
@@ -118,10 +128,14 @@ async fn rejected_auth_never_reports_connected_or_exposes_server_text() {
         panic!()
     };
     assert!(error.contains("-101") && !error.contains("mock-key"));
+    assert!(api.take_login_check());
+    assert!(!api.expired());
     assert_eq!(retry.delay, 30);
     assert!(events.is_empty());
 }
 
+// 模拟 Windows 连接重置，核对日志中的房主名称、错误码出现次数和等待时间，
+// 再用含重复项和无效项的新列表验证地址轮换及回绕。
 #[test]
 fn reset_is_reported_once_and_retry_rotates_only_among_trusted_hosts() {
     let (session, _) = mock_session();
@@ -130,8 +144,13 @@ fn reset_is_reported_once_and_retry_rotates_only_among_trusted_hosts() {
         panic!()
     };
     let view = Arc::new(Mutex::new(crate::model::View::default()));
+    view.lock().unwrap().rooms.push(crate::model::RoomSnapshot {
+        source: 631, id: 31368705, name: "星河放映厅".into(), ..Default::default()
+    });
     retry.report(&view, 31368705, reason);
-    let state = view.lock().unwrap();
+    let mut state = view.lock().unwrap();
+    let warning = state.logs.take_warning().unwrap();
+    assert!(warning.contains("星河放映厅") && !warning.contains("31368705"));
     assert_eq!(state.logs.len(), 1);
     let log = &state.logs[0];
     assert_eq!(log.event, LogEvent::Always);
@@ -152,6 +171,7 @@ fn reset_is_reported_once_and_retry_rotates_only_among_trusted_hosts() {
     assert!(choose_url(&json!({"host_list":[{"host":"invalid.test"}]}), None).is_err());
 }
 
+// 每轮都模拟连接已打开四个周期。只在最后一轮补上心跳回复，验证退避从上限回到下限。
 #[test]
 fn rapid_resets_back_off_until_heartbeat_is_stable() {
     let mut previous = 0;

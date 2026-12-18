@@ -35,6 +35,12 @@ fn load_from(path: PathBuf) -> Result<Config> {
     c.validate().context(format!("校验配置文件失败：{}", path.display()))?; Ok(c)
 }
 pub fn save(config: &Config) -> Result<()> { save_to(config, dir()) }
+// 导出直接序列化传入的配置，不轮换本地配置备份，也不包含单独保存的账号凭据。
+pub(crate) fn export_config(config: &Config, directory: &Path) -> Result<()> {
+    let data = serde_json::to_vec_pretty(config)?;
+    fs::create_dir_all(directory)?;
+    atomic_write(&directory.join("export-config.json"), &data)
+}
 fn save_to(config: &Config, directory: PathBuf) -> Result<()> {
     // 校验副本以免修改调用方草稿；旧文件备份成功后才写临时文件并替换目标。
     let path = directory.join("config.json");
@@ -57,7 +63,8 @@ fn save_to(config: &Config, directory: PathBuf) -> Result<()> {
     atomic_write(&path, &data)
 }
 
-/// 独占创建唯一临时文件并刷盘；失败只清理本次临时文件，保留原数据。
+/// 在目标目录独占创建临时文件，写完并同步到磁盘后关闭句柄，再通过重命名提交。
+/// 临时文件重名时拒绝覆盖。目标文件可以被替换，提交失败时只尝试清理本次创建的临时文件。
 pub(crate) fn atomic_write(path:&Path,data:&[u8])->Result<()> {
     use std::{io::Write,sync::atomic::{AtomicU64,Ordering}};
     static SEQUENCE:AtomicU64=AtomicU64::new(0);
@@ -70,7 +77,7 @@ pub(crate) fn atomic_write(path:&Path,data:&[u8])->Result<()> {
 }
 /// DPAPI 不弹出交互窗口；复制返回内容后用 LocalFree 释放系统分配的内存。
 /// 凭据与 Windows 用户绑定，不能视为跨账号或跨机器的可移植密文。
-fn crypt(data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+pub(crate) fn crypt(data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     unsafe {
         let input=CRYPT_INTEGER_BLOB { cbData: data.len().try_into()?, pbData:data.as_ptr() as *mut u8 };
         let mut output:CRYPT_INTEGER_BLOB=std::mem::zeroed();
@@ -102,13 +109,14 @@ pub fn load_cookie()->Result<String> {
     String::from_utf8(decrypted)
         .context(format!("解码账号凭据失败：{}", path.display()))
 }
+// 旧版只配置一个轮询周期。先判断字段是否缺失，以免反序列化补上的默认值掩盖这个区别。
 fn native_config(root:serde_json::Value)->serde_json::Result<Config> {
     let shared_interval=root.get("red_poll_seconds").is_none();
     let mut c:Config=serde_json::from_value(root)?;
     if shared_interval {c.red_poll_seconds=c.poll_seconds;}
     Ok(c)
 }
-/// 支持原生数字房间数组及旧脚本的房间对象数组，也接受外层 config 包装。
+/// 测试入口默认按已暂停监控处理，只返回转换后的配置。
 #[cfg(test)]
 pub fn import(text:&str)->Result<Config> {
     import_with_monitor(text,false)
@@ -117,15 +125,17 @@ pub fn import(text:&str)->Result<Config> {
 pub fn import_with_monitor(text:&str,monitoring:bool)->Result<Config> {
     Ok(import_settings(text,monitoring)?.0)
 }
+/// 支持原生房间号数组、旧脚本房间对象和外层 config 包装。返回配置及可选的范围变更提示。
 pub fn import_settings(text:&str,monitoring:bool)->Result<(Config,Option<&'static str>)> {
-    // 在 Config::validate 截断数值之前拒绝显式越界值和错误类型。
-    crate::settings::validate_import(text)?;
-    let v:serde_json::Value=serde_json::from_str(text)?;
+    // 先严格检查原生设置。脚本字段使用另一套键名，转换后再交给 Config::validate 规范化。
+    let v:serde_json::Value=serde_json::from_str(text).context("配置文件 JSON 格式无效")?;
     let root=v.get("config").unwrap_or(&v);
+    crate::settings::validate_fields(root)?;
     let rooms=root.get("rooms").and_then(|x|x.as_array()).context("配置缺少rooms数组")?;
     let script=v["schema"]=="bili-lottery-config";
     if script {anyhow::ensure!(v["version"]==1,"不支持的脚本配置版本");}
     let restricted=root.get("onlyCurrentRoom").map(|x|x.as_bool().context("onlyCurrentRoom 必须是布尔值")).transpose()?.unwrap_or(false);
+    // 部分脚本也使用纯数字数组。脚本标记或「仅当前房间」限制都会使导入走下方要求暂停监控的分支。
     if !script&&!restricted&&rooms.iter().all(|r|r.is_number()) {
         let mut c=native_config(root.clone())?;
         c.validate()?;return Ok((c,None));
@@ -169,15 +179,17 @@ pub fn import_settings(text:&str,monitoring:bool)->Result<(Config,Option<&'stati
     c.poll_seconds=number("pollInterval",if script {10}else{c.poll_seconds})?;
     c.idle_enabled=flag(root,"idleRoomEnabled",script)?;
     c.idle_after_seconds=number("idleRoomMinutes",600)?;
-    // 脚本引入未开播复查周期之前，闲置阈值以分钟保存。
+    // 新版脚本仍沿用 idleRoomMinutes 键名，但与 dormantPollSeconds 同时出现时已按秒保存。
+    // 只有旧脚本显式给出的分钟数需要换算，缺省值 600 本身就是秒数。
     if root.get("dormantPollSeconds").is_none() && root.get("idleRoomMinutes").is_some() {
         c.idle_after_seconds=c.idle_after_seconds.saturating_mul(60);
     }
     c.idle_poll_seconds=number("idlePollSeconds",240)?;
     c.urgent_join_seconds=number("urgentJoinSeconds",30)?;
+    // 随机窗口允许小数分钟，先换算再取整，避免丢掉不足一分钟的等待时间。
     if let Some(minutes)=root.get("randomJoinMinutes") {
         let minutes=minutes.as_f64().context("随机参与窗口必须是数字")?;
-        c.join_window_seconds=(minutes.clamp(0.,60.)*60.).round() as u64;
+        c.join_window_seconds=(minutes.max(0.)*60.).round() as u64;
     } else if script {c.join_window_seconds=60;}
     c.red_poll_seconds=number("redPollSeconds",c.red_poll_seconds)?;
     c.offline_poll_seconds=number("dormantPollSeconds",c.offline_poll_seconds)?;
@@ -187,6 +199,7 @@ pub fn import_settings(text:&str,monitoring:bool)->Result<(Config,Option<&'stati
     c.log_detail_limit=number("logDetailLimit",c.log_detail_limit as u64)? as usize;
     c.history_display_limit=number("recordLimit",c.history_display_limit)?;
     c.log_level=match number("logMinLevel",0)? {0=>"all",1=>"normal",2=>"important",_=>anyhow::bail!("脚本日志级别无效")}.into();
+    // 桌面端没有浏览器当前页的概念。保留房间列表，关闭可能扩大操作范围的自动选项。
     let notice=if restricted {
         c.auto_anchor=false;c.auto_red=false;c.auto_follow=false;
         Some("已导入。桌面端无法限定浏览器当前房间，已关闭自动参与和自动关注，请核对房间范围后手动开启。")
@@ -196,6 +209,26 @@ pub fn import_settings(text:&str,monitoring:bool)->Result<(Config,Option<&'stati
 // 测试使用独立临时目录；覆盖受限读取、导入兼容、配置往返和 DPAPI 往返。
 #[cfg(test)]mod tests {
     use super::*;
+    #[test]
+    fn failed_export_keeps_the_previous_copy() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("bili-export-{}-{}", std::process::id(), crate::model::now()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("export-config.json");
+        let mut config = Config::default();
+        export_config(&config, &dir).unwrap();
+        let original = fs::read(&path).unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        config.rooms = vec![999];
+        assert!(export_config(&config, &dir).is_err());
+        drop(lock);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        export_config(&config, &dir).unwrap();
+        assert_eq!(load_from(path.clone()).unwrap().rooms, [999]);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
     #[test]fn bounded_reads_preserve_missing_locked_and_oversized_file_errors(){
         use std::os::windows::fs::OpenOptionsExt;
         let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();

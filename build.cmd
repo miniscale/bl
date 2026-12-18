@@ -2,10 +2,11 @@
 setlocal
 rem 从脚本目录构建，避免调用者的当前目录影响相对路径。
 cd /d "%~dp0" || exit /b 1
-rem Use a writable test directory even if the system TEMP is restricted.
+rem 测试与编译共用项目内的临时目录，避免系统临时目录不可写。
 set "TEMP=%CD%\target\tmp"
 set "TMP=%TEMP%"
 if not exist "%TEMP%" mkdir "%TEMP%" || exit /b 1
+rem 默认限制并行度并减少调试与增量产物；调用方已设置的 Cargo 环境选项优先。
 if not defined CARGO_BUILD_JOBS set "CARGO_BUILD_JOBS=4"
 if not defined CARGO_PROFILE_DEV_DEBUG set "CARGO_PROFILE_DEV_DEBUG=0"
 if not defined CARGO_PROFILE_TEST_DEBUG set "CARGO_PROFILE_TEST_DEBUG=0"
@@ -16,6 +17,7 @@ if errorlevel 1 (
   echo Rust Cargo was not found. Install Rust, reopen your terminal, and run this file again.
   exit /b 1
 )
+rem --debug 直接走只编译分支；--test 运行测试后退出，空参数才继续制作发布副本。
 if /i "%~1"=="--debug" goto debug
 if not "%~1"=="" if /i not "%~1"=="--test" (
   echo Usage: build.cmd [--test ^| --debug]
@@ -27,12 +29,14 @@ if errorlevel 1 exit /b 1
 if /i "%~1"=="--test" exit /b 0
 cargo build --release --locked
 if errorlevel 1 exit /b 1
+rem 发布副本从 Cargo 的实际目标目录获取，兼容调用方自定义 CARGO_TARGET_DIR。
 if defined CARGO_TARGET_DIR (
   set "BILI_RELEASE_EXE=%CARGO_TARGET_DIR%\release\bili-lottery-desktop.exe"
 ) else (
   set "BILI_RELEASE_EXE=%CD%\target\release\bili-lottery-desktop.exe"
 )
-rem Verify the manifest on a staging copy before replacing the installed program.
+rem 在发布副本上写入并回读清单，验证通过后才替换 dist 中的程序。
+rem Cargo 产物保持原样，写入或校验失败时也能保留上次发布的程序。
 if not exist "dist" mkdir "dist" || exit /b 1
 set "STAGED=%CD%\dist\bili-lottery-desktop.new.exe"
 copy /b /y "%BILI_RELEASE_EXE%" "%STAGED%" >nul || exit /b 1
