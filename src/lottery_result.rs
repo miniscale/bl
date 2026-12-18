@@ -249,6 +249,11 @@ pub fn apply(row: &mut Record, raw: &Value) -> Option<Change> {
             won = true;
             complete = false;
             if !red {
+                if let Some(image) = crate::lottery_info::award_image_item(user)
+                    .or_else(|| crate::lottery_info::award_image(raw))
+                {
+                    row.info.prize_image_url = Some(image);
+                }
                 break;
             }
             // 同一响应可能有多个兼容名单。红包继续查找更强的本人奖品证据，证据同级时保留第一项。
@@ -411,6 +416,28 @@ mod tests {
     }
 
     #[test]
+    fn anchor_win_keeps_only_a_verified_prize_image_source() {
+        let mut row = Record {
+            uid: 99, room: 7, kind: "anchor".into(), id: 8,
+            title: "限定周边".into(), status: "joined".into(), detail: String::new(),
+            end: 100, updated: 1, info: LotteryInfo::default(),
+        };
+        let raw = json!({"award_num":1,"total_num":1,"award_users":[{
+            "uid":99,"award_pic":"https://s1.hdslb.com/bfs/live/prize.png"
+        }]});
+        assert_eq!(apply(&mut row, &raw), Some(Change::Won));
+        assert_eq!(row.info.prize_image_url.as_deref(), Some("https://s1.hdslb.com/bfs/live/prize.png"));
+
+        let mut untrusted = Record { status: "joined".into(), ..row };
+        untrusted.info.prize_image_url = None;
+        let raw = json!({"award_num":1,"total_num":1,"award_users":[{
+            "uid":99,"award_pic":"https://not-bilibili.example/prize.png"
+        }]});
+        assert_eq!(apply(&mut untrusted, &raw), Some(Change::Won));
+        assert_eq!(untrusted.info.prize_image_url, None);
+    }
+
+    #[test]
     fn partial_ambiguous_and_malformed_lists_cannot_prove_a_loss() {
         for raw in [
             json!({"lot_status":2,"award_num":1}),
@@ -430,7 +457,9 @@ mod tests {
         ] {
             let mut row = red();
             assert_eq!(apply(&mut row, &raw), None);
-            assert_eq!(row, red());
+            let mut expected = red();
+            expected.info.prize_image_url = row.info.prize_image_url.clone();
+            assert_eq!(row, expected);
         }
         let mut row = red();
         let users: Vec<_> = (100..5100).map(|id| json!([id])).collect();

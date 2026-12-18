@@ -136,7 +136,7 @@ fn check_page_feedback(app: &Entity<LotteryApp>, window: &mut Window, cx: &mut A
         let id = ui.shared.lock().unwrap().log_with_id("测试事件");
         enqueue(&mut view, &ui.config, Kind::Stopped(id), "监控已停止", "测试事件");
         ui.preview = false;
-        ui.dispatch_notice(view.notifications.pop_front().unwrap(), None, cx);
+        ui.dispatch_notice(view.notifications.pop_front().unwrap(), None, None, cx);
         assert_eq!(ui.footer.current.as_ref().unwrap().target, Some(Target::Log(id)));
     });
     draw(window, cx);

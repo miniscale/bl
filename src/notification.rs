@@ -57,6 +57,8 @@ pub struct Notice {
     pub kind: Kind,
     pub title: String,
     pub body: String,
+    /// 来源已校验的可选图片地址；在队列内携带，避免通知派发早于账本视图刷新时丢图。
+    pub image_url: Option<String>,
     created: Instant,
     in_app_only: bool,
 }
@@ -111,11 +113,16 @@ pub fn enqueue_live(view: &mut View, config: &Config, source: u64, room: u64, an
 /// 通过开关检查后先清理过期项。满队列优先淘汰最早的普通提醒。
 /// 如果全是优先提醒，直接丢弃新来的普通提醒，新的优先提醒则替换最早的一条。
 pub fn enqueue(view: &mut View, config: &Config, kind: Kind, title: impl AsRef<str>, body: impl AsRef<str>) {
+    enqueue_with_image(view, config, kind, title, body, None);
+}
+
+pub fn enqueue_with_image(view: &mut View, config: &Config, kind: Kind, title: impl AsRef<str>, body: impl AsRef<str>, image_url: Option<String>) {
     if !kind.enabled(config) { return; }
     queue(view, Notice {
         kind,
         title: title.as_ref().chars().take(120).collect(),
         body: body.as_ref().chars().take(500).collect(),
+        image_url,
         created: Instant::now(),
         in_app_only: !config.notifications_enabled,
     });
@@ -320,6 +327,18 @@ mod tests {
         for i in 0..QUEUE_LIMIT { enqueue(&mut view,&cfg,Kind::Discovery(key(i as u64)),"发现",""); }
         assert_eq!(view.notifications.len(),QUEUE_LIMIT);
         assert_eq!(view.notifications[0].kind,failed);
+    }
+    #[test]
+    fn optional_image_source_survives_queue_and_in_app_fallback() {
+        let cfg=Config::default();
+        let mut view=View::default();
+        let source="https://i0.hdslb.com/bfs/live/prize.png".to_string();
+        enqueue_with_image(&mut view,&cfg,WIN,"中奖","奖品",Some(source.clone()));
+        let notice=take_ready(&mut view,&cfg,false,true,false).unwrap();
+        assert_eq!(notice.image_url.as_deref(),Some(source.as_str()));
+        notice.defer_in_app(&mut view);
+        let restored=take_ready(&mut view,&cfg,false,false,true).unwrap();
+        assert_eq!(restored.image_url.as_deref(),Some(source.as_str()));
     }
     #[test]
     fn unicode_fields_remain_valid_and_terminated() {

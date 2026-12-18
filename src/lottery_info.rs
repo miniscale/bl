@@ -7,6 +7,7 @@ use serde_json::Value;
 const INTIMACY_TITLE: &str = "亲密度红包";
 const BATTERY_TITLE: &str = "电池红包";
 const CAPTAIN_TITLE: &str = "舰长红包";
+const RED_PACKET_ICON: &str = "https://i0.hdslb.com/bfs/live/3ac6dc0ee94f052aa58a502762ab4c8ea77e07f3.png";
 
 fn captain_gift(name: &str) -> bool {
     if matches!(name, "舰长" | CAPTAIN_TITLE | "上舰") {
@@ -54,6 +55,9 @@ pub struct LotteryInfo {
     pub host: String,
     pub sender: String,
     pub awards: String,
+    /// 中奖通知使用的奖品图；只保存经官方 CDN 校验的来源地址，图片本体由通知缓存管理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prize_image_url: Option<String>,
     /// 红包整个奖池的价值，单位为百分之一电池，非参与费用或本人所得。
     pub total_price: Option<u64>,
     pub requirement: String,
@@ -172,6 +176,25 @@ fn red_awards(v: &Value) -> String {
     }
 }
 
+// 优先从开奖响应奖项中选取官方图片地址。未经校验的链接不进入账本，也不会被通知请求。
+pub(crate) fn award_image_item(item: &Value) -> Option<String> {
+    ["gift_pic", "giftPic", "award_pic", "awardPic", "pic"]
+        .into_iter()
+        .find_map(|key| crate::medal_avatar::normalize_url(text(&item[key]).trim()))
+}
+
+pub(crate) fn award_image(v: &Value) -> Option<String> {
+    for key in ["awards", "award_list", "awardList"] {
+        let awards = &v[key];
+        if let Some(items) = awards.as_array() {
+            if let Some(url) = items.iter().find_map(award_image_item) { return Some(url); }
+        } else if let Some(items) = awards.as_object() {
+            if let Some(url) = items.values().find_map(award_image_item) { return Some(url); }
+        }
+    }
+    award_image_item(v)
+}
+
 fn requirement(kind: &str, v: &Value) -> String {
     let hint = first(&[
         &v["require_text"],
@@ -274,8 +297,15 @@ impl LotteryInfo {
             info.total_price = price
                 .as_u64()
                 .or_else(|| price.as_str()?.trim().parse().ok());
+            // 亲密度红包不提供奖品图；其他红包通知沿用接口 icon_url 的稳定官方图标。
+            if info.red_title() != Some(INTIMACY_TITLE) {
+                info.prize_image_url = Some(RED_PACKET_ICON.into());
+            }
         } else if kind == "anchor" && num(&v["award_num"]) > 0 {
             info.awards = format!("{} 份", num(&v["award_num"]));
+        }
+        if kind == "anchor" {
+            info.prize_image_url = award_image(v);
         }
         info
     }
@@ -333,6 +363,11 @@ impl LotteryInfo {
         }
         if self.awards.is_empty() {
             self.awards.clone_from(&other.awards);
+        }
+        if self.red_title() == Some(INTIMACY_TITLE) {
+            self.prize_image_url = None;
+        } else if self.prize_image_url.is_none() {
+            self.prize_image_url.clone_from(&other.prize_image_url);
         }
         if self.total_price.is_none() {
             self.total_price = other.total_price;
@@ -392,7 +427,8 @@ mod tests {
         assert_eq!(details.sender, "示例发包人");
         assert_eq!(details.requirement, "粉丝团资格已满足（接口确认）");
         let mut missing = LotteryInfo::capture("red", "", &json!({"total_price": -1}));
-        assert!(missing.is_empty());
+        assert_eq!(missing.prize_image_url.as_deref(), Some(RED_PACKET_ICON));
+        assert!(!missing.is_empty());
         missing.fill_missing(&details);
         assert_eq!(missing, details);
     }
@@ -419,6 +455,34 @@ mod tests {
         assert_eq!(anchor.awards, "3 份");
         assert_eq!(anchor.requirement, "需要关注主播");
         assert!(anchor.sender.is_empty() && anchor.total_price.is_none());
+    }
+
+    #[test]
+    fn winner_notice_image_uses_prize_pic_or_red_icon_but_not_intimacy() {
+        let anchor = LotteryInfo::capture("anchor", "", &json!({
+            "award_num":1,
+            "awards":[{"award_name":"限定周边","gift_pic":"https://s1.hdslb.com/bfs/live/gift.png"}]
+        }));
+        assert_eq!(anchor.prize_image_url.as_deref(), Some("https://s1.hdslb.com/bfs/live/gift.png"));
+
+        let red = LotteryInfo::capture("red", "", &json!({"rp_type":3,"icon_url":"https://elsewhere.invalid/not-used.png"}));
+        assert_eq!(red.prize_image_url.as_deref(), Some(RED_PACKET_ICON));
+
+        let intimacy = LotteryInfo::capture("red", "", &json!({"rp_type":4,"awards":[{"gift_name":"亲密度"}]}));
+        assert_eq!(intimacy.red_title(), Some(INTIMACY_TITLE));
+        assert_eq!(intimacy.prize_image_url, None);
+
+        let mut inferred_intimacy = LotteryInfo::capture("red", "", &json!({"intimacy_desc":"亲密度红包"}));
+        let generic_red = LotteryInfo::capture("red", "", &json!({"awards":[{"gift_name":"星星"}]}));
+        inferred_intimacy.fill_missing(&generic_red);
+        assert_eq!(inferred_intimacy.red_title(), Some(INTIMACY_TITLE));
+        assert_eq!(inferred_intimacy.prize_image_url, None);
+
+        // 旧账本没有图片字段仍可读取；后续确认亲密度红包时清掉早先的通用红包图。
+        let mut legacy: LotteryInfo = serde_json::from_str(r#"{"awards":"亲密度×12"}"#).unwrap();
+        legacy.prize_image_url = Some(RED_PACKET_ICON.into());
+        legacy.fill_missing(&intimacy);
+        assert_eq!(legacy.prize_image_url, None);
     }
 
     // 取自真实天选响应：资格是关注主播，但参与方式还要求预约当前挂载的游戏。

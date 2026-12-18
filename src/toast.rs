@@ -121,6 +121,12 @@ fn document(request: &Request) -> Result<XmlDocument> {
         element.SetInnerText(&clean.into())?;
         binding.AppendChild(&element)?;
     }
+    if let Some(uri) = request.prize_image.as_ref().and_then(|path| url::Url::from_file_path(path).ok()) {
+        let image = doc.CreateElement(h!("image"))?;
+        image.SetAttribute(h!("placement"), h!("hero"))?;
+        image.SetAttribute(h!("src"), &uri.as_str().into())?;
+        binding.AppendChild(&image)?;
+    }
     if let Some(uri) = request.avatar.as_ref().and_then(|path| url::Url::from_file_path(path).ok()) {
         let image = doc.CreateElement(h!("image"))?;
         image.SetAttribute(h!("placement"), h!("appLogoOverride"))?;
@@ -238,7 +244,7 @@ mod tests {
         let _apartment = Apartment::new()?;
         let mut request = Request {
             title: "开播 & <提醒>".into(), body: "主播\0😀 </text><audio/> 房间 111".into(),
-            target: Target::Room(22), duration: "long".into(), sound: false, avatar: None, fallback: None,
+            target: Target::Room(22), duration: "long".into(), sound: false, avatar: None, prize_image: None, fallback: None,
         };
         let xml = document(&request)?.GetXml()?.to_string();
         // 房间通知由界面线程打开，不能在 XML 中绑定系统协议，否则会绕过播放器设置。
@@ -251,6 +257,9 @@ mod tests {
         let xml = document(&request)?.GetXml()?.to_string();
         assert!(xml.contains("placement=\"appLogoOverride\"") && xml.contains("hint-crop=\"circle\""));
         assert!(xml.contains("file:///C:/test%20dir/face.png") && xml.matches("<text").count() == 1);
+        request.prize_image = Some(r"C:\test dir\prize.png".into());
+        let xml = document(&request)?.GetXml()?.to_string();
+        assert!(xml.contains("placement=\"hero\"") && xml.contains("file:///C:/test%20dir/prize.png"));
         request.avatar = None;
         request.target = Target::Room(0);
         // 房间号由界面线程的统一打开入口校验，通知 XML 不再自行拼装外部链接。
@@ -279,7 +288,7 @@ mod tests {
         let anchor = crate::notification::RecordId { id: 9002, red: false, ..red };
         let mut request = Request {
             title: "发现新抽奖".into(), body: "主播 · 红包".into(),
-            target: Target::Record(red), duration: "long".into(), sound: false, avatar: None, fallback: None,
+            target: Target::Record(red), duration: "long".into(), sound: false, avatar: None, prize_image: None, fallback: None,
         };
         for target in [
             crate::notification::Kind::RedDiscovery(red).target(),

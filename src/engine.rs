@@ -1432,7 +1432,7 @@ fn notify_discovery(row:&Record,cfg:&RuntimeConfig,view:&Shared){
     let config=cfg.lock().unwrap().clone();
     let key=crate::notification::RecordId::new(row);
     let kind=if key.red {crate::notification::Kind::RedDiscovery(key)}else{crate::notification::Kind::Discovery(key)};
-    crate::notification::enqueue(&mut view.lock().unwrap(),&config,kind,"发现新抽奖",message);
+    crate::notification::enqueue_with_image(&mut view.lock().unwrap(),&config,kind,"发现新抽奖",message,row.info.prize_image_url.clone());
 }
 // 只将可识别的开场消息登记为发现。红包内外层有冲突编号时放弃提示，缺失字段可从内层补齐。
 fn socket_hint(room:&Room,cmd:&str,raw:&Value)->Option<Work> {
@@ -1547,12 +1547,13 @@ fn commit_result(ledger:&mut LedgerEntry<'_>,row:Record,change:Change,view:&Shar
     let message=room_notice_message(view,room,&row.info.host,format_args!("{} · {}",row.display_title(),row.detail));
     let log_message=room_message(view,room,&row.info.host,format_args!("抽奖 {} · {} · {}",row.id,row.display_title(),row.detail));
     let key=crate::notification::RecordId::new(&row);
+    let image_url=row.info.prize_image_url.clone();
     ledger.put(row).with_context(||ReceiptSaveFailed(log_message.clone()))?;
     match change {
         Change::Won=>{
             view.lock().unwrap().room_event(LogEvent::Win,room,&format!("中奖：{log_message}"));
             let cfg=config.lock().unwrap().clone();
-            crate::notification::enqueue(&mut view.lock().unwrap(),&cfg,crate::notification::Kind::Win(key),"中奖提醒",message);
+            crate::notification::enqueue_with_image(&mut view.lock().unwrap(),&cfg,crate::notification::Kind::Win(key),"中奖提醒",message,image_url);
         }
         Change::PrizeUpdated=>view.lock().unwrap().room_event(LogEvent::Win,room,&format!("中奖明细更新：{log_message}")),
         Change::Lost=>view.lock().unwrap().room_event(LogEvent::Ended,room,&log_message),
@@ -1831,7 +1832,9 @@ mod live_time_tests;
         let view = Shared::default();
         let anchor = Record { uid: 3, room: 42, kind: "anchor".into(), id: 77, status: "found".into(),
             info:crate::lottery_info::LotteryInfo{host:"主播 星河".into(),..Default::default()},..sample_row() };
-        let red = Record { kind: "red".into(), ..anchor.clone() };
+        let mut red_info=crate::lottery_info::LotteryInfo::capture("red","",&json!({"rp_type":3}));
+        red_info.host="主播 星河".into();
+        let red = Record { kind: "red".into(), info:red_info, ..anchor.clone() };
         let other_red = Record { id: 78, ..red.clone() };
         for row in [&anchor, &red, &other_red] { notify_discovery(row, &cfg, &view); }
         let state = view.lock().unwrap();
@@ -1850,6 +1853,8 @@ mod live_time_tests;
             assert_eq!(notice.title,"发现新抽奖");
             assert_eq!(notice.body,format!("主播 星河 · {label} · test"));
             assert_eq!(notice.kind, kind);
+            assert_eq!(notice.image_url.as_deref(),matches!(kind,crate::notification::Kind::RedDiscovery(_))
+                .then_some("https://i0.hdslb.com/bfs/live/3ac6dc0ee94f052aa58a502762ab4c8ea77e07f3.png"));
             assert_eq!(notice.kind.target(), crate::notification::Target::Record(match kind {
                 crate::notification::Kind::Discovery(key) | crate::notification::Kind::RedDiscovery(key) => key,
                 _ => unreachable!(),

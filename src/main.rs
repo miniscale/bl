@@ -29,6 +29,7 @@ mod lottery_info;
 mod lottery_result;
 mod medal;
 mod medal_avatar;
+mod prize_image;
 mod medal_panel;
 mod model;
 mod record;

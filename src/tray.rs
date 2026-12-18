@@ -107,6 +107,7 @@ struct Request {
     duration: String,
     target: Target,
     avatar: Option<std::path::PathBuf>,
+    prize_image: Option<std::path::PathBuf>,
     fallback: Option<Notice>,
 }
 /// 主线程的托盘句柄；析构通过消息请求所属线程销毁窗口并等待消息循环结束。
@@ -441,15 +442,15 @@ impl Tray {
     pub fn send_test(&self, config: &crate::model::Config) -> Result<()> {
         self.submit(Request {
             title: "通知测试".into(), body: "点击这条通知，返回助手的系统通知设置。".into(),
-            target: Target::Settings, avatar: None, fallback: None,
+            target: Target::Settings, avatar: None, prize_image: None, fallback: None,
             sound: config.notification_sound, duration: config.notification_duration.clone(),
         }).map_err(|(error, _)| error)
     }
     // 将提醒所有权交给消息线程；同步入队失败时把原提醒随错误退回，避免静默丢失。
-    pub fn send_event(&self, notice: Notice, avatar: Option<std::path::PathBuf>, config: &crate::model::Config) -> Result<(), (anyhow::Error, Option<Notice>)> {
+    pub fn send_event(&self, notice: Notice, avatar: Option<std::path::PathBuf>, prize_image: Option<std::path::PathBuf>, config: &crate::model::Config) -> Result<(), (anyhow::Error, Option<Notice>)> {
         self.submit(Request {
             title: notice.title.clone(), body: notice.body.clone(), target: notice.kind.target(),
-            avatar, fallback: Some(notice),
+            avatar, prize_image, fallback: Some(notice),
             sound: config.notification_sound, duration: config.notification_duration.clone(),
         })
     }
@@ -527,7 +528,8 @@ unsafe fn send_balloon(hwnd: HWND, state: &State, request: &Request) -> Result<(
     crate::notification::copy_text(&mut value.szInfoTitle, &request.title);
     // 系统将空 szInfo 视为撤回气泡。正文为空时用零宽空格保留只有标题的提醒。
     crate::notification::copy_text(&mut value.szInfo, if request.body.is_empty() { "\u{200b}" } else { &request.body });
-    let icon = request.avatar.as_ref().and_then(|path| crate::store::read_limited(path, 256 * 1024).ok().flatten())
+    let icon = request.prize_image.as_ref().or(request.avatar.as_ref())
+        .and_then(|path| crate::store::read_limited(path, 256 * 1024).ok().flatten())
         .and_then(|png| BalloonIcon::from_png(&png));
     let flags = NIIF_RESPECT_QUIET_TIME | if request.sound { 0 } else { NIIF_NOSOUND };
     value.dwInfoFlags = flags | NIIF_INFO;

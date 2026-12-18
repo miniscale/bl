@@ -516,6 +516,7 @@ struct LotteryApp {
     started_at: Option<Instant>,
     timer_label: String,
     pending_live: Option<Rc<u64>>,
+    pending_prize_image: bool,
     stopping: bool,
     exiting: bool,
     preview: bool,
@@ -1005,6 +1006,7 @@ impl LotteryApp {
             started_at: None,
             timer_label: String::new(),
             pending_live: None,
+            pending_prize_image: false,
             stopping: false,
             exiting: false,
             preview: is_preview,
@@ -1896,7 +1898,7 @@ impl LotteryApp {
             // 先移除过期和已关闭分类的提醒。开播资料仍在查询时暂停出队，避免后来的提醒抢先派发。
             state.notifications.retain(|notice| notice.eligible(&self.config)
                 && (notice.kind != crate::notification::Kind::LoginExpired || self.health.expired));
-            let notice = if !self.exiting && !self.preview && self.pending_live.is_none()
+            let notice = if !self.exiting && !self.preview && self.pending_live.is_none() && !self.pending_prize_image
                 && self.last_notice.elapsed() >= Duration::from_secs(10) {
                 crate::notification::take_ready(&mut state, &self.config, background,
                     self.tray.is_some(), self.inbox.muted() || (!self.ui_suspended && self.footer.current.is_none()))
@@ -1916,7 +1918,7 @@ impl LotteryApp {
         }
         if let Some(mut notice) = notice {
             if self.inbox.muted() || self.tray.is_none() || notice.channel(&self.config, background) == crate::notification::Channel::InApp {
-                self.dispatch_notice(notice, None, cx);
+                self.dispatch_notice(notice, None, None, cx);
             } else if let crate::notification::Kind::Live { source, room, anchor } = notice.kind {
                 let request = Rc::new(source);
                 self.pending_live = Some(request.clone());
@@ -1929,11 +1931,29 @@ impl LotteryApp {
                         if !finish_live_request(&mut ui.pending_live, &request) { return; }
                         if !ui.config.rooms.contains(&source) || ui.exiting { return; }
                         if !name.trim().is_empty() { notice.title = crate::notification::live_title(&name); }
-                        ui.dispatch_notice(notice, avatar, cx);
+                        ui.dispatch_notice(notice, avatar, None, cx);
                     });
                 }).detach();
+            } else if matches!(notice.kind, crate::notification::Kind::Win(_) | crate::notification::Kind::RedDiscovery(_)) {
+                let image_url = notice.image_url.clone();
+                if let Some(image_url) = image_url {
+                    self.pending_prize_image = true;
+                    let directory = store::dir().join("prize-images");
+                    let task = cx.background_executor().spawn(async move {
+                        crate::prize_image::cached_image(&directory, &image_url).await
+                    });
+                    cx.spawn(async move |weak, cx| {
+                        let image = task.await;
+                        let _ = weak.update(cx, |ui, cx| {
+                            ui.pending_prize_image = false;
+                            ui.dispatch_notice(notice, None, image, cx);
+                        });
+                    }).detach();
+                } else {
+                    self.dispatch_notice(notice, None, None, cx);
+                }
             } else {
-                self.dispatch_notice(notice, None, cx);
+                self.dispatch_notice(notice, None, None, cx);
             }
         }
         if !self.ui_suspended
@@ -1946,7 +1966,7 @@ impl LotteryApp {
         self.config.notification_background_only && self.native.is_some_and(NativeWindow::notification_background)
     }
     // 获取开播头像期间用户可能已切回应用或关闭提醒。重新核对有效期和分类开关，再决定显示渠道。
-    fn dispatch_notice(&mut self, notice: crate::notification::Notice, avatar: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
+    fn dispatch_notice(&mut self, notice: crate::notification::Notice, avatar: Option<std::path::PathBuf>, prize_image: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
         if self.exiting || self.preview || !notice.eligible(&self.config) { return; }
         let now = Instant::now();
         if self.inbox.collect(&notice, now) {
@@ -1958,7 +1978,7 @@ impl LotteryApp {
             notice.channel(&self.config, self.notification_background()) == crate::notification::Channel::System
         }) {
             self.last_notice = now;
-            if let Err((error, fallback)) = tray.send_event(notice, avatar, &self.config) {
+            if let Err((error, fallback)) = tray.send_event(notice, avatar, prize_image, &self.config) {
                 let mut state = self.shared.lock().unwrap();
                 state.log(format!("系统通知发送失败：{error:#}"));
                 if let Some(notice) = fallback { notice.defer_in_app(&mut state); }
