@@ -92,13 +92,15 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           $version = $env:VERSION
-          $changelog = Get-Content -LiteralPath 'CHANGELOG.md' -Raw -Encoding UTF8
-          $pattern = '(?ms)^##\s+' + [regex]::Escape($version) + '\s*$(.*?)(?=^##\s+|\z)'
-          $match = [regex]::Match($changelog, $pattern)
-          if ($match.Success -and $match.Groups[1].Value.Trim()) {
-            $body = $match.Groups[1].Value.Trim()
-          } else {
-            $body = "版本 $version 的自动构建发布。"
+          $body = "版本 $version 的自动构建发布。"
+          $changelogPath = Join-Path $PWD 'CHANGELOG.md'
+          if (Test-Path -LiteralPath $changelogPath -PathType Leaf) {
+            $changelog = Get-Content -LiteralPath $changelogPath -Raw -Encoding UTF8
+            $pattern = '(?ms)^##\s+' + [regex]::Escape($version) + '\s*$(.*?)(?=^##\s+|\z)'
+            $match = [regex]::Match($changelog, $pattern)
+            if ($match.Success -and $match.Groups[1].Value.Trim()) {
+              $body = $match.Groups[1].Value.Trim()
+            }
           }
           $notes = @'
           # v{0}
