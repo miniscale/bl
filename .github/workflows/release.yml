@@ -1,0 +1,147 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Windows x64 Release
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Resolve version from Cargo.toml
+        id: version
+        shell: pwsh
+        run: |
+          $cargo = Get-Content -LiteralPath 'Cargo.toml' -Raw -Encoding UTF8
+          $packageSection = [regex]::Match($cargo, '(?ms)^\[package\]\s*\r?\n(.*?)(?=^\[|\z)').Groups[1].Value
+          $version = [regex]::Match($packageSection, '(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"\s*$').Groups[1].Value
+          if (-not $version) { throw 'Cannot read [package].version from Cargo.toml.' }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "tag=v$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -notin @(0, 3010)) { throw "choco install innosetup failed ($LASTEXITCODE)." }
+          $candidates = @()
+          $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if ($cmd) { $candidates += $cmd.Source }
+          foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles, (Join-Path $env:LOCALAPPDATA 'Programs'))) {
+            if (-not $base) { continue }
+            foreach ($dir in @('Inno Setup 6', 'Inno Setup 7')) {
+              $candidates += (Join-Path $base (Join-Path $dir 'ISCC.exe'))
+            }
+          }
+          $iscc = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $iscc) { throw 'ISCC.exe was not found after installing Inno Setup.' }
+          "BILI_ISCC_EXE=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Using ISCC: $iscc"
+
+      - name: Test, build and package
+        shell: pwsh
+        run: |
+          & cmd.exe /d /c 'package.cmd'
+          if ($LASTEXITCODE -ne 0) { throw "package.cmd failed ($LASTEXITCODE)." }
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-${{ steps.version.outputs.version }}
+          path: |
+            dist/bili-lottery-desktop-*-windows-x64-setup.exe
+            dist/bili-lottery-desktop-*-windows-x64-portable.zip
+            dist/bili-lottery-desktop-*-windows-x64-SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Prepare release notes
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $version = $env:VERSION
+          $changelog = Get-Content -LiteralPath 'CHANGELOG.md' -Raw -Encoding UTF8
+          $pattern = '(?ms)^##\s+' + [regex]::Escape($version) + '\s*$(.*?)(?=^##\s+|\z)'
+          $match = [regex]::Match($changelog, $pattern)
+          if ($match.Success -and $match.Groups[1].Value.Trim()) {
+            $body = $match.Groups[1].Value.Trim()
+          } else {
+            $body = "版本 $version 的自动构建发布。"
+          }
+          $notes = @'
+          # v{0}
+
+          {1}
+
+          ## 下载与校验
+
+          - 安装版：bili-lottery-desktop-{0}-windows-x64-setup.exe（需要管理员权限）
+          - 便携版：bili-lottery-desktop-{0}-windows-x64-portable.zip（解压后运行其中的 EXE）
+          - SHA-256 校验：bili-lottery-desktop-{0}-windows-x64-SHA256SUMS.txt
+
+          安装包尚未做代码签名，Windows 可能显示“未知发布者”提示。
+          '@ -f $version, $body
+          [IO.File]::WriteAllText((Join-Path $PWD 'release-notes.md'), $notes, [Text.UTF8Encoding]::new($false))
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          $version = $env:VERSION
+          $tag = $env:TAG
+          $assets = @(
+            "dist/bili-lottery-desktop-$version-windows-x64-setup.exe",
+            "dist/bili-lottery-desktop-$version-windows-x64-portable.zip",
+            "dist/bili-lottery-desktop-$version-windows-x64-SHA256SUMS.txt"
+          )
+          foreach ($asset in $assets) {
+            if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing release asset: $asset" }
+          }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag already exists; updating assets and notes."
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)." }
+            gh release edit $tag --notes-file release-notes.md
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed ($LASTEXITCODE)." }
+          } else {
+            Write-Host "Creating release $tag at $env:TARGET_SHA."
+            gh release create $tag @assets --title "v$version" --notes-file release-notes.md --target $env:TARGET_SHA
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)." }
+          }
