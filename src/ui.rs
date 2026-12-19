@@ -1940,7 +1940,7 @@ impl LotteryApp {
                     self.pending_prize_image = true;
                     let directory = store::dir().join("prize-images");
                     let task = cx.background_executor().spawn(async move {
-                        crate::prize_image::cached_image(&directory, &image_url).await
+                        crate::prize_image::cached_image(&directory, &image_url)
                     });
                     cx.spawn(async move |weak, cx| {
                         let image = task.await;

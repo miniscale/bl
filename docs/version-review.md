@@ -447,3 +447,21 @@
 - 在隔离的 `TEMP`、`TMP`、`LOCALAPPDATA`、`APPDATA` 和 `USERPROFILE` 目录中，按 `call .\\msvc-env.cmd && cargo check --locked` 编译通过；仅有既有未使用变量/未使用项警告。未隔离环境的首次全量测试因系统临时目录 ACL 返回“拒绝访问”，不作为代码失败结论。
 - 修正两处既有断言以明确奖品图片这一新增持久化展示元数据：稀疏红包记录现在允许固定红包图使 `LotteryInfo` 非空；部分/超限开奖名单回归只比较除图片元数据外的状态字段。最终 `cargo test --locked --bin bili-lottery-desktop -- --test-threads=1` 退出 0，`717 passed、0 failed、20 ignored`。
 - 该复验仍未触发真实 Windows Toast 或下载真实直播开奖图片，故不改变 `0.6.3` 基线及 `0.7.0` 候选，不提前写入 CHANGELOG 或升版；Release/安装包未重新构建。
+
+## 2026-12-19：修复通知奖品图取图触发 panic 导致自动退出
+
+- 现象与定位：用户反馈最新版隐藏到托盘或保持窗口显示，运行一段时间后程序自动退出。事件日志 Application Error 记录 `bili-lottery-desktop.exe` 0.6.3.0 异常代码 `0xc0000409`（`ucrtbase.dll`，时间戳 `0x6b258e12` 的本地构建，与 `D:\BiliLotteryRust` 当前旧 0.6.3 可执行文件不同）；`%LOCALAPPDATA%\CrashDumps` 中 16:04:55、16:26:09、16:38:09、16:50:12、16:53:42 五份转储的崩溃线程均为 Rust panic 展开后进入 `__scrt_unhandled_exception_filter` → `ucrtbase!terminate` → `ucrtbase!abort` → `__fastfail(FAST_FAIL_FATAL_APP_EXIT)`。`logs.db` 显示各次崩溃前 1–3 秒均出现“发现抽奖”或“红包开奖核对”日志，即新加入的奖品图片通知派发路径。对照源码，`src/ui.rs` 在 GPUI `background_executor()` 上直接 `.await` 了 `prize_image::cached_image`，后者在非 Tokio 运行时中调用 `tokio::time::timeout` 与 `reqwest`，会触发 panic；GPUI `BackgroundExecutor` 使用自有调度器，项目其他网络任务均通过 `login::run`、`medal_avatar::live_profile`、`webdav_sync` 自建 Tokio 运行时。
+- 修复：`src/prize_image.rs` 拆出内部异步 `cached_image_async`，公开同步入口 `cached_image` 自建单线程 Tokio 运行时并 `block_on` 后 `shutdown_background`，保留 6 秒超时、官方 CDN 校验、256×256 PNG 缓存与 128 项上限；`src/ui.rs` 后台任务改为调用同步入口，结果仍交回界面线程派发通知。图片下载失败仍回退文字通知。
+- 分类：用户可见崩溃修复，PATCH；当前源码同时包含尚未升版的奖品图片通知 MINOR 功能（上一记录候选 `0.7.0`，仍缺真实 Windows Toast 奖品图显示验证），合并评估最高级别为 MINOR，候选仍为 `0.7.0`。本次未升版，保持 `0.6.3`，未改 Cargo、锁文件、CHANGELOG、README。
+- 验证（最终源码）：`cargo check --locked` 退出 0（既有 5 项未使用/死代码警告），日志 `.shared/crash-exit-20261219/final-check.log`；`cargo test --locked prize_image::tests` 5 passed / 0 failed / 1 ignored（新增普通后台线程无 Tokio 上下文用例通过），日志 `final-tests.log`；`cargo test --locked prize_image::tests -- --ignored --nocapture` 1 passed（真实 GPUI 后台执行器运行缓存命中路径），日志 `final-tests.log`；`cargo test --locked notification::tests` 11 passed；`cargo test --locked lottery_result::tests` 14 passed；`cargo test --locked app_info::tests -- --test-threads=1` 2 passed。`cargo build --release --locked` 退出 0，生成含修复的本地 Release EXE，日志 `final-release-build.log`。
+- 未验证/边界：未在真实账号直播开奖或红包发现上触发系统通知；未执行真实 Windows Toast 奖品图显示检查（上一功能缺口仍在）；未运行全量测试、打包或安装验证；未替换 `D:\BiliLotteryRust` 中正在运行的旧 0.6.3 安装或执行发布。
+- 发布状态：仅源码修复、定向回归和本地 Release 构建；未提交 Git、创建标签或上传发布。
+
+## 2026-12-19：升版 0.7.0
+
+- 范围：按用户要求将本批包含系统中奖与发现红包通知奖品图片功能（上一记录候选 `0.7.0`）及通知后台取图触发 panic 自动退出修复（PATCH）的变更合并升版。
+- 分类：合并评估取最高级别 MINOR，由 `0.6.3` 升至 `0.7.0`；`Cargo.toml`、`Cargo.lock` 本包版本、`CHANGELOG.md` 首个版本标题与 `README.md` 当前版本示例同步为 `0.7.0`，未升级依赖，历史记录保留。
+- 编译与版本一致性（最终源码）：隔离 `TEMP`/`TMP` 等环境变量下 `cargo check --locked` 退出 0；`cargo test --locked app_info::tests -- --test-threads=1` 2 passed、0 failed；`cargo metadata --no-deps --format-version 1 --offline` 返回 `0.7.0`。日志 `.shared/crash-exit-20261219/version-0.7.0-check.log`。
+- 相关回归：同日志 `cargo test --locked prize_image::tests` 5 passed、0 failed、1 ignored；`--ignored --nocapture` 的 GPUI 后台执行器用例 1 passed；此前同源修复验证的 `notification::tests` 11 passed、`lottery_result::tests` 14 passed。未隔离 `TEMP` 时曾因系统临时目录 ACL 返回拒绝访问导致 3 项缓存测试失败，改用 `.shared/test-env-0.7.0` 隔离目录后全部通过，失败不作为代码通过证据。
+- 未验证/边界：未执行真实 Windows Toast 奖品图显示检查，未运行全量测试、Release 构建、安装包打包或安装验证。
+- 发布状态：本地源码与版本记录已更新，按用户明确要求提交并推送至 `origin/main`；推送后由 GitHub Actions 自动构建与创建/更新 `v0.7.0` Release，远端结果待核验。

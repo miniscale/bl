@@ -95,8 +95,7 @@ async fn fetch(directory: &Path, source: &str) -> Result<PathBuf> {
     Ok(target)
 }
 
-/// 返回可交给系统通知的本地 PNG。下载失败不影响文字中奖通知。
-pub async fn cached_image(directory: &Path, source: &str) -> Option<PathBuf> {
+async fn cached_image_async(directory: &Path, source: &str) -> Option<PathBuf> {
     let normalized = crate::medal_avatar::normalize_url(source)?;
     let _guard = CACHE_LOCK.lock().await;
     let target = cache_path(directory, &normalized);
@@ -105,6 +104,18 @@ pub async fn cached_image(directory: &Path, source: &str) -> Option<PathBuf> {
         Ok(Ok(path)) => Some(path),
         _ => None,
     }
+}
+
+/// 返回可交给系统通知的本地 PNG。下载失败不影响文字中奖通知。
+///
+/// 界面后台执行器不是 Tokio 运行时，直接在其中轮询 `tokio::time::timeout` 或
+/// `reqwest` 会触发 panic 并终止进程。这里与开播头像查询一致，自建单线程运行时，
+/// 在后台线程中同步等待结果。
+pub fn cached_image(directory: &Path, source: &str) -> Option<PathBuf> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    let result = runtime.block_on(cached_image_async(directory, source));
+    runtime.shutdown_background();
+    result
 }
 
 #[cfg(test)]
@@ -143,14 +154,63 @@ mod tests {
         image::DynamicImage::ImageRgba8(image::RgbaImage::new(2, 2))
             .write_to(&mut encoded, ImageFormat::Png).unwrap();
         fs::write(&target, encoded.get_ref()).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        assert_eq!(runtime.block_on(cached_image(&directory, source)).as_deref(), Some(target.as_path()));
+        assert_eq!(cached_image(&directory, source).as_deref(), Some(target.as_path()));
 
         fs::write(&target, [0, 1, 2, 3]).unwrap();
         assert!(!valid_png(&target));
         fs::write(&target, vec![0; MAX_BYTES + 1]).unwrap();
         assert!(!valid_png(&target));
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cached_image_runs_on_plain_background_thread_without_tokio_runtime() {
+        let directory = std::env::temp_dir().join(format!("bili-prize-thread-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let source = "https://i0.hdslb.com/bfs/live/thread-cache-hit.png";
+        let normalized = crate::medal_avatar::normalize_url(source).unwrap();
+        let target = cache_path(&directory, &normalized);
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(2, 2))
+            .write_to(&mut encoded, ImageFormat::Png).unwrap();
+        fs::write(&target, encoded.get_ref()).unwrap();
+
+        // 普通 std 线程没有 Tokio 运行时上下文，模拟 GPUI 后台执行器调用。
+        let thread_dir = directory.clone();
+        let result = std::thread::spawn(move || cached_image(&thread_dir, source))
+            .join()
+            .expect("后台线程不应因缺少 Tokio 运行时 panic");
+        assert_eq!(result.as_deref(), Some(target.as_path()));
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    #[ignore = "需要 Windows 图形环境，单独运行 --ignored --nocapture"]
+    fn cached_image_runs_on_gpui_background_executor() {
+        let directory = std::env::temp_dir().join(format!("bili-prize-gpui-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let source = "https://i0.hdslb.com/bfs/live/gpui-executor-cache-hit.png";
+        let normalized = crate::medal_avatar::normalize_url(source).unwrap();
+        let target = cache_path(&directory, &normalized);
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(2, 2))
+            .write_to(&mut encoded, ImageFormat::Png).unwrap();
+        fs::write(&target, encoded.get_ref()).unwrap();
+
+        let cleanup = directory.clone();
+        gpui_kit::application().run(move |cx| {
+            gpui_kit::init(cx);
+            // 复现界面通知取图路径：在 GPUI 后台执行器上运行，非 Tokio 运行时。
+            let task = cx.background_executor().spawn(async move { cached_image(&directory, source) });
+            cx.spawn(async move |cx| {
+                let result = task.await;
+                assert_eq!(result.as_deref(), Some(target.as_path()));
+                cx.update(|cx| cx.quit());
+            }).detach();
+        });
+        let _ = fs::remove_dir_all(cleanup);
     }
 
     #[test]
