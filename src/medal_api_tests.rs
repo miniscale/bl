@@ -27,7 +27,7 @@ pub(super) fn mock(body: &'static str, headers: &'static str) -> (String, std::t
 }
 
 #[test]
-fn har_headers_use_t_referer_only_for_target_medal_endpoints() {
+fn medal_like_headers_are_scoped_to_target_write() {
     // 通过真实回环 HTTP 请求检查最终头部，包含勋章路径和普通 GET/POST 对照，避免全局替换 Referer。
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     for (method, base, path, referer) in [
@@ -40,7 +40,8 @@ fn har_headers_use_t_referer_only_for_target_medal_endpoints() {
         ("POST", MAIN, "/x/relation/modify", "https://live.bilibili.com/"),
     ] {
         let (endpoint, server) = mock(r#"{"code":0,"data":{}}"#, "");
-        let api = Api::new("DedeUserID=7; bili_jct=mock".into(), Default::default()).unwrap().with_test_endpoint(endpoint);
+        // 此处只检查目标写入头部，完整指纹夹具使单请求服务无需额外处理 SPI。
+        let api = Api::new("DedeUserID=7; bili_jct=mock; buvid3=mock; buvid4=fixture-buvid4".into(), Default::default()).unwrap().with_test_endpoint(endpoint);
         runtime.block_on(async {
             match path {
                 MEDAL_LIKE => api.like_medal(7, 8, 9, 150).await,
@@ -72,7 +73,25 @@ fn har_headers_use_t_referer_only_for_target_medal_endpoints() {
             let values: Vec<_> = headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| *value).collect();
             assert_eq!(values, vec![expected], "{method} {path}: {name}");
         }
-        assert!(!headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("Origin")), "{method} {path}: unexpected Origin");
+        if method == "POST" && path == MEDAL_LIKE {
+            for (name, expected) in [
+                ("Origin", "https://t.bilibili.com"),
+                ("Accept", "application/json, text/plain, */*"),
+                ("Accept-Language", "zh-CN,zh;q=0.9"),
+            ] {
+                let values: Vec<_> = headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| *value).collect();
+                assert_eq!(values, vec![expected], "{method} {path}: {name}");
+            }
+            let cookies: Vec<_> = headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case("Cookie")).map(|(_, value)| *value).collect();
+            assert_eq!(cookies.len(), 1, "{method} {path}: Cookie");
+            assert_eq!(cookie_value(cookies[0], "DedeUserID"), Some("7"), "{method} {path}: DedeUserID");
+            assert_eq!(cookie_value(cookies[0], "bili_jct"), Some("mock"), "{method} {path}: bili_jct");
+            assert_eq!(cookie_value(cookies[0], "buvid3"), Some("mock"), "{method} {path}: buvid3");
+            assert_eq!(cookie_value(cookies[0], "buvid4"), Some("fixture-buvid4"), "{method} {path}: buvid4");
+            assert!(headers.iter().any(|(key, value)| key.eq_ignore_ascii_case("Content-Type") && value.starts_with("application/x-www-form-urlencoded")), "{method} {path}: expected form Content-Type");
+        } else {
+            assert!(!headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("Origin")), "{method} {path}: unexpected Origin");
+        }
     }
 }
 
@@ -82,7 +101,7 @@ fn medal_like_accepts_zero_code_regardless_of_rid_header() {
     let (endpoint, server) = mock(r#"{"code":0,"data":{}}"#, "x-rid-result: 1\r\n");
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
-        let base = Api::new("DedeUserID=7; bili_jct=mock".into(), Arc::new(AtomicBool::new(false))).unwrap().with_test_endpoint(endpoint);
+        let base = Api::new("DedeUserID=7; bili_jct=mock; buvid3=mock; buvid4=fixture-buvid4".into(), Arc::new(AtomicBool::new(false))).unwrap().with_test_endpoint(endpoint);
         let api = base.for_medals(Default::default()).unwrap();
         for invalid in [0, 301] {
             assert!(api.like_medal(7, 8, 9, invalid).await.unwrap_err().to_string().contains("点赞参数无效"));
@@ -105,7 +124,7 @@ fn like_distinguishes_incomplete_response_from_rejection_without_false_cooldown(
         (r#"{"code":-400}"#, true, "-400"),
     ] {
         let (endpoint, server) = mock(body, "x-rid-result: 2\r\n");
-        let api = Api::new("bili_jct=mock".into(), Default::default()).unwrap().with_test_endpoint(endpoint);
+        let api = Api::new("bili_jct=mock; buvid3=mock; buvid4=fixture-buvid4".into(), Default::default()).unwrap().with_test_endpoint(endpoint);
         let error = rt.block_on(api.like_medal(7, 8, 9, 300)).unwrap_err();
         server.join().unwrap();
         assert_eq!(error.is::<MedalRejected>(), rejected);
