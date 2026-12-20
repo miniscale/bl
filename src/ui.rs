@@ -53,9 +53,15 @@ mod tray;
 mod view;
 use native::NativeWindow;
 
+// 在途可选资源（开播资料/头像、奖品图片）并发上限。槽位占满时带图提醒暂缓出队，
+// 其余提醒照常派发；可选资源永远不是通知的必经前置条件。
+const RESOURCE_SLOTS: u8 = 4;
+
 // 移除后再添加的房间号可能相同。按 Rc 实例识别请求，防止旧回调清空新任务或发出过期提醒。
-fn finish_live_request(pending: &mut Option<Rc<u64>>, request: &Rc<u64>) -> bool {
-    pending.take_if(|current| Rc::ptr_eq(current, request)).is_some()
+fn finish_live_request(pending: &mut Vec<Rc<u64>>, request: &Rc<u64>) -> bool {
+    let Some(index) = pending.iter().position(|current| Rc::ptr_eq(current, request)) else { return false; };
+    pending.remove(index);
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -510,13 +516,12 @@ struct LotteryApp {
     // Unix 秒；除账本/页面变化外，只在影响倒计时或分组的时间边界重建记录展示。
     next_record_refresh: Option<u64>,
     last_refresh: Option<Instant>,
-    last_notice: Instant,
     inbox: view::inbox::Inbox,
     resume_at: Option<Instant>,
     started_at: Option<Instant>,
     timer_label: String,
-    pending_live: Option<Rc<u64>>,
-    pending_prize_image: bool,
+    pending_live: Vec<Rc<u64>>,
+    resource_slots: u8,
     stopping: bool,
     exiting: bool,
     preview: bool,
@@ -1000,13 +1005,12 @@ impl LotteryApp {
             last_record_page: None,
             next_record_refresh: None,
             last_refresh: None,
-            last_notice: Instant::now() - Duration::from_secs(10),
             inbox: Default::default(),
             resume_at: None,
             started_at: None,
             timer_label: String::new(),
-            pending_live: None,
-            pending_prize_image: false,
+            pending_live: Vec::new(),
+            resource_slots: 0,
             stopping: false,
             exiting: false,
             preview: is_preview,
@@ -1259,9 +1263,8 @@ impl LotteryApp {
             })?;
         }
         if !self.preview && self.config.rooms != next.rooms {
-            if self.pending_live.as_deref().is_some_and(|source| !next.rooms.contains(source)) {
-                self.pending_live = None;
-            }
+            // 房间被移除后，在途开播资料请求由回调身份校验作废，排队提醒同步清理。
+            self.pending_live.retain(|source| next.rooms.contains(source));
             self.shared.lock().unwrap().notifications.retain(|n| !matches!(n.kind,
                 crate::notification::Kind::Live { source, .. } if !next.rooms.contains(&source)));
         }
@@ -1895,13 +1898,15 @@ impl LotteryApp {
         let background = self.notification_background();
         let (notice, warning) = {
             let mut state = self.shared.lock().unwrap();
-            // 先移除过期和已关闭分类的提醒。开播资料仍在查询时暂停出队，避免后来的提醒抢先派发。
+            // 先移除过期和已关闭分类的提醒；登录恢复后不再发送过期的失效提醒。
             state.notifications.retain(|notice| notice.eligible(&self.config)
                 && (notice.kind != crate::notification::Kind::LoginExpired || self.health.expired));
-            let notice = if !self.exiting && !self.preview && self.pending_live.is_none() && !self.pending_prize_image
-                && self.last_notice.elapsed() >= Duration::from_secs(10) {
+            // 系统通知不再被页内提示的 10 秒节流或可选资源阻塞：可选资源只占用有界并发
+            // 槽位，槽位占满时带图提醒暂缓出队，其余提醒每秒照常派发。
+            let notice = if !self.exiting && !self.preview {
                 crate::notification::take_ready(&mut state, &self.config, background,
-                    self.tray.is_some(), self.inbox.muted() || (!self.ui_suspended && self.footer.current.is_none()))
+                    self.tray.is_some(), self.inbox.muted() || (!self.ui_suspended && self.footer.current.is_none()),
+                    self.resource_slots < RESOURCE_SLOTS)
             } else {
                 None
             };
@@ -1921,13 +1926,15 @@ impl LotteryApp {
                 self.dispatch_notice(notice, None, None, cx);
             } else if let crate::notification::Kind::Live { source, room, anchor } = notice.kind {
                 let request = Rc::new(source);
-                self.pending_live = Some(request.clone());
+                self.pending_live.push(request.clone());
+                self.resource_slots += 1;
                 let task = cx.background_executor().spawn(async move {
                     crate::medal_avatar::live_profile(&store::dir(), room, anchor)
                 });
                 cx.spawn(async move |weak, cx| {
                     let (name, avatar) = task.await;
                     let _ = weak.update(cx, |ui, cx| {
+                        ui.resource_slots = ui.resource_slots.saturating_sub(1);
                         if !finish_live_request(&mut ui.pending_live, &request) { return; }
                         if !ui.config.rooms.contains(&source) || ui.exiting { return; }
                         if !name.trim().is_empty() { notice.title = crate::notification::live_title(&name); }
@@ -1937,7 +1944,7 @@ impl LotteryApp {
             } else if matches!(notice.kind, crate::notification::Kind::Win(_) | crate::notification::Kind::RedDiscovery(_)) {
                 let image_url = notice.image_url.clone();
                 if let Some(image_url) = image_url {
-                    self.pending_prize_image = true;
+                    self.resource_slots += 1;
                     let directory = store::dir().join("prize-images");
                     let task = cx.background_executor().spawn(async move {
                         crate::prize_image::cached_image(&directory, &image_url)
@@ -1945,7 +1952,8 @@ impl LotteryApp {
                     cx.spawn(async move |weak, cx| {
                         let image = task.await;
                         let _ = weak.update(cx, |ui, cx| {
-                            ui.pending_prize_image = false;
+                            ui.resource_slots = ui.resource_slots.saturating_sub(1);
+                            // 迟到图片只参与本次派发，不产生第二条系统横幅。
                             ui.dispatch_notice(notice, None, image, cx);
                         });
                     }).detach();
@@ -1977,7 +1985,6 @@ impl LotteryApp {
         if let Some(tray) = self.tray.as_ref().filter(|_| {
             notice.channel(&self.config, self.notification_background()) == crate::notification::Channel::System
         }) {
-            self.last_notice = now;
             if let Err((error, fallback)) = tray.send_event(notice, avatar, prize_image, &self.config) {
                 let mut state = self.shared.lock().unwrap();
                 state.log(format!("系统通知发送失败：{error:#}"));
@@ -1986,7 +1993,6 @@ impl LotteryApp {
         } else if self.ui_suspended || self.native.is_some_and(NativeWindow::background) || self.footer.current.is_some() {
             notice.defer_in_app(&mut self.shared.lock().unwrap());
         } else {
-            self.last_notice = now;
             self.footer.show_notice(&notice, now);
             cx.notify();
         }
@@ -2323,13 +2329,13 @@ mod tests {
     #[test]
     fn removed_live_request_cannot_finish_after_room_is_readded() {
         let old = std::rc::Rc::new(12);
-        let mut pending = None;
+        let mut pending: Vec<std::rc::Rc<u64>> = Vec::new();
         assert!(!super::finish_live_request(&mut pending, &old));
         let new = std::rc::Rc::new(12);
-        pending = Some(new.clone());
+        pending.push(new.clone());
         assert!(!super::finish_live_request(&mut pending, &old));
         assert!(super::finish_live_request(&mut pending, &new));
-        assert!(pending.is_none());
+        assert!(pending.is_empty());
     }
 
     #[test]

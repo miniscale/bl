@@ -465,3 +465,89 @@
 - 相关回归：同日志 `cargo test --locked prize_image::tests` 5 passed、0 failed、1 ignored；`--ignored --nocapture` 的 GPUI 后台执行器用例 1 passed；此前同源修复验证的 `notification::tests` 11 passed、`lottery_result::tests` 14 passed。未隔离 `TEMP` 时曾因系统临时目录 ACL 返回拒绝访问导致 3 项缓存测试失败，改用 `.shared/test-env-0.7.0` 隔离目录后全部通过，失败不作为代码通过证据。
 - 未验证/边界：未执行真实 Windows Toast 奖品图显示检查，未运行全量测试、Release 构建、安装包打包或安装验证。
 - 发布状态：本地源码与版本记录已更新，按用户明确要求提交并推送至 `origin/main`；推送后由 GitHub Actions 自动构建与创建/更新 `v0.7.0` Release，远端结果待核验。
+
+## 2026-12-19：勋章点赞请求排查（实现受阻，未升版）
+
+- 范围：对照用户抓包只读核对点赞请求和响应处理路径，排查业务码 `-352`，没有修改应用源码、测试、依赖或版本。具体证据边界与后续工作单见 [点赞排查检查点](like-request-investigation.md)。
+- 分类与版本：本轮只有排查文档，不触发升版，保持 `0.7.0`。后续若完成并验证兼容的用户可见请求/响应修复，候选为 PATCH `0.7.1`，须依据届时实时工作区重新评估。
+- 发现：两条抓包点赞字段一致，但请求上下文及响应编码不同；主代理用只读脚本独立将一条 Brotli 响应解码为 `code=0`，另一条明文响应是 `-352`。用户后续 DevTools 截图显示对应请求的 Cookie 数量为 27 与 3、请求头数量为 42 与 11，并可见额外 Cookie 名称（见排查检查点，UID 后缀已脱敏，未记录值）；源码核对发现内置验证登录流程只从 nav URL 提取 `SESSDATA`、`bili_jct`、`DedeUserID` 三项。Api 随后对不同 API 主机复用同一 Cookie 字符串；因此简单把额外值追加到全局 Cookie 会扩大到其他主机的发送范围。具体应按目标 URL 对照 Cookie 的作用域并安全设计按主机发送，尚未证明哪个额外字段为点赞所需或导致 `-352`。主代理核对当前 Api 响应路径直接将接收字节交给 JSON 解析，没有显式按 Content-Encoding 解码。潜在 Cookie/压缩兼容差异均须通过安全字段对照和本地回环验证，不能宣称已证明任一项能消除明确返回的明文 `-352`.
+- 验证状态：文档编辑后 `git diff --check` 退出 0；应用源码无差异。主代理在未修改的 `0.7.0` 基线上用绝对路径调用 `msvc-env.cmd`、隔离 TEMP/TMP 与离线依赖运行 `cargo test --locked --offline --bin bili-lottery-desktop api::medal_tests:: -- --nocapture --test-threads=1`，退出 0、11 passed、0 failed、728 filtered。该结果只确认当前基线，不是修复后验证；没有最终代码变更可编译/回归。此前子代理使用不正确的相对脚本路径导致 MSVC 初始化失败，未运行测试，不作通过证据。
+- 阻塞：当前会话及通用子代理均限于编排与验收，不能修改应用代码；独立执行器调用失败，没有代码修复可验收。待有实现权限的执行者接手本地回环复现、受限解码与契约校准后，需完成最终编译、相关成功/失败路径回归和独立审查，再评估升版。
+- 发布状态：未进行真实账号业务请求，未构建、打包、提交、打标签或发布；不把本次文档作为问题已修复的声明。
+
+## 2026-12-20：直播间点击详情（执行受阻，未升版）
+
+- 需求：列表隐藏房间号，点击主播或标题查看详情；详情显示原始/规范房间号、完整标题、直播和连接状态、服务端开播时间及开播时长。
+- 本轮只完成源码定位与验证方案，没有修改本需求的应用代码。独立 Codex 执行器以 product-error 失败，Claude Code 执行器以 invalid-result / exit code 1 失败；失败后 git status 与基线一致，既有 API 等并发修改保留，不属于本轮验收。
+- 时间约束：engine.rs 的 room_live_time_in 已将服务端日期/时间戳转为系统本地时区显示字符串，时长不能再次按上海时区解析；必须处理非法、未来、离线与 DST 歧义，不以本机观测时间冒充开播时间。
+- 分类：计划新增用户可用功能属于 MINOR，候选 0.8.0；当前保持 0.7.0。本轮未执行 cargo check、相关测试或真实绘制/输入验证，未达到升版条件。
+- 接续：实现点击入口与独立详情展示，补时间边界和隐藏窗口输入绘制回归，再独立执行最终编译、相关测试与浅深主题/最小窗口/字号18的点击、关闭和滚动验证；届时重新读取工作区版本并评估，不覆盖并发编辑。
+- 发布状态：未构建、打包、提交、打标签或发布。
+
+### 实现与验证续记（同日）
+
+- 已由可写执行会话在 `src/ui_view.rs` 实现：列表行不再显示房间号，表头改为“主播”；主播/标题信息区可点击并支持 Enter/Space 打开详情；详情显示原始与规范房间号、完整标题、直播/连接状态、服务端开播时间、开播时长、分组、备注及提醒状态。开播时长只基于直播中的服务端场次时间，使用系统时区解析并拒绝 DST 歧义、非法或未来时间，不以本机观测时间代替开播时间。相关实现回归在 `src/ui_room_detail_tests.rs`。
+- 主代理独立运行 `cargo check --locked` 退出 0；`cargo test --locked --offline room_detail -- --test-threads=1` 3 passed、0 failed、1 ignored（忽略项为真实 Windows 图形测试）。时长/DST边界单测通过。`git diff --check` 对本需求文件通过。编译有既有警告；工具输出曾提示 `vswhere.exe` 未识别，但 `cargo check` 最终成功。
+- 真实隐藏窗口交互回归未通过：测试确认点击主播/标题打开详情；随后测试发现 A11y 树调试接口在该隐藏窗口返回 `None`，因此无法完成 A11y 树断言。测试避免对 `None` 直接 `unwrap` 后继续到可见性检查，发现 960×480 视口中的提醒按钮 bounds 为 x=1046.8572、宽24px，超出视口；提醒按钮点击/不冒泡及之后的关闭、滚动、Esc/键盘断言未完成。未取得 1280px 对照或真实主窗口截图，故不能判定更宽窗口实际操作路径，也不能将其表述为通过。A11y 树不可用亦记为未验证，不以 `DETAIL_LINES` 的文本内容采样替代无障碍验证。
+- 结论：此功能属于新增用户可用功能，候选 MINOR `0.8.0`；但用户路径/最小窗口/完整交互和 A11y 验证未闭合，保持 `0.7.0`，不改 Cargo、锁文件、CHANGELOG 或 README。后续需修复或解释 960px 控件溢出、在可用的图形环境验证点击/提醒/关闭/滚动/键盘路径，并重新核查无障碍及最终代码。
+- 发布状态：未构建或打包发布产物，未提交 Git、创建标签或上传发布。
+
+### 真实窗口回归续记
+
+- 后续真实隐藏窗口回归改用 `1200×480` 视口；已观测到点击主播/标题可打开详情，并绘制原始/规范房间号、主播、完整标题、直播状态、开播时间、非未知时长、连接状态、分组、备注和提醒。实际滚动、Esc 关闭、行内提醒不打开详情以及关闭按钮路径均通过该轮测试报告。该轮测试最终仍失败：Enter 键打开详情断言失败；焦点句柄报告聚焦，但行级 `on_key_down` 未收到事件，事件记录为空，Space 也未完成验证。A11y 调试树接口返回 None，未能独立核验树。
+- 960×480 真实窗口运行另发现提醒按钮 bounds 左缘约 `1046.86px`，宽 `24px`，超出该测试视口；这仅证明该尺寸下控件区域在视口外。没有取得足以裁定更宽实际窗口行为的对照截图或成功完整交互结果。
+- 因键盘入口、960px可视布局和 A11y 验证仍有缺口，详情功能继续不计入已验收版本。并发工作区随后将 Cargo/README/CHANGELOG 升为 `0.7.1`，归属于勋章请求头与设备指纹补丁，不包含本详情功能；本轮没有修改该升版或其版本文件。
+
+## 2026-12-20：勋章点赞请求与设备指纹补丁（验证受工具链阻塞，未升版）
+
+- 范围：在既有 `0.7.0` 工作区中，按用户提供的浏览器请求对照，为勋章点赞 POST 增加 `Origin: https://t.bilibili.com`、`Accept` 和 `Accept-Language`；不手写 `Content-Length`，不声明未验证的 Brotli/`Accept-Encoding`，也不伪造 `Sec-Fetch-*`。通过官方 `/x/frontend/finger/spi` 读取 `data.b_3`，按需缓存并以 DPAPI 保存；已有 `buvid3` 时复用，TRACE 心跳不发送设备 Cookie。
+- 账号隔离：默认 `Api` 不直接写全局凭据；正常账号客户端注入“原会话仍为当前会话”的保存门禁，换号后的迟到设备指纹不能覆盖新账号；保存与手动换号共用写锁。响应字段 `b_3`/`b_4` 已加入响应脱敏字段集合，避免设备指纹进入日志正文。
+- 验证证据：最终独立 `cargo test --locked --offline --bin bili-lottery-desktop buvid3 -- --nocapture --test-threads=1` 在项目隔离 TEMP/TMP 下退出 0，7 项通过，覆盖 SPI 获取/复用、失败不发送点赞、TRACE 过滤、未认证门禁、保存失败、Cookie 分隔符校验及 DPAPI 重读/旧会话迟到拒写。`cargo test ... medal_like` 曾在 4/4 通过；随后最终重跑被工作区并发 `ui_view.rs` 的未完成详情改动阻断，未进入测试；该阻塞及其修正尝试不计为本批通过。`git diff --check` 退出 0。
+- 用户新增要求 `data.b_4` 也持久化：已加入 `buvid4` 状态、同一 DPAPI 会话保存、重建复用、MAIN/LIVE 附加及 TRACE 过滤；SPI 缺失/非法 b_4 或保存失败均 fail-closed，不发送点赞。b_3/b_4 的 SPI 响应强制走脱敏。
+- 版本结论：兼容性用户可见修复候选 PATCH `0.7.1`，但最终 b_3/b_4 专项首次运行有 6/7 通过（唯一失败是新增的 b_4 分号测试构造与宽松 Cookie 分割器不匹配，待修正测试或解析契约），且最终 `cargo test` 后续受并发 UI 工作区变更/`vswhom-sys` MSVC 环境阻塞，保持 `0.7.0`，不改 Cargo、锁文件、CHANGELOG 或 README。未发送真实 B 站请求，未验证 `-352` 已由任何单一头部或 Cookie 因素消除。
+- 发布状态：未构建 Release、安装包或发布；未提交 Git、创建标签或上传。
+
+### 同日最终补验：点赞与双设备标识补丁升至 0.7.1
+
+- 归属范围：本次 PATCH 只验收点赞 POST 的 Origin/Accept/Accept-Language、官方 SPI 获取 b_3/b_4、同一账号 DPAPI 保存/重载复用、MAIN/LIVE 附加与 TRACE 双过滤、旧账号迟到保存保护及相关脱敏。没有新增依赖，不改数据格式。完整设备标识已存在时跳过 SPI；任一字段缺失/非法或持久化失败时不发送本次点赞。
+- 最终独立命令：在 `BILI_VS_DIR=D:\Microsoft Visual Studio\18\Community`、项目隔离 TEMP/TMP 下，串行运行 `cargo test --locked --offline --bin bili-lottery-desktop <filter> -- --nocapture --test-threads=1`，其中 `buvid` 为 8 passed、`api::medal_tests::` 为 11 passed、`redaction::tests::` 为 3 passed、`account::tests::` 为 1 passed、`store::tests::` 为 13 passed，全部退出 0。存储套件重复包含一项设备标识测试，不以相加次数宣称独立用例总数。旧点赞三例回环夹具已补齐双字段，原头部、CSRF、表单、点击边界与未知响应/拒绝判定保持。上述结果替代前述本轮中间失败，历史记录仍保留。
+- 最终 `cargo check --locked --offline --bin bili-lottery-desktop` 退出 0，`git diff --check` 退出 0。五个范围源码文件及版本基线的运行前后 SHA-256 相同；升版前后再次核对五个补丁源码哈希仍与已验证快照一致。命令、退出码与原始日志见 [最终验证结果](../.shared/like-device-final-20261220/results.json)、同目录 buvid/medal-api/redaction/account/store/check 日志和 source-before/source-after.csv。限定审查与未覆盖分支见 [复核边界](../.shared/like-device-final-20261220/review.md)。
+- 分类与同步：已满足本补丁相关编译与回归条件，由 `0.7.0` 升 PATCH 至 `0.7.1`；Cargo 为唯一人工版本来源，Cargo 离线同步锁文件，本包版本是锁文件唯一差异，无依赖升级。CHANGELOG 首项和 README 当前版本示例均为 `0.7.1`，历史版本未改。升版后 `cargo check --offline --bin bili-lottery-desktop`、`cargo check --locked --bin bili-lottery-desktop`、`cargo test --locked --bin bili-lottery-desktop app_info::tests -- --nocapture --test-threads=1` 均退出 0，app_info 为 2 passed；元数据返回 `0.7.1`，最终差异检查退出 0。原始日志为同目录 version-sync/version-check/version-tests.log、metadata-version.txt 与 version-diff-check.log。
+- 现有警告：测试有 `ui_render_tests.rs` 未用 window，生产检查有 ledger 未用导入、lottery_info 未用函数及 webdav 未用项；MSVC 环境脚本提示 vswhere 未识别但命令最终成功。未通过全仓格式化清理这些无关项。
+- 并发排除：工作区仍保留 `src/ui_view.rs` 与 `src/ui_room_detail_tests.rs` 的直播间详情改动；其 960px 路径、1200px Enter 路径及 A11y 树验证尚未闭合，不归属本次 0.7.1 验收，未写入本补丁更新日志。源码编译成功不等于该 UI 功能通过。其独立候选 MINOR `0.8.0` 须由负责会话后续评估，本次不覆盖或回滚其文件。
+- 外部边界：全部请求测试仅访问本地回环，未发送真实 B 站点赞，不能宣称平台已接受、获得奖励或 `-352` 已消除；也未验证完整默认测试、Release EXE、安装包或安装路径。当前仅源码 PATCH 同步，未提交 Git、创建标签、推送或发布；含未验收 UI 的共享工作区不视为可发布产物。
+
+### 主代理（lead）独立验收（同日）
+
+- 本会话复核工作区发现另一可写执行会话已落地上述补丁并通过其最终验证；我独立读取最终差异并在当前源码上重跑，不把执行者自验作为唯一证据，也没有改动应用代码或版本文件。
+- 独立读取确认：`Origin`/`Accept`/`Accept-Language` 仅加到点赞 POST；`buvid3`/`buvid4` 经官方 SPI `/x/frontend/finger/spi` 按需获取，同一 DPAPI 会话保存（与手动保存共用写锁并拒绝旧会话迟到覆盖），仅 MAIN/LIVE 附加、TRACE 过滤；SPI 响应在关闭普通脱敏时仍强制脱敏，`b_3`/`b_4` 已列入敏感字段。应用源码 5 个文件与执行者验证快照哈希一致；`Cargo.toml`/`Cargo.lock` 的当前差异仅为版本号 `0.7.0 → 0.7.1`。
+- 主代理独立运行环境：`BILI_VS_DIR=D:\Microsoft Visual Studio\18\Community`、隔离 TEMP/TMP、离线依赖，通过脚本 `.build-temp/like-lead-verify/run.cmd` 串行执行；全部退出 0。结果：`cargo check --locked --offline --bin bili-lottery-desktop` 成功；`buvid` 8 passed；`api::medal_tests::` 11 passed；`redaction::tests::` 3 passed；`account::tests::` 1 passed；`store::tests::` 13 passed；`app_info::tests` 2 passed；`cargo metadata --locked --offline --no-deps` 返回 `0.7.1`；`git diff --check` 退出 0。原始日志与元数据保存在 `.build-temp/like-lead-verify/`。
+- 首次以长内联 `cmd /c` 加引号重定向组合运行因命令拼写/目录参数报错在编译前退出；改用文件脚本后上述结果全部按预期通过，该首次失败不是代码失败，也不计入证据。编译仅有既有未使用告警（`RESULT_RECOVERY_SECONDS` 未用导入、测试中未使用的 `window`）。
+- 结论：本批点赞请求头与双设备标识 PATCH 的源码实现、回归与版本同步已独立验证通过，版本为 `0.7.1`。仅限本地回环测试，未发送真实 B 站请求，不能保证 `-352` 已在线上消除或平台接受率；同工作区并发 UI 详情与通知补丁不属本次验收范围。未构建 Release、打包或发布。
+
+## 2026-12-20：通知延迟与漏发修复（回归通过，真机未验，未升版）
+
+- 范围：修复红包/中奖等系统通知延迟与漏发——删除界面 10 秒全局出队门控与可选资源全局阻塞（改为 4 槽位有界并发，仅带图/开播提醒按需暂缓）；奖品图取图 6 秒总预算覆盖 CACHE_LOCK 等待；托盘请求队列改共享有界队列并支持唤醒失败按 id 取回恰好一次回退；兼容气泡占用不再排队（立即应用内回退）并加 30 秒看门狗显式撤回与原通知年龄校验；Toast 失败携带 HRESULT 且 exactly-once 回退；active 满额不再 Hide 旧通知。涉及 `src/ui.rs`、`src/notification.rs`、`src/tray.rs`、`src/toast.rs`、`src/prize_image.rs`、`src/ui_render_tests.rs`。两个执行器子代理先以 product-error/invalid-result 失败且无改动；实现由第三个执行器子代理完成，编译期 3 处小错误（tray 测试通道类型、ui_render_tests 实体类型、toast Notice 导入）分别由执行者与主代理以最小 diff 修复，均仅测试/导入层面。
+- 分类：兼容现有数据的用户可见修复，属于 PATCH，候选 `0.7.2`。当前保留 `0.7.1`：真实 Windows 横幅送达（T14 32 条真机 smoke、T15 系统禁用/专注助手/quiet time、T16b Explorer 重启）未验证，未满足升版条件 4，不以「Show 接受」冒充已显示。
+- 已通过（主代理独立串行执行，MSVC 经 `msvc-env.cmd`、TEMP/TMP 隔离至项目 target\tmp）：`cargo check --locked --bin` 退出 0（check-after-fix2.log）；定向回归 notification 12、prize_image 6（1 ignored）、tray 14、toast 5、`ui::tests` 18、inbox 2 全部通过（tests-after-fix3/4.log、notification-ui-regression.log）；真实 `LotteryApp.tick`→托盘生产路径 GUI 测试 `notification_burst_reaches_tray_without_gating_or_resource_blocking`（--ignored，隐藏窗口）32 条按序全部入托盘、无重复滞留（notification-burst-gui.log）。`git diff --check` 退出 0。首次 prize_image 4 项失败为系统 TEMP 目录 ACL 环境问题（历史已知），隔离 TEMP 后复跑通过，不计为代码失败。
+- 独立审查：四个只读审查子代理产出根因与验收清单（ui-review.md、native-review.md、engine-review.md、independent-review.md），实现后由独立审查代理逐行复核最终 diff（6 文件 +532/−149）与 5 份日志，R1-R6 全部通过、无返工单；结论与 5 条非阻塞观察见 independent-review.md §9。
+- 未验证/剩余条件：上述 T14/T15/T16b 真机项；engine 审查发现的同源根因 F1（join_window=0 时红包发现通知被详情查询与限速串行推迟）与 F4（弹幕事件队列满整条断连）本轮未实施，需单独返工；免打扰下带图提醒最多多等一个取图预算（≤6s，已评审接受）；混合优先级突发、持续 ≤1 条/秒负载下 WinRT 行为未实测。
+- 发布状态：仅源码与测试交付，未构建 Release EXE/安装包，未提交 Git、打标签、推送或发布；dist 既有产物不代表本修复。补验达标后由集成者统一升版 `0.7.2` 并同步 Cargo/锁文件/CHANGELOG/README。
+
+## 2026-12-20：直播间点击详情（真实界面回归通过，候选 MINOR 0.8.0）
+
+- 范围：`src/ui_view.rs` 中直播间列表隐藏房间号并把表头改为「主播」；点击主播/标题信息区或聚焦后按 Enter/Space 打开详情，详情展示原始/规范房间号、主播、完整标题、直播与连接状态、服务端开播时间、开播时长、分组、备注、开播提醒。开播时长仅依据直播中且非未来的服务端场次时间，按系统时区解析并拒绝非法值与 DST 歧义，不以本机观测时间补齐。新增 `src/ui_room_detail_tests.rs` 覆盖时间边界与隐藏窗口真实绘制/输入回归。
+- 实现修复：一是键盘焦点句柄此前在 `room_rows` 每帧由 `cx.focus_handle()` 新建并 `track_focus`，聚焦后重绘换 id，导致按键分发不到行处理器；改为依赖稳定元素 id 的 `focusable()` 缓存。二是详情对话框补齐 `#[cfg(test)]` 的 `DialogEntrance::None`，与记录详情测试一致，隐藏窗口才能点击对话框内按钮。`ui_room_detail_tests` 的键盘用例改为真实 Tab 遍历定位并验证重绘后焦点保持。
+- 验证（最终代码，主代理独立执行；MSVC 经 `msvc-env.cmd`，TEMP/TMP 隔离 `.shared/room-detail-temp`）：`cargo check --locked --offline` 退出 0（仅既有 5 项警告），日志 `.shared/room-detail-verify-final2.log`；`cargo test --locked --offline room_detail_tests -- --test-threads=1` 3 passed、0 failed、1 ignored（时长/未来/DST 边界）；真实隐藏窗口 `hidden_room_detail_real_click_scroll_escape_and_close -- --ignored` 1 passed、退出 0，覆盖鼠标点击打开、详情绘制文本（含完整标题与非未知时长）、真实滚动、关闭按钮、Esc 关闭、行内提醒按钮不误触详情、Tab 聚焦后 Enter/Space 打开与 Esc 关闭。`cargo test --locked --offline live_time_ -- --test-threads=1` 4 passed；`hidden_live_time_real_viewport_draw_scroll_refresh_expand_and_close -- --ignored` 1 passed，浅/深主题 × 960×640/1700×900、字号 18 的列表绘制、滚动、刷新、展开/Esc/关闭全部通过（日志 `.shared/room-detail-verify-final.log`）。`git diff --check` 对本需求文件通过。
+- 未验证/边界：详情对话框本身未单独跑深色主题/字号 18 矩阵（同一套 Palette 令牌与 rem 布局，列表矩阵通过）；隐藏窗口下 `debug_a11y_tree_json()` 返回 None，因此无障碍树断言仅记录未执行，源码保留 `Role::Button`、`aria_label`、`tab_stop`；未做整窗截图与真实 Win32 焦点/HiDPI 检查；未运行全量测试、Release 构建、打包或安装验证。
+- 版本结论：新增用户可用功能属于 MINOR，候选 `0.8.0`。当前工作区 `0.7.1` 由点赞请求头/设备指纹补丁升版，不含本功能；工作区同时存在尚未升版的并发通知修复候选 `0.7.2`。本功能因仍有上述主题/无障碍补验缺口且需与其他并发改动统一集成，保持版本 `0.7.1`，不改 Cargo、锁文件、CHANGELOG 或 README。
+- 发布状态：未构建 Release EXE/安装包，未提交 Git、创建标签、推送或发布。
+
+### 主代理（lead）独立复验（同日，最终代码）
+
+- 工作树范围：`src/ui_view.rs`（列表隐藏房间号与详情弹窗，含 `#[cfg(test)] DialogEntrance::None`）及新增 `src/ui_room_detail_tests.rs`。版本文件保持并发会话已同步的 `0.7.1`（归属勋章点赞补丁），本次未改 Cargo、锁文件、CHANGELOG 或 README，未提交 Git 或打标签。
+- 独立命令与退出码（MSVC 经 `msvc-env.cmd`，均带 `--locked`）：`cargo check --locked` 退出 0（仅既有 5 项未使用警告）；`cargo test --locked room_detail_tests -- --test-threads=1 --nocapture` 退出 0（3 passed：时长边界/DST/系统时区，1 ignored 图形用例）；`cargo test --locked hidden_room_detail_real_click_scroll_escape_and_close -- --ignored --test-threads=1 --nocapture` 退出 0（1 passed）；`cargo test --locked hidden_live_time_real_viewport_draw_scroll_refresh_expand_and_close -- --ignored --test-threads=1 --nocapture` 退出 0（1 passed，matrix=4：浅/深主题 × 960×640 与 1442.2858×900，字号 18）；`cargo test --locked live_time_tests -- --test-threads=1` 4 passed/1 ignored；`cargo test --locked app_info::tests -- --test-threads=1` 2 passed。
+- 图形用例覆盖：真实隐藏窗口点击主播/标题打开详情；详情绘制原始/规范房间号、主播、完整标题、直播与连接状态、服务端开播时间、非未知时长、分组、备注与开播提醒；滚轮使详情滚动 offset 实际变化；Escape 关闭；行内提醒按钮点击不冒泡开详情；关闭按钮关闭；真实 Tab 遍历定位后 Enter/Space 打开详情并 Escape 关闭。列表隐藏房间号与表头改为「主播」后，既有开播时间列表四格矩阵回归仍通过。
+- 过程：修复前该图形用例停在关闭按钮（bounds 有效但点击 handler 计数 0，`active_before=true`），原因为入场动画使 prepaint 采样 bounds 与点击命中区错位；并发会话已在 `ui_view.rs` 为测试补 `DialogEntrance::None`。主代理遗漏并发落盘后误加同款调用，发现重复即移除，保留单处，并在清理后的最终代码重跑以上全部命令均退出 0。
+- 未验证/边界：隐藏窗口 `debug_a11y_tree_json()` 返回 None，A11y 树断言只记录未执行（源码保留 `Role::Button`、`aria_label`、`tab_stop`）；详情弹窗未单独跑深色主题/字号 18 矩阵；未做整窗截图、真实 Win32 焦点/HiDPI 检查；未运行全量测试、Release 构建、打包或安装验证。
+- 结论不变：新增用户可用功能属 MINOR，候选 `0.8.0`；当前保持 `0.7.1`（并发批次），本次未改版本号。

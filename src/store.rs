@@ -89,10 +89,14 @@ pub(crate) fn crypt(data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     }
 }
 /// 拒绝换行和超长凭据，先加密写入临时文件，完成后再替换已有会话。
+static COOKIE_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub fn save_cookie(cookie:&str)->Result<()> {
+    let _lock = COOKIE_WRITE.lock().unwrap();
+    save_cookie_to(cookie, &dir())
+}
+fn save_cookie_to(cookie:&str, directory:&Path)->Result<()> {
     anyhow::ensure!(!cookie.contains(['\r','\n']),"Cookie不能包含换行");
     anyhow::ensure!(cookie.len()<=64*1024,"Cookie超过64KiB限制");
-    let directory = dir();
     let path = directory.join("session.dpapi");
     fs::create_dir_all(&directory)
         .context(format!("创建账号存储目录失败：{}", directory.display()))?;
@@ -102,12 +106,24 @@ pub fn save_cookie(cookie:&str)->Result<()> {
 }
 /// 缺少会话文件表示未登录；解密或解码失败应明确报错，不能伪装成空账号。
 pub fn load_cookie()->Result<String> {
-    let path = dir().join("session.dpapi");
+    load_cookie_from(&dir())
+}
+fn load_cookie_from(directory:&Path)->Result<String> {
+    let path = directory.join("session.dpapi");
     let Some(data)=read_limited(&path,128*1024).context("读取账号凭据文件失败")? else{return Ok(String::new());};
     let decrypted = crypt(&data, false)
         .context(format!("解密账号凭据失败（请使用保存该凭据的 Windows 用户）：{}", path.display()))?;
     String::from_utf8(decrypted)
         .context(format!("解码账号凭据失败：{}", path.display()))
+}
+/// 与手动换号保存共锁；迟到任务只能更新创建客户端时的原会话。
+pub(crate) fn save_cookie_if_current(expected:&str, updated:&str)->Result<()> {
+    save_cookie_if_current_at(expected, updated, &dir())
+}
+fn save_cookie_if_current_at(expected:&str, updated:&str, directory:&Path)->Result<()> {
+    let _lock = COOKIE_WRITE.lock().unwrap();
+    anyhow::ensure!(load_cookie_from(directory)? == expected, "账号已切换，拒绝保存旧会话设备指纹");
+    save_cookie_to(updated, directory)
 }
 // 旧版只配置一个轮询周期。先判断字段是否缺失，以免反序列化补上的默认值掩盖这个区别。
 fn native_config(root:serde_json::Value)->serde_json::Result<Config> {
@@ -291,6 +307,42 @@ pub fn import_settings(text:&str,monitoring:bool)->Result<(Config,Option<&'stati
             let text=serde_json::json!({"rooms":[123],"request_gap_ms":gap}).to_string();
             assert!(import(&text).is_err());
         }
+    }
+    #[test]
+    fn buvid3_buvid4_session_update_roundtrips_dpapi_and_rejects_delayed_old_account() {
+        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let directory=std::env::temp_dir().join(format!("bili-buvid3-session-{}-{stamp}",std::process::id()));
+        let original="DedeUserID=7; bili_jct=fixture-old";
+        let updated=format!("{original}; buvid3=fixture-device3; buvid4=fixture-device4");
+        {
+            let _lock=COOKIE_WRITE.lock().unwrap();
+            save_cookie_to(original,&directory).unwrap();
+        }
+        save_cookie_if_current_at(original,&updated,&directory).unwrap();
+        assert_eq!(load_cookie_from(&directory).unwrap(),updated);
+        let loaded=load_cookie_from(&directory).unwrap();
+        assert!(loaded.contains("buvid3=fixture-device3")&&loaded.contains("buvid4=fixture-device4"));
+        let encrypted=fs::read(directory.join("session.dpapi")).unwrap();
+        assert!(!encrypted.windows(updated.len()).any(|part|part==updated.as_bytes()));
+        let (ready_tx,ready_rx)=std::sync::mpsc::channel();
+        let (resume_tx,resume_rx)=std::sync::mpsc::channel();
+        let target=directory.clone();
+        let expected=updated.clone();
+        let delayed=std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            save_cookie_if_current_at(&expected,"DedeUserID=7; buvid3=late3; buvid4=late4",&target)
+        });
+        ready_rx.recv().unwrap();
+        let new_account="DedeUserID=8; bili_jct=fixture-new";
+        {
+            let _lock=COOKIE_WRITE.lock().unwrap();
+            save_cookie_to(new_account,&directory).unwrap();
+        }
+        resume_tx.send(()).unwrap();
+        assert!(delayed.join().unwrap().is_err());
+        assert_eq!(load_cookie_from(&directory).unwrap(),new_account);
+        fs::remove_dir_all(&directory).unwrap();
     }
     #[test]fn dpapi_roundtrip(){let input=b"test-session";assert_eq!(crypt(&crypt(input,true).unwrap(),false).unwrap(),input);}
     #[test]fn import_rooms(){let c=import(r#"{"rooms":[{"roomId":123,"enabled":true},{"roomId":456,"enabled":false}]}"#).unwrap();assert_eq!(c.rooms,vec![123]);assert!(!c.auto_anchor);}

@@ -52,6 +52,10 @@ mod render_tests;
 #[path = "ui_live_time_tests.rs"]
 mod live_time_tests;
 
+#[cfg(test)]
+#[path = "ui_room_detail_tests.rs"]
+mod room_detail_tests;
+
 #[track_caller]
 pub(super) fn text(value: impl Into<SharedString>) -> Stateful<Div> {
     let value = value.into();
@@ -115,6 +119,107 @@ fn room_header_row(header: Div) -> Div {
         }
     });
     header
+}
+
+/// Room snapshot timestamps are already formatted in the system's local zone by the engine.
+/// Resolve them in that same zone; a missing/ambiguous/future value must not imply a duration.
+fn room_live_duration(live: Option<u64>, live_time: Option<&str>, now: u64) -> Option<String> {
+    let zone = jiff::tz::TimeZone::try_system().ok()?;
+    room_live_duration_in(live, live_time, now, &zone)
+}
+
+fn room_live_duration_in(live: Option<u64>, live_time: Option<&str>, now: u64,
+    zone: &jiff::tz::TimeZone) -> Option<String> {
+    if live != Some(1) { return None; }
+    let raw = live_time?;
+    let local = jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S", raw).ok()?;
+    if local.strftime("%Y-%m-%d %H:%M:%S").to_string() != raw { return None; }
+    let started = zone.to_ambiguous_timestamp(local).unambiguous().ok()?.as_second();
+    let now = i64::try_from(now).ok()?;
+    if started <= 0 || started > now { return None; }
+    let seconds = u64::try_from(now - started).ok()?;
+    let days = seconds / 86_400;
+    let hours = seconds % 86_400 / 3_600;
+    let minutes = seconds % 3_600 / 60;
+    Some(if days > 0 {
+        format!("{days} 天 {hours} 小时 {minutes} 分钟")
+    } else if hours > 0 {
+        format!("{hours} 小时 {minutes} 分钟")
+    } else if minutes > 0 {
+        format!("{minutes} 分钟")
+    } else {
+        "不足 1 分钟".to_owned()
+    })
+}
+
+fn room_detail_line(label: &'static str, value: impl Into<SharedString>, p: Palette) -> Div {
+    let value = value.into();
+    #[cfg(test)]
+    let sample = format!("{label}={value}");
+    let line = row().items_start().gap_3().py_1().child(
+        div().w(rems(8.)).flex_shrink_0().text_color(p.muted).child(text(label))
+    ).child(div().min_w_0().flex_1().child(text(value)))
+    ;
+    #[cfg(test)]
+    let line = line.on_children_prepainted(move |_, _, _| {
+        if room_detail_tests::ACTIVE.get() {
+            room_detail_tests::DETAIL_LINES.with_borrow_mut(|lines| lines.push(sample.clone()));
+        }
+    });
+    line
+}
+
+fn open_room_detail(snapshot: crate::model::RoomSnapshot, label: Option<crate::ui_layout::RoomLabel>,
+    notice: bool, connection: Connection, window: &mut Window, cx: &mut App) {
+    let duration = room_live_duration(snapshot.live, snapshot.live_time.as_deref(), crate::model::now());
+    let scroll = ScrollHandle::new();
+    #[cfg(test)]
+    if room_detail_tests::ACTIVE.get() {
+        room_detail_tests::SCROLL.set(Some(scroll.clone()));
+    }
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let p = Palette::new(cx);
+        let live = match snapshot.live {
+            Some(1) => "直播中",
+            Some(2) => "轮播中",
+            Some(0) => "未开播",
+            _ => "待确认",
+        };
+        let title = if snapshot.title.is_empty() { "—" } else { &snapshot.title };
+        let note = label.as_ref().map(|entry| entry.note.as_str()).filter(|value| !value.is_empty()).unwrap_or("—");
+        let group = label.as_ref().map(|entry| entry.group.as_str()).filter(|value| !value.is_empty()).unwrap_or("—");
+        let dialog = dialog.title("直播间详情")
+            .width((window.viewport_size().width * 0.9).min(px(560.)))
+            .child(dialog_scroll_area("room-detail-scroll", &scroll, window.viewport_size().height * 0.58,
+                col().gap_1().p_3().child(
+                    div().mb_2().text_base().font_weight(FontWeight::SEMIBOLD).child(text(snapshot.name.clone()))
+                )
+                .child(room_detail_line("原始房间号", snapshot.source.to_string(), p))
+                .child(room_detail_line("规范房间号", snapshot.id.to_string(), p))
+                .child(room_detail_line("主播", if snapshot.name.is_empty() { "—".to_owned() } else { snapshot.name.clone() }, p))
+                .child(room_detail_line("完整标题", title.to_owned(), p))
+                .child(room_detail_line("直播状态", live, p))
+                .child(room_detail_line("连接状态", connection.label(), p))
+                .child(room_detail_line("服务端开播时间", if snapshot.live == Some(1) { snapshot.live_time.as_deref().unwrap_or("未知") } else { "—" }, p))
+                .child(room_detail_line("开播时长", duration.as_deref().unwrap_or("未知"), p))
+                .child(room_detail_line("分组", group, p))
+                .child(room_detail_line("备注", note, p))
+                .child(room_detail_line("开播提醒", if notice { "已开启" } else { "未开启" }, p))
+            ));
+            let actions = row().mt_2().justify_end().child(
+                Button::new("close-room-detail").small().label("关闭").accessibility_label("关闭直播间详情")
+                    .on_click(|_, window, cx| window.close_dialog(cx))
+            );
+            #[cfg(test)]
+            let actions = actions.on_children_prepainted(|cells, _, _| {
+                if room_detail_tests::ACTIVE.get() {
+                    room_detail_tests::CLOSE.set(cells.first().copied());
+                }
+            });
+            #[cfg(test)]
+            let dialog = dialog.entrance(gpui_kit::component::dialog::DialogEntrance::None);
+            dialog.child(actions)
+    });
 }
 
 /// 直播间表格列宽，单位 rem（随字号缩放）。
@@ -1047,12 +1152,68 @@ impl LotteryApp {
             let title = if snapshot.title.is_empty() { "—" } else { &snapshot.title };
             let title = self.room_group_title(room, title);
             let live_time = if entry.live == Live::Streaming { snapshot.live_time.as_deref().unwrap_or("—") } else { "—" };
-            let full_title = format!("{name} · 房间 {room}\n{title}\n开播时间 {live_time}");
+            let detail_snapshot = snapshot.clone();
+            let detail_label = self
+                .ui_preferences
+                .room_labels
+                .get(&room)
+                .cloned();
+            let detail_notice = self.config.live_notice_rooms.contains(&room);
+            let detail_connection = entry.connection;
+            let tooltip_name = name.to_owned();
+            let ops = row()
+                .w(rems(columns.ops))
+                .flex_shrink_0()
+                .gap_0()
+                .when(!self.room_batch_mode, |ops| ops.child(self.room_group_button(room, p, cx)))
+                .when(!self.room_batch_mode, |ops| ops.child(
+                    Button::new(("live-notice",room)).ghost().small().icon(IconName::Bell)
+                        .accessibility_label(format!("{name} 开播提醒"))
+                        .when(self.config.live_notice_rooms.contains(&room), |button| button.bg(p.tint).text_color(p.accent))
+                        .toggled(self.config.live_notice_rooms.contains(&room))
+                        .tooltip(if self.config.live_notice_rooms.contains(&room){"关闭开播提醒"}else{"开启开播提醒"})
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |ui,_,window,cx|ui.toggle_live_notice(room,window,cx))),
+                ))
+                .when(!self.room_batch_mode, |ops| ops.child(
+                    Button::new(("open-room", room))
+                        .ghost()
+                        .small()
+                        .icon(IconName::ExternalLink)
+                        .accessibility_label(format!("打开 {name} 的直播间"))
+                        .tooltip("打开直播间")
+                        .disabled(self.preview)
+                        .on_click(cx.listener(move |ui, _, _, cx| { ui.open_room(room, cx); })),
+                ))
+                .when(!self.room_batch_mode, |ops| ops.child(
+                    Button::new(("remove-room", room))
+                        .ghost()
+                        .small()
+                        .when(!disabled, |b| b.text_color(p.danger))
+                        .icon(IconName::Trash)
+                        .accessibility_label(format!("移除 {name} 的直播间"))
+                        .tooltip("从监控列表移除这个房间并保存。已有抽奖记录会保留。")
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |ui, _, window, cx| {
+                            ui.remove_room(room, window, cx)
+                        })),
+                ));
+            #[cfg(test)]
+            let ops = ops.on_children_prepainted(move |buttons, _, _| {
+                if room_detail_tests::ACTIVE.get() && room == 10001 {
+                    room_detail_tests::NOTICE.set(buttons.get(1).copied());
+                }
+            });
             let rendered = row();
             #[cfg(test)]
             let rendered = rendered.on_children_prepainted(move |bounds, _, _| {
                 if live_time_tests::ACTIVE.get() {
-                    live_time_tests::ROWS.with_borrow_mut(|samples| samples.push((room, bounds)));
+                    live_time_tests::ROWS.with_borrow_mut(|samples| samples.push((room, bounds.clone())));
+                }
+                if room_detail_tests::ACTIVE.get() {
+                    room_detail_tests::INFO.with_borrow_mut(|samples| {
+                        if let Some(info) = bounds.first() { samples.push((room, *info)); }
+                    });
                 }
             });
             let rendered = rendered
@@ -1080,12 +1241,58 @@ impl LotteryApp {
                     )
                 ))
                 .child(row().id(("room-info",room)).flex_1().min_w_0().gap_2()
-                    .tooltip(move |window, cx| Tooltip::new(full_title.clone()).build(window, cx))
+                    .role(Role::Button).focusable().tab_stop(true)
+                    .aria_label(format!("打开{name}直播间详情"))
+                    .cursor_pointer()
+                    .focus_visible(move |style| style.bg(p.tint))
+                    .tooltip(move |window, cx| Tooltip::new(format!("打开{tooltip_name}的直播间详情")).build(window, cx))
+                    .on_click(cx.listener({
+                        let snapshot = detail_snapshot.clone();
+                        let label = detail_label.clone();
+                        move |_, _, window, cx| {
+                            // The info cell is explicitly an activation target. Don't let a
+                            // selectable label's transient cursor/selection state swallow clicks.
+                            open_room_detail(snapshot.clone(), label.clone(), detail_notice, detail_connection, window, cx);
+                        }
+                    }))
+                    .on_key_down(cx.listener({
+                        let snapshot = detail_snapshot.clone();
+                        let label = detail_label.clone();
+                        move |_, event: &KeyDownEvent, window, cx| {
+                        #[cfg(test)]
+                        if room_detail_tests::ACTIVE.get() {
+                            room_detail_tests::INFO_KEY_EVENTS.with_borrow_mut(|events| {
+                                events.push(format!("key={:?} modifiers={:?} held={}", event.keystroke.key, event.keystroke.modifiers, event.is_held));
+                            });
+                        }
+                        let key = &event.keystroke;
+                        if key.modifiers == Modifiers::default() && matches!(key.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            if !event.is_held {
+                                open_room_detail(snapshot.clone(), label.clone(), detail_notice, detail_connection, window, cx);
+                            }
+                        }
+                    }}))
                     .child(row().gap_1().min_w_0()
                         .w(rems(columns.host)).flex_shrink_0()
-                        .child(text(name.to_owned()).truncate().min_w_0().font_weight(FontWeight::SEMIBOLD))
-                        .child(text(format!("#{room}")).text_xs().text_color(p.muted).flex_shrink_0()))
-                    .child(room_title_text(title.to_owned(), p))
+                        .child(text(name.to_owned()).truncate().min_w_0().font_weight(FontWeight::SEMIBOLD)
+                            .on_click(cx.listener({
+                                let snapshot = detail_snapshot.clone();
+                                let label = detail_label.clone();
+                                move |_, _, window, cx| {
+                                    cx.stop_propagation();
+                                    open_room_detail(snapshot.clone(), label.clone(), detail_notice, detail_connection, window, cx);
+                                }
+                            }))))
+                    .child(room_title_text(title.to_owned(), p).id(("room-title", room)).on_click(cx.listener({
+                        let snapshot = detail_snapshot.clone();
+                        let label = detail_label.clone();
+                        move |_, _, window, cx| {
+                            cx.stop_propagation();
+                            open_room_detail(snapshot.clone(), label.clone(), detail_notice, detail_connection, window, cx);
+                        }
+                    })))
                 )
                 .child(div().w(rems(columns.time)).flex_shrink_0().child(room_time_text(live_time.to_owned(),p)))
                 .child(div().flex().w(rems(columns.live)).flex_shrink_0().child(badge(
@@ -1109,45 +1316,7 @@ impl LotteryApp {
                         })
                         .child(text(entry.connection.label())),
                 )
-                .child(
-                    row()
-                        .w(rems(columns.ops))
-                        .flex_shrink_0()
-                        .gap_0()
-                        .when(!self.room_batch_mode, |ops| ops.child(self.room_group_button(room, p, cx)))
-                        .when(!self.room_batch_mode, |ops| ops.child(
-                            Button::new(("live-notice",room)).ghost().small().icon(IconName::Bell)
-                                .accessibility_label(format!("{name} 开播提醒"))
-                                .when(self.config.live_notice_rooms.contains(&room), |button| button.bg(p.tint).text_color(p.accent))
-                                .toggled(self.config.live_notice_rooms.contains(&room))
-                                .tooltip(if self.config.live_notice_rooms.contains(&room){"关闭开播提醒"}else{"开启开播提醒"})
-                                .disabled(disabled)
-                                .on_click(cx.listener(move |ui,_,window,cx|ui.toggle_live_notice(room,window,cx))),
-                        ))
-                        .when(!self.room_batch_mode, |ops| ops.child(
-                            Button::new(("open-room", room))
-                                .ghost()
-                                .small()
-                                .icon(IconName::ExternalLink)
-                                .accessibility_label(format!("打开 {name} 的直播间"))
-                                .tooltip("打开直播间")
-                                .disabled(self.preview)
-                                .on_click(cx.listener(move |ui, _, _, cx| { ui.open_room(room, cx); })),
-                        ))
-                        .when(!self.room_batch_mode, |ops| ops.child(
-                            Button::new(("remove-room", room))
-                                .ghost()
-                                .small()
-                                .when(!disabled, |b| b.text_color(p.danger))
-                                .icon(IconName::Trash)
-                                .accessibility_label(format!("移除 {name} 的直播间"))
-                                .tooltip("从监控列表移除这个房间并保存。已有抽奖记录会保留。")
-                                .disabled(disabled)
-                                .on_click(cx.listener(move |ui, _, window, cx| {
-                                    ui.remove_room(room, window, cx)
-                                })),
-                        )),
-                );
+                .child(ops);
             rendered
         }).collect()
     }
@@ -1347,7 +1516,7 @@ impl LotteryApp {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.muted)
                             .when(self.room_batch_mode, |r| r.child(div().w(rems(1.5)).flex_shrink_0()))
-                            .child(div().w(rems(columns.host)).flex_shrink_0().child(text("主播 / 房间号")))
+                            .child(div().w(rems(columns.host)).flex_shrink_0().child(text("主播")))
                             .child(div().flex_1().min_w_0().child(text("直播间标题")))
                             .child(div().w(rems(columns.time)).flex_shrink_0().child(text("开播时间")))
                             .child(div().w(rems(columns.live)).flex_shrink_0().child(text("直播状态")))

@@ -7,11 +7,14 @@ use anyhow::{ensure, Context, Result};
 #[path = "toast.rs"]
 mod toast;
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::VecDeque,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{null, null_mut},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     sync::mpsc::{self, Receiver, Sender},
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -27,8 +30,10 @@ const TRAY_MESSAGE: u32 = WM_APP + 83;
 const SEND_NOTICE: u32 = WM_APP + 84;
 const UPDATE_TIP: u32 = WM_APP + 85;
 const DRAIN_BALLOONS: u32 = WM_APP + 86;
-const BALLOON_LIFETIME: Duration = Duration::from_secs(300);
-const PENDING_BALLOON_LIMIT: usize = 8;
+// 看门狗是无结束回调气泡的保守撤回点，不是显示时长；真实显示时长由系统辅助功能设置支配。
+const BALLOON_WATCHDOG: Duration = Duration::from_secs(30);
+const REQUEST_LIMIT: usize = 8;
+const REQUEST_DRAIN_BUDGET: usize = 8;
 const BALLOON_POLL_MS: u32 = 1000;
 // 托盘线程只发布交互或发送结果，由界面决定导航、监控和应用内通知的实际状态变化。
 #[derive(Debug)]
@@ -97,10 +102,13 @@ struct State {
     status: SharedStatus,
     taskbar_message: u32,
     balloon: Cell<Option<(Target, Instant)>>,
-    pending_balloons: RefCell<VecDeque<Request>>,
+    requests: Arc<Mutex<VecDeque<Request>>>,
 }
-// 有界通道拥有通知正文；fallback 保留原始提醒，供发送失败后交回界面选择应用内展示。
+// 共享队列是请求唯一所有者：提交失败当场取回，托盘线程取走后界面不再回退，避免双发。
 struct Request {
+    // 提交时分配，唤醒失败时按 id 取回自己的请求。
+    id: u64,
+    created: Instant,
     title: String,
     body: String,
     sound: bool,
@@ -110,14 +118,35 @@ struct Request {
     prize_image: Option<std::path::PathBuf>,
     fallback: Option<Notice>,
 }
+impl Request {
+    fn new(title: String, body: String, target: Target, avatar: Option<std::path::PathBuf>,
+        prize_image: Option<std::path::PathBuf>, fallback: Option<Notice>, sound: bool, duration: String) -> Self {
+        Self { id: 0, created: Instant::now(), title, body, sound, duration, target, avatar, prize_image, fallback }
+    }
+}
+// 业务提醒以原始 Notice 的创建时间判断有效期；测试类请求以入队时间兜底。
+fn request_expired(request: &Request) -> bool {
+    let created = request.fallback.as_ref().map_or(request.created, |notice| notice.created_at());
+    crate::notification::expired(created)
+}
+
+// 按 id 取回尚未被托盘线程取走的请求；已被取走返回 None，调用方不再回退以免双发。
+fn reclaim_request(queue: &Mutex<VecDeque<Request>>, id: u64) -> Option<Request> {
+    let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+    let index = queue.iter().position(|request| request.id == id)?;
+    queue.remove(index)
+}
 /// 主线程的托盘句柄；析构通过消息请求所属线程销毁窗口并等待消息循环结束。
 pub struct Tray {
     hwnd: usize,
     events: Receiver<Event>,
     status: SharedStatus,
-    notices: mpsc::SyncSender<Request>,
+    requests: Arc<Mutex<VecDeque<Request>>>,
+    next_id: AtomicU64,
     stop: Arc<OwnedHandle>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    test_wake: bool,
 }
 // 手动复位事件由 OwnedHandle 唯一负责关闭，Arc 让主线程和消息线程共同维持句柄存活。
 fn stop_signal() -> Result<Arc<OwnedHandle>> {
@@ -259,7 +288,8 @@ impl Tray {
     /// 等待消息线程完成建窗和图标注册。初始化失败时不向界面返回不可用的托盘句柄。
     pub fn new() -> Result<Self> {
         let (events_tx, events) = mpsc::channel();
-        let (notices, requests) = mpsc::sync_channel::<Request>(8);
+        let requests = Arc::new(Mutex::new(VecDeque::new()));
+        let thread_requests = requests.clone();
         let status = Arc::new(Mutex::new(Status {
             summary: "正在初始化".into(),
             controls: Controls { running: false, busy: true, scheduled: false },
@@ -275,7 +305,7 @@ impl Tray {
                     events: events_tx,
                     status: thread_status,
                     balloon: Default::default(),
-                    pending_balloons: Default::default(),
+                    requests: thread_requests,
                     taskbar_message: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
                 });
                 let class = wide("BiliLotteryGpuiTrayOwner");
@@ -331,9 +361,8 @@ impl Tray {
                 let mut message: MSG = std::mem::zeroed();
                 let handle = signal.as_raw_handle();
                 loop {
-                    let waiting_for_balloon = state.balloon.get().is_some()
-                        || !state.pending_balloons.borrow().is_empty();
-                    let timeout = if waiting_for_balloon { BALLOON_POLL_MS } else { INFINITE };
+                    // 兼容气泡占用期间每秒轮询，看门狗到期撤回；空闲时等待唤醒或退出信号。
+                    let timeout = if state.balloon.get().is_some() { BALLOON_POLL_MS } else { INFINITE };
                     let result = MsgWaitForMultipleObjectsEx(1, &handle, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                     if result == WAIT_OBJECT_0 { break; }
                     if result == WAIT_TIMEOUT {
@@ -352,51 +381,7 @@ impl Tray {
                         continue;
                     }
                     if message.hwnd == hwnd && message.message == SEND_NOTICE {
-                        // 消息只负责唤醒，正文由有界通道持有。一次读完当前积压的请求，
-                        // 后续到达的唤醒消息即使没有对应请求也能安全跳过。
-                        while let Ok(request) = requests.try_recv() {
-                            match toasts.show(&request, &state.events) {
-                                Ok(false) => {}
-                                Ok(true) => {
-                                    if request.target == Target::Settings {
-                                        let _ = state.events.send(Event::TestSent(true));
-                                    }
-                                }
-                                Err(error) => {
-                                    if !balloon_busy(&state) && !state.pending_balloons.borrow().is_empty() {
-                                        drain_balloons(hwnd, &state);
-                                    }
-                                    if !balloon_busy(&state) && state.pending_balloons.borrow().is_empty() {
-                                        match send_balloon(hwnd, &state, &request) {
-                                            Ok(()) => {
-                                                if request.target == Target::Settings {
-                                                    let _ = state.events.send(Event::TestSent(false));
-                                                }
-                                            }
-                                            Err(balloon_error) => {
-                                                let message = format!(
-                                                    "原生通知不可用（{error:#}），托盘通知也未发送: {balloon_error:#}"
-                                                );
-                                                let _ = state.events.send(Event::NoticeError(message, request.fallback));
-                                            }
-                                        }
-                                    } else if state.pending_balloons.borrow().len() >= PENDING_BALLOON_LIMIT {
-                                        if let Some(notice) = request.fallback {
-                                            let _ = state.events.send(Event::NoticeFallback(notice));
-                                        } else {
-                                            let _ = state.events.send(Event::NoticeError(
-                                                format!("原生通知不可用（{error:#}）；兼容托盘通知队列已满，请稍后再试"),
-                                                None,
-                                            ));
-                                        }
-                                    } else {
-                                        // 旧托盘接口同时只能显示一条气泡。排队等待上一条结束
-                                        // 或超时后再发送，保留点击目标与有效期限。
-                                        state.pending_balloons.borrow_mut().push_back(request);
-                                    }
-                                }
-                            }
-                        }
+                        send_requests(&mut toasts, &state, hwnd);
                         continue;
                     }
                     TranslateMessage(&message);
@@ -412,9 +397,12 @@ impl Tray {
                 hwnd,
                 events,
                 status,
-                notices,
+                requests,
+                next_id: AtomicU64::new(0),
                 stop,
                 thread: Some(thread),
+                #[cfg(test)]
+                test_wake: false,
             }),
             Err(error) => {
                 wait_for_tray(thread, 2000);
@@ -440,30 +428,47 @@ impl Tray {
     }
     // 测试通知定位设置页，没有可回退的业务 Notice，由发送结果事件更新界面提示。
     pub fn send_test(&self, config: &crate::model::Config) -> Result<()> {
-        self.submit(Request {
-            title: "通知测试".into(), body: "点击这条通知，返回助手的系统通知设置。".into(),
-            target: Target::Settings, avatar: None, prize_image: None, fallback: None,
-            sound: config.notification_sound, duration: config.notification_duration.clone(),
-        }).map_err(|(error, _)| error)
+        self.submit(Request::new(
+            "通知测试".into(), "点击这条通知，返回助手的系统通知设置。".into(),
+            Target::Settings, None, None, None,
+            config.notification_sound, config.notification_duration.clone(),
+        )).map_err(|(error, _)| error)
     }
     // 将提醒所有权交给消息线程；同步入队失败时把原提醒随错误退回，避免静默丢失。
     pub fn send_event(&self, notice: Notice, avatar: Option<std::path::PathBuf>, prize_image: Option<std::path::PathBuf>, config: &crate::model::Config) -> Result<(), (anyhow::Error, Option<Notice>)> {
-        self.submit(Request {
-            title: notice.title.clone(), body: notice.body.clone(), target: notice.kind.target(),
-            avatar, prize_image, fallback: Some(notice),
-            sound: config.notification_sound, duration: config.notification_duration.clone(),
-        })
+        self.submit(Request::new(
+            notice.title.clone(), notice.body.clone(), notice.kind.target(),
+            avatar, prize_image, Some(notice),
+            config.notification_sound, config.notification_duration.clone(),
+        ))
     }
     fn submit(&self, request: Request) -> Result<(), (anyhow::Error, Option<Notice>)> {
-        if let Err(error) = self.notices.try_send(request) {
-            let request = match error {
-                mpsc::TrySendError::Full(r) | mpsc::TrySendError::Disconnected(r) => r,
-            };
-            return Err((anyhow::anyhow!("托盘通知队列繁忙或已关闭"), request.fallback));
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let request = Request { id, ..request };
+        {
+            let mut queue = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.len() >= REQUEST_LIMIT {
+                return Err((anyhow::anyhow!("托盘通知队列繁忙"), request.fallback));
+            }
+            queue.push_back(request);
         }
-        // 入队后即使唤醒失败，已有的唤醒消息仍可能取走请求，不能同时再弹应用内提醒。
-        if unsafe { PostMessageW(self.hwnd as HWND, SEND_NOTICE, 0, 0) } == 0 {
-            return Err((anyhow::anyhow!("无法唤醒托盘通知线程"), None));
+        #[cfg(test)]
+        let woke = if self.test_wake {
+            true
+        } else {
+            let sent = unsafe { PostMessageW(self.hwnd as HWND, SEND_NOTICE, 0, 0) };
+            sent != 0
+        };
+        #[cfg(not(test))]
+        let woke = {
+            let sent = unsafe { PostMessageW(self.hwnd as HWND, SEND_NOTICE, 0, 0) };
+            sent != 0
+        };
+        // 入队成功但唤醒失败：按 id 取回自己的请求，所有权唯一回到界面线程，回退应用内
+        // 恰好一次；请求已被托盘线程取走时不再回退，避免系统与应用内同时出现。
+        if !woke {
+            let reclaimed = reclaim_request(&self.requests, id);
+            return Err((anyhow::anyhow!("无法唤醒托盘通知线程"), reclaimed.and_then(|request| request.fallback)));
         }
         Ok(())
     }
@@ -486,36 +491,85 @@ impl Drop for BalloonIcon {
     fn drop(&mut self) { unsafe { DestroyIcon(self.0); } }
 }
 
-/// 旧托盘接口没有逐条标识。收到上一条的结束回调或等待满五分钟后，才允许替换点击目标。
+/// 旧托盘接口没有逐条标识。占用期间新请求不排队，立即回退应用内；无结束回调的
+/// 气泡由看门狗在保守时限后显式撤回，不再依赖固定 300 秒阻塞后续通知。
 fn balloon_busy(state: &State) -> bool {
-    state.balloon.get().is_some_and(|(_, sent)| sent.elapsed() < BALLOON_LIFETIME)
+    state.balloon.get().is_some()
 }
 
-/// 仅在托盘线程调用。上一条结束后依次发送排队的兼容通知；失败的通知转入应用内回退。
-unsafe fn drain_balloons(hwnd: HWND, state: &State) {
-    if balloon_busy(state) {
-        return;
+/// 气泡占用状态下的下一步：空闲、未到看门狗时限继续等待，或到期先撤回再轮换。
+enum BalloonStep { Idle, Keep, Withdraw }
+fn balloon_step(state: &State) -> BalloonStep {
+    match state.balloon.get() {
+        None => BalloonStep::Idle,
+        Some((_, sent)) if sent.elapsed() < BALLOON_WATCHDOG => BalloonStep::Keep,
+        Some(_) => BalloonStep::Withdraw,
     }
-    if state.balloon.get().is_some() {
+}
+
+/// 仅在托盘线程调用。看门狗到期先显式撤回旧气泡，成功才释放点击目标；
+/// 撤回失败保持旧目标，后续请求继续回退应用内，绝不让旧气泡的迟到点击路由到新条目。
+unsafe fn drain_balloons(hwnd: HWND, state: &State) {
+    if !matches!(balloon_step(state), BalloonStep::Withdraw) { return; }
+    if withdraw_balloon(hwnd) {
         state.balloon.set(None);
     }
-    loop {
-        let request = state.pending_balloons.borrow_mut().pop_front();
-        let Some(request) = request else { break; };
-        match send_balloon(hwnd, state, &request) {
-            Ok(()) => {
+}
+
+/// 用空标题与空正文显式撤回气泡（NOTIFYICONDATAW 官方语义），不显示空通知。
+unsafe fn withdraw_balloon(hwnd: HWND) -> bool {
+    let mut value = data(hwnd);
+    value.uFlags = NIF_INFO;
+    Shell_NotifyIconW(NIM_MODIFY, &value) != 0
+}
+
+/// 仅在托盘线程调用：一次最多处理固定数量的请求，余量自唤醒，避免连续大量派发时
+/// 饿死窗口消息与退出信号。Toast 失败时兼容气泡占用中不排队，立即回退应用内。
+unsafe fn send_requests(toasts: &mut toast::Toasts, state: &State, hwnd: HWND) {
+    for _ in 0..REQUEST_DRAIN_BUDGET {
+        let Some(request) = state.requests.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else { break; };
+        // 出队时复用业务提醒的有效期限，滞留的旧请求不再作为新通知发送。
+        if request_expired(&request) {
+            let _ = state.events.send(Event::NoticeError("通知已过期，未再发送".into(), request.fallback));
+            continue;
+        }
+        match toasts.show(&request, &state.events) {
+            Ok(false) => {}
+            Ok(true) => {
                 if request.target == Target::Settings {
-                    let _ = state.events.send(Event::TestSent(false));
+                    let _ = state.events.send(Event::TestSent(true));
                 }
-                return;
             }
             Err(error) => {
-                let _ = state.events.send(Event::NoticeError(
-                    format!("托盘通知发送失败：{error:#}"),
-                    request.fallback,
-                ));
+                // 先按看门狗撤回到期的旧气泡，再决定兼容通道。
+                drain_balloons(hwnd, state);
+                if balloon_busy(state) {
+                    // 兼容气泡占用中不排队：立即交回界面回退应用内，保留原提醒目标。
+                    match request.fallback {
+                        Some(notice) => { let _ = state.events.send(Event::NoticeFallback(notice)); }
+                        None => { let _ = state.events.send(Event::NoticeError(format!("原生通知不可用（{error:#}）"), None)); }
+                    }
+                } else {
+                    match send_balloon(hwnd, state, &request) {
+                        Ok(()) => {
+                            if request.target == Target::Settings {
+                                let _ = state.events.send(Event::TestSent(false));
+                            }
+                        }
+                        Err(balloon_error) => {
+                            let _ = state.events.send(Event::NoticeError(
+                                format!("原生通知不可用（{error:#}），托盘通知也未发送: {balloon_error:#}"),
+                                request.fallback,
+                            ));
+                        }
+                    }
+                }
             }
         }
+    }
+    // 预算耗尽仍有积压时自唤醒一次；队列已空时这条消息安全跳过。
+    if !state.requests.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        PostMessageW(hwnd, SEND_NOTICE, 0, 0);
     }
 }
 
@@ -564,6 +618,33 @@ impl Drop for Tray {
             }
             if !wait_for_tray(thread, 2000) { eprintln!("托盘线程退出超时或异常结束"); }
         }
+    }
+}
+
+#[cfg(test)]
+impl Tray {
+    // 测试专用：无消息线程的托盘，唤醒恒定成功，请求留在共享队列供断言消费。
+    pub(crate) fn detached() -> Self {
+        let (_events_tx, events) = mpsc::channel();
+        Self {
+            hwnd: 0,
+            events,
+            status: Arc::new(Mutex::new(Status {
+                summary: String::new(),
+                controls: Controls { running: false, busy: false, scheduled: false },
+            })),
+            requests: Arc::new(Mutex::new(VecDeque::new())),
+            next_id: AtomicU64::new(0),
+            stop: stop_signal().expect("测试托盘需要退出事件"),
+            thread: None,
+            test_wake: true,
+        }
+    }
+
+    // 取走当前排队的请求目标，模拟托盘线程消费。
+    pub(crate) fn take_requests(&self) -> Vec<Target> {
+        let mut queue = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+        queue.drain(..).map(|request| request.target).collect()
     }
 }
 
@@ -632,4 +713,79 @@ fn tray_tooltip_keeps_app_name_and_bounds_utf16_summary() {
     let end = value.szTip.iter().position(|unit| *unit == 0).unwrap();
     let text = String::from_utf16(&value.szTip[..end]).unwrap();
     assert!(text.starts_with("B站直播抽奖助手\n监控中 · 🔔"));
+}
+
+#[test]
+fn balloon_watchdog_keeps_fresh_bubble_and_withdraws_stale_one() {
+    let (events, _receiver) = mpsc::channel();
+    let state = State {
+        events,
+        status: Arc::new(Mutex::new(Status {
+            summary: String::new(),
+            controls: Controls { running: false, busy: false, scheduled: false },
+        })),
+        taskbar_message: 0,
+        balloon: Cell::new(None),
+        requests: Arc::default(),
+    };
+    assert!(matches!(balloon_step(&state), BalloonStep::Idle));
+    state.balloon.set(Some((Target::Room(1), Instant::now())));
+    assert!(matches!(balloon_step(&state), BalloonStep::Keep));
+    assert!(balloon_busy(&state), "占用中的气泡期间新请求不排队，直接回退应用内");
+    state.balloon.set(Some((Target::Room(1), Instant::now() - BALLOON_WATCHDOG)));
+    assert!(matches!(balloon_step(&state), BalloonStep::Withdraw),
+        "无结束回调的气泡到期必须先显式撤回，才允许轮换");
+}
+
+#[test]
+fn wake_failure_reclaims_the_request_exactly_once() {
+    let queue: Arc<Mutex<VecDeque<Request>>> = Arc::default();
+    let notice = crate::notification::test_notice(crate::notification::Kind::LoginExpired, "登录过期", Duration::ZERO);
+    let mut request = Request::new("登录过期".into(), "重新登录".into(), Target::Account, None, None, Some(notice), true, "short".into());
+    request.id = 42;
+    queue.lock().unwrap().push_back(request);
+    let reclaimed = reclaim_request(&queue, 42).expect("唤醒失败应取回自己的请求");
+    assert!(reclaimed.fallback.is_some(), "取回的请求必须携带原提醒供应用内回退");
+    assert!(queue.lock().unwrap().is_empty());
+    // 已被托盘线程取走的请求取不回来：界面不再回退，避免系统与应用内同时出现。
+    assert!(reclaim_request(&queue, 42).is_none());
+}
+
+#[test]
+fn detached_tray_submits_in_order_and_rejects_overflow_with_original_notice() {
+    let tray = Tray::detached();
+    let config = crate::model::Config::default();
+    let first = crate::notification::test_notice(crate::notification::Kind::LoginExpired, "过期", Duration::ZERO);
+    tray.send_event(first, None, None, &config).expect("空队列入队应成功");
+    let mut overflow = None;
+    for index in 1..=REQUEST_LIMIT {
+        let notice = crate::notification::test_notice(crate::notification::Kind::LoginExpired, "过期", Duration::ZERO);
+        match tray.send_event(notice, None, None, &config) {
+            Ok(()) if index < REQUEST_LIMIT => {}
+            Ok(()) => panic!("第 {index} 条入队后队列应已达到上限"),
+            Err((_, fallback)) => {
+                overflow = fallback;
+                break;
+            }
+        }
+    }
+    assert!(overflow.is_some(), "队列繁忙时业务提醒必须原样退回，由界面回退应用内");
+    let targets = tray.take_requests();
+    assert_eq!(targets.len(), REQUEST_LIMIT);
+    assert!(targets.iter().all(|target| *target == Target::Account));
+}
+
+#[test]
+fn stale_requests_expire_against_the_original_notice_age() {
+    let fresh = Request::new("新".into(), String::new(), Target::Account, None, None,
+        Some(crate::notification::test_notice(crate::notification::Kind::LoginExpired, "过期", Duration::ZERO)), true, "short".into());
+    assert!(!request_expired(&fresh));
+    let stale = Request::new("旧".into(), String::new(), Target::Account, None, None,
+        Some(crate::notification::test_notice(crate::notification::Kind::LoginExpired, "过期", Duration::from_secs(301))), true, "short".into());
+    assert!(request_expired(&stale), "滞留超过有效期的请求不得再作为新通知发送");
+    // 没有业务回退的测试类请求以入队时间兜底。
+    let mut test_only = Request::new("测试".into(), String::new(), Target::Settings, None, None, None, true, "short".into());
+    assert!(!request_expired(&test_only));
+    test_only.created = Instant::now() - Duration::from_secs(301);
+    assert!(request_expired(&test_only));
 }

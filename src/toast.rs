@@ -1,14 +1,16 @@
 //! 未打包桌面应用的 Windows 原生横幅。点击统一交回界面线程处理，直播间也遵循播放器设置。
-use super::{Event, Request, Sender};
+use super::{Event, Notice, Request, Sender};
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
 use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::path::{Path, PathBuf};
 use windows::{
     core::{h, IInspectable, Interface, PCWSTR},
     Data::Xml::Dom::XmlDocument,
     Foundation::TypedEventHandler,
-    UI::Notifications::{NotificationSetting, ToastNotification, ToastNotificationManager, ToastNotifier},
+    UI::Notifications::{NotificationSetting, ToastFailedEventArgs, ToastNotification, ToastNotificationManager, ToastNotifier},
     Win32::{
         Storage::EnhancedStorage::PKEY_AppUserModel_ID,
         System::Com::{
@@ -142,6 +144,27 @@ fn document(request: &Request) -> Result<XmlDocument> {
     Ok(doc)
 }
 
+fn failure_message(code: i32) -> String {
+    format!("Windows 通知显示失败（HRESULT 0x{code:08X}）")
+}
+
+// 首次失败携带原 Notice 回退应用内一次；同步 Show 失败已标记后，迟到的异步
+// Failed 只记录错误，不再叠加应用内回退。
+fn failure_event(reported: &AtomicBool, message: String, fallback: &Option<Notice>) -> Event {
+    if reported.swap(true, Ordering::AcqRel) {
+        Event::NoticeError(message, None)
+    } else {
+        Event::NoticeError(message, fallback.clone())
+    }
+}
+
+// 保留最近的通知对象以绑定点击回调；淘汰只释放引用，不主动撤回用户仍可点击的旧通知。
+fn cap_active<T>(active: &mut VecDeque<T>, limit: usize) {
+    while active.len() >= limit {
+        active.pop_front();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Toasts {
     // 字段按声明顺序析构。通知和发送器须先释放，最后再反初始化托盘线程的 COM 环境。
@@ -181,15 +204,21 @@ impl Toasts {
         }))?;
         let sender = events.clone();
         let fallback = request.fallback.clone();
-        toast.Failed(&TypedEventHandler::new(move |_, _| {
-            let _ = sender.send(Event::NoticeError("Windows 无法显示通知，请检查系统通知设置".into(), fallback.clone()));
+        // 同一条通知只回退一次：迟到的重复失败只携带错误码。
+        let reported = Arc::new(AtomicBool::new(false));
+        let failed_reported = reported.clone();
+        toast.Failed(&TypedEventHandler::<ToastNotification, ToastFailedEventArgs>::new(move |_, args| {
+            // Ref 参数为空表示失败事件未携带错误详情；错误码可观测，策略拦截与内容错误才可区分。
+            let code = args.as_ref().and_then(|event| event.ErrorCode().ok()).map(|code| code.0).unwrap_or(0);
+            let _ = sender.send(failure_event(&failed_reported, failure_message(code), &fallback));
             Ok(())
         }))?;
-        notifier.Show(&toast)?;
-        // 保留最近的通知对象及其回调。淘汰时尽力隐藏旧通知，不影响新通知的发送结果。
-        if self.active.len() >= 32 {
-            if let Some(old) = self.active.pop_front() { let _ = notifier.Hide(&old); }
+        if let Err(error) = notifier.Show(&toast) {
+            // 同步 Show 失败：托盘线程即将按原 Notice 回退，迟到的异步 Failed 不再叠加。
+            reported.store(true, Ordering::Release);
+            return Err(error.into());
         }
+        cap_active(&mut self.active, 32);
         self.active.push_back(toast);
         Ok(true)
     }
@@ -201,6 +230,7 @@ mod tests {
     use super::*;
     use super::super::Target;
     use std::process::Command;
+    use std::time::Duration;
 
     const ISOLATED_TEST_ENV: &str = "BILI_LOTTERY_TOAST_TEST_CHILD";
 
@@ -242,10 +272,8 @@ mod tests {
 
     fn native_xml_routes_only_the_bound_room_and_respects_saved_options_body() -> Result<()> {
         let _apartment = Apartment::new()?;
-        let mut request = Request {
-            title: "开播 & <提醒>".into(), body: "主播\0😀 </text><audio/> 房间 111".into(),
-            target: Target::Room(22), duration: "long".into(), sound: false, avatar: None, prize_image: None, fallback: None,
-        };
+        let mut request = Request::new("开播 & <提醒>".into(), "主播\0😀 </text><audio/> 房间 111".into(),
+            Target::Room(22), None, None, None, false, "long".into());
         let xml = document(&request)?.GetXml()?.to_string();
         // 房间通知由界面线程打开，不能在 XML 中绑定系统协议，否则会绕过播放器设置。
         assert!(!xml.contains("activationType=") && !xml.contains("launch="));
@@ -286,10 +314,8 @@ mod tests {
         let _apartment = Apartment::new()?;
         let red = crate::notification::RecordId { uid: 1, room: 22, red: true, id: 9001 };
         let anchor = crate::notification::RecordId { id: 9002, red: false, ..red };
-        let mut request = Request {
-            title: "发现新抽奖".into(), body: "主播 · 红包".into(),
-            target: Target::Record(red), duration: "long".into(), sound: false, avatar: None, prize_image: None, fallback: None,
-        };
+        let mut request = Request::new("发现新抽奖".into(), "主播 · 红包".into(),
+            Target::Record(red), None, None, None, false, "long".into());
         for target in [
             crate::notification::Kind::RedDiscovery(red).target(),
             crate::notification::Kind::Discovery(anchor).target(),
@@ -336,5 +362,35 @@ mod tests {
         })();
         let _ = std::fs::remove_file(&link);
         result
+    }
+
+    #[test]
+    fn failure_reports_hresult_and_falls_back_exactly_once() {
+        // E_ACCESSDENIED；错误码必须可观测，策略拦截与内容错误才可区分。
+        assert!(failure_message(-2147024891).contains("0x80070005"));
+        let fallback = Some(crate::notification::test_notice(
+            crate::notification::Kind::LoginExpired, "登录过期", Duration::ZERO));
+        let reported = AtomicBool::new(false);
+        let first = failure_event(&reported, failure_message(0), &fallback);
+        assert!(matches!(first, Event::NoticeError(_, Some(_))), "首次失败应携带原提醒回退应用内");
+        let late = failure_event(&reported, failure_message(0), &fallback);
+        assert!(matches!(late, Event::NoticeError(_, None)), "迟到的重复失败不再叠加回退");
+        // 同步 Show 失败先标记，之后到达的异步 Failed 不再携带回退。
+        let reported = AtomicBool::new(true);
+        let late = failure_event(&reported, failure_message(0), &fallback);
+        assert!(matches!(late, Event::NoticeError(_, None)));
+    }
+
+    #[test]
+    fn active_toast_cap_drops_references_without_hiding() {
+        let mut active: VecDeque<usize> = VecDeque::new();
+        for value in 0..40 {
+            cap_active(&mut active, 32);
+            active.push_back(value);
+        }
+        assert_eq!(active.len(), 32);
+        // 最早的对象被释放而不是主动 Hide：用户仍可点击的近期通知不受影响。
+        assert_eq!(*active.front().unwrap(), 8);
+        assert_eq!(*active.back().unwrap(), 39);
     }
 }

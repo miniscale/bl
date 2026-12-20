@@ -65,6 +65,13 @@ pub struct Notice {
 impl Notice {
     pub(crate) fn created_at(&self) -> Instant { self.created }
 
+    /// 可选资源：开播资料/头像与中奖图片。资源并发预算不足时带图提醒暂缓出队，
+    /// 其余提醒照常派发；资源请求失败或超时也不阻塞任何其他通知。
+    pub(crate) fn needs_optional_resource(&self) -> bool {
+        matches!(self.kind, Kind::Live { .. })
+            || (self.image_url.is_some() && matches!(self.kind, Kind::Win(_) | Kind::RedDiscovery(_)))
+    }
+
     /// 分类开关和有效期决定是否保留提醒。系统通知总开关只影响显示渠道。
     pub fn eligible(&self, config: &Config) -> bool {
         self.kind.enabled(config) && self.created.elapsed() < MAX_AGE
@@ -87,10 +94,17 @@ impl Notice {
     }
 }
 
+/// 提醒创建时间是否已超过有效期。托盘气泡出队前复用同一标准，不再把过期的
+/// 旧提醒当作新通知弹出。
+pub fn expired(created: Instant) -> bool {
+    created.elapsed() >= MAX_AGE
+}
+
 /// 暂时无法显示的应用内提醒留在队列中，不阻塞其他可发送的系统通知。
-pub fn take_ready(view: &mut View, config: &Config, background: bool, system_available: bool, in_app_ready: bool) -> Option<Notice> {
+pub fn take_ready(view: &mut View, config: &Config, background: bool, system_available: bool, in_app_ready: bool, resource_available: bool) -> Option<Notice> {
     let index = view.notifications.iter().position(|notice| {
-        in_app_ready || (system_available && notice.channel(config, background) == Channel::System)
+        (in_app_ready || (system_available && notice.channel(config, background) == Channel::System))
+            && (resource_available || !notice.needs_optional_resource())
     })?;
     view.notifications.remove(index)
 }
@@ -161,6 +175,19 @@ pub fn copy_text(target: &mut [u16], text: &str) {
         if offset + encoded.len() >= target.len() { break; }
         target[offset..offset + encoded.len()].copy_from_slice(encoded);
         offset += encoded.len();
+    }
+}
+
+// 测试辅助：构造带指定年龄的提醒，供托盘过期与回退测试复用，不创建系统通知。
+#[cfg(test)]
+pub(crate) fn test_notice(kind: Kind, title: &str, age: Duration) -> Notice {
+    Notice {
+        kind,
+        title: title.chars().take(120).collect(),
+        body: String::new(),
+        image_url: None,
+        created: Instant::now() - age,
+        in_app_only: false,
     }
 }
 
@@ -270,15 +297,15 @@ mod tests {
         let cfg = Config { notify_discovery: true, ..Default::default() };
         let mut view = View::default();
         enqueue(&mut view, &cfg, WIN, "中奖", "证据");
-        let failed = take_ready(&mut view, &cfg, true, true, false).unwrap();
+        let failed = take_ready(&mut view, &cfg, true, true, false, true).unwrap();
         let created = failed.created;
         failed.defer_in_app(&mut view);
-        assert!(take_ready(&mut view, &cfg, true, true, false).is_none());
+        assert!(take_ready(&mut view, &cfg, true, true, false, true).is_none());
         let key = RecordId { uid: 1, room: 2, red: false, id: 9 };
         enqueue(&mut view, &cfg, Kind::Discovery(key), "发现", "抽奖");
-        let next = take_ready(&mut view, &cfg, true, true, false).unwrap();
+        let next = take_ready(&mut view, &cfg, true, true, false, true).unwrap();
         assert_eq!(next.kind, Kind::Discovery(key));
-        let restored = take_ready(&mut view, &cfg, false, true, true).unwrap();
+        let restored = take_ready(&mut view, &cfg, false, true, true, true).unwrap();
         assert_eq!(restored.channel(&cfg, true), Channel::InApp);
         assert_eq!(restored.kind.target(), WIN.target());
         assert_eq!(restored.created, created);
@@ -290,8 +317,8 @@ mod tests {
         let mut view = View::default();
         enqueue(&mut view, &cfg, Kind::Stopped(42), "停止", "");
         cfg.notifications_enabled = true;
-        assert!(take_ready(&mut view, &cfg, true, true, false).is_none());
-        let mut notice = take_ready(&mut view, &cfg, false, false, true).unwrap();
+        assert!(take_ready(&mut view, &cfg, true, true, false, true).is_none());
+        let mut notice = take_ready(&mut view, &cfg, false, false, true, true).unwrap();
         assert_eq!(notice.channel(&cfg, true), Channel::InApp);
         notice.created = Instant::now() - MAX_AGE;
         notice.defer_in_app(&mut view);
@@ -334,11 +361,27 @@ mod tests {
         let mut view=View::default();
         let source="https://i0.hdslb.com/bfs/live/prize.png".to_string();
         enqueue_with_image(&mut view,&cfg,WIN,"中奖","奖品",Some(source.clone()));
-        let notice=take_ready(&mut view,&cfg,false,true,false).unwrap();
+        let notice=take_ready(&mut view,&cfg,false,true,false,true).unwrap();
         assert_eq!(notice.image_url.as_deref(),Some(source.as_str()));
         notice.defer_in_app(&mut view);
-        let restored=take_ready(&mut view,&cfg,false,false,true).unwrap();
+        let restored=take_ready(&mut view,&cfg,false,false,true,true).unwrap();
         assert_eq!(restored.image_url.as_deref(),Some(source.as_str()));
+    }
+    #[test]
+    fn optional_resource_budget_skips_decorated_notices_without_blocking_plain_ones() {
+        let cfg = Config { notify_failed: true, ..Default::default() };
+        let mut view = View::default();
+        let key = RecordId { uid: 1, room: 2, red: true, id: 3 };
+        enqueue_with_image(&mut view, &cfg, Kind::Win(key), "中奖", "奖品",
+            Some("https://i0.hdslb.com/bfs/live/prize.png".into()));
+        enqueue(&mut view, &cfg, Kind::Failed(key), "异常", "证据");
+        // 资源槽位占满：带图中奖暂缓出队，失败提醒照常派发。
+        let failed = take_ready(&mut view, &cfg, true, true, false, false).unwrap();
+        assert_eq!(failed.kind, Kind::Failed(key));
+        // 预算恢复后，带图中奖按优先级先出队且保留图片地址。
+        let win = take_ready(&mut view, &cfg, true, true, false, true).unwrap();
+        assert_eq!(win.kind, Kind::Win(key));
+        assert!(win.image_url.is_some());
     }
     #[test]
     fn unicode_fields_remain_valid_and_terminated() {

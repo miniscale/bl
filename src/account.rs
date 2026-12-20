@@ -35,7 +35,9 @@ impl Account {
         if let Some(api) = self.current() { return Ok(Some(api)); }
         let cookie = store::load_cookie()?;
         if cookie.is_empty() { return Ok(None); }
-        let mut api = Api::new(cookie, Default::default())?;
+        let expected = cookie.clone();
+        let mut api = Api::new(cookie, Default::default())?
+            .with_buvid3_saver(move |updated| store::save_cookie_if_current(&expected, updated));
         api.set_request_gap_ms(self.gap.get());
         api.set_medal_gap_ms(self.medal_gap.get());
         api.medal_like_gap_ms = self.like_gap.get();

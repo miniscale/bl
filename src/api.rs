@@ -6,13 +6,14 @@ use crate::{logging::{LogEvent, RequestKind, RequestLookup}, model::{now, Shared
 use anyhow::{bail, ensure, Context, Result};
 use base64::Engine as _;
 use serde_json::{json, Value};
-use std::{collections::{BTreeMap, HashMap}, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, Instant}};
+use std::{collections::{BTreeMap, HashMap}, sync::{Arc, Mutex as StdMutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, Instant}};
 use tokio::sync::Mutex;
 
 pub const LIVE: &str = "https://api.live.bilibili.com";
 pub const MAIN: &str = "https://api.bilibili.com";
 const TRACE: &str = "https://live-trace.bilibili.com";
 const NAV: &str = "/x/web-interface/nav";
+const BUVID3: &str = "/x/frontend/finger/spi";
 const MEDAL_LIKE: &str = "/xlive/app-ucenter/v1/like_info_v3/like/likeReportV3";
 pub(crate) const MAX_MEDAL_CLICKS: u64 = 300;
 const ANCHOR_JOIN: &str = "/xlive/lottery-interface/v1/Anchor/Join";
@@ -132,6 +133,15 @@ pub fn text(v: &Value) -> &str { v.as_str().unwrap_or("") }
 pub fn cookie_value<'a>(cookie: &'a str, key: &str) -> Option<&'a str> {
     cookie.split(';').filter_map(|s| s.trim().split_once('=')).find(|(k, _)| *k == key).map(|(_, v)| v)
 }
+fn valid_cookie_value(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 8192
+        && value.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b',' | b';' | b'\\'))
+}
+fn append_cookie(cookie: &str, key: &str, value: &str) -> Result<String> {
+    ensure!(valid_cookie_value(value), "接口返回的Cookie格式异常");
+    if cookie_value(cookie, key).is_some() { return Ok(cookie.to_owned()); }
+    Ok(if cookie.trim().is_empty() { format!("{key}={value}") } else { format!("{cookie}; {key}={value}") })
+}
 /// 每条限速队列都用单调时钟记录上次放行时刻和下次最早放行时刻。
 /// 排在队首的请求持锁等到放行，随即释放。等待服务器响应期间可以继续放行后续请求。
 struct RequestGate {
@@ -170,6 +180,11 @@ pub(crate) const READ_TTL: Duration = Duration::from_secs(60);
 pub struct Api {
     client: reqwest::Client,
     cookie: Arc<str>,
+    // buvid3/buvid4 由官方设备指纹接口按需获取。它们只在 MAIN/LIVE 请求中附加，避免发送到埋点域。
+    buvid3: Arc<StdMutex<Option<String>>>,
+    buvid4: Arc<StdMutex<Option<String>>>,
+    buvid3_turn: Arc<Mutex<()>>,
+    buvid3_saver: Arc<dyn Fn(&str) -> Result<()> + Send + Sync>,
     // 每次替换账号都会创建新的标记，旧任务的响应不能影响新会话。
     expired: Arc<AtomicBool>,
     login_check_requested: Arc<AtomicBool>,
@@ -214,8 +229,13 @@ impl Api {
     // 每个基础客户端对应一份账号上下文。共享项在这里新建，后续派生任务只能在同账号内复用。
     pub fn new(cookie: String, stop: Arc<AtomicBool>) -> Result<Self> {
         ensure!(!cookie.contains(['\r', '\n']), "Cookie含非法换行");
+        ensure!(cookie_value(&cookie, "buvid3").is_none_or(valid_cookie_value), "buvid3 Cookie格式异常");
+        ensure!(cookie_value(&cookie, "buvid4").is_none_or(valid_cookie_value), "buvid4 Cookie格式异常");
         let client = Self::client_builder().build()?;
-        Ok(Self { client, cookie: cookie.into(), expired: Default::default(), gate: Arc::new(Mutex::new(RequestGate { next: tokio::time::Instant::now(), last: None })),
+        let saved_buvid3 = cookie_value(&cookie, "buvid3").map(str::to_owned);
+        let saved_buvid4 = cookie_value(&cookie, "buvid4").map(str::to_owned);
+        Ok(Self { client, cookie: cookie.into(), buvid3: Arc::new(StdMutex::new(saved_buvid3)), buvid4: Arc::new(StdMutex::new(saved_buvid4)), buvid3_turn: Default::default(),
+            buvid3_saver: Arc::new(|_| Ok(())), expired: Default::default(), gate: Arc::new(Mutex::new(RequestGate { next: tokio::time::Instant::now(), last: None })),
             medal_gate: Arc::new(Mutex::new(RequestGate { next: tokio::time::Instant::now(), last: None })),
             medal_gap: Arc::new(AtomicU64::new(crate::model::DEFAULT_MEDAL_REQUEST_GAP_MS)),
             poll_turn: Default::default(), recent: Default::default(), nav_turn: Default::default(),
@@ -238,11 +258,54 @@ impl Api {
     fn diagnostic(&self, request: crate::logging::RequestInfo, event: LogEvent, message: impl FnOnce(&crate::model::Config) -> String) {
         if let Some(view) = &self.logs { view.lock().unwrap().event_with_request(event, Some(request), message); }
     }
+    fn cookie_header(&self, base: &str) -> String {
+        let cookie = self.cookie.as_ref();
+        if base == TRACE {
+            return cookie.split(';').map(str::trim).filter(|part| {
+                part.split_once('=').is_none_or(|(key, _)| !matches!(key, "buvid3" | "buvid4"))
+            }).collect::<Vec<_>>().join("; ");
+        }
+        if !matches!(base, MAIN | LIVE) {
+            return cookie.to_owned();
+        }
+        let mut header = cookie.to_owned();
+        for (key, state) in [("buvid3", &self.buvid3), ("buvid4", &self.buvid4)] {
+            if cookie_value(&header, key).is_none() {
+                if let Some(value) = state.lock().unwrap().as_ref() {
+                    if header.is_empty() { header = format!("{key}={value}"); }
+                    else { header.push_str(&format!("; {key}={value}")); }
+                }
+            }
+        }
+        header
+    }
+    async fn ensure_buvid3(&self) -> Result<()> {
+        if self.buvid3.lock().unwrap().is_some() && self.buvid4.lock().unwrap().is_some() { return Ok(()); }
+        let _turn = self.guarded_lock(&self.buvid3_turn).await?;
+        if self.buvid3.lock().unwrap().is_some() && self.buvid4.lock().unwrap().is_some() { return Ok(()); }
+        let data = self.get(MAIN, BUVID3, &[]).await?;
+        let value3 = data["b_3"].as_str().context("官方设备指纹响应缺少buvid3")?;
+        let value4 = data["b_4"].as_str().context("官方设备指纹响应缺少buvid4")?;
+        ensure!(valid_cookie_value(value3) && valid_cookie_value(value4), "官方设备指纹响应无效");
+        let updated = append_cookie(self.cookie.as_ref(), "buvid3", value3)?;
+        let updated = append_cookie(&updated, "buvid4", value4)?;
+        let saved_buvid3 = cookie_value(&updated, "buvid3").map(str::to_owned);
+        let saved_buvid4 = cookie_value(&updated, "buvid4").map(str::to_owned);
+        let saver = self.buvid3_saver.clone();
+        tokio::task::spawn_blocking(move || saver(&updated)).await
+            .context("保存设备指纹任务失败")?.context("保存设备指纹失败")?;
+        *self.buvid3.lock().unwrap() = saved_buvid3;
+        *self.buvid4.lock().unwrap() = saved_buvid4;
+        Ok(())
+    }
     #[cfg(test)]
     pub(crate) fn with_test_endpoint(mut self, endpoint:String)->Self {
         self.client=Self::client_builder().no_proxy().build().unwrap();
         self.test_endpoint=Some(endpoint);self.request_gap_ms.store(1,Ordering::Relaxed);
         self.medal_gap.store(1,Ordering::Relaxed);self
+    }
+    pub(crate) fn with_buvid3_saver(mut self, saver: impl Fn(&str) -> Result<()> + Send + Sync + 'static) -> Self {
+        self.buvid3_saver = Arc::new(saver); self
     }
     /// 设置本机 Unix 秒截止时间。排队时到达该秒就取消，已发送的请求不再受这个时间限制。
     pub fn before(&self, end: u64) -> Self { let mut copy = self.clone(); copy.deadline = Some(end); copy }
@@ -439,19 +502,26 @@ impl Api {
                 if path == "/msg/send" { req.query(&[("web_location", "0.0")]) } else { req }
             }
         };
-        // 目标 HAR 的 API 请求未携带 Origin；这里只按静态路径选择 Referer，不向 GET/POST 添加 Origin。
+        // 按目标页面选择静态 Referer。点赞 POST 需要浏览器请求中的基础跨源头；其余接口不添加 Origin。
         let referer = if matches!(path, MEDAL_LIKE | "/xlive/rdata-interface/v1/heartbeat/webHeartBeat"
             | "/xlive/app-ucenter/v1/fansMedal/GetActivatedMedalInfo" | "/xlive/web-ucenter/user/MedalWall") {
             "https://t.bilibili.com/"
         } else {
             "https://live.bilibili.com/"
         };
-        let req = req.header("Cookie", self.cookie.as_ref())
+        let req = req.header("Cookie", self.cookie_header(base))
             .header("Referer", referer)
             .header("DNT", "1")
             .header("sec-ch-ua", "\" Not A;Brand\";v=\"99\", \"Chromium\";v=\"99\"")
             .header("sec-ch-ua-mobile", "?0")
             .header("sec-ch-ua-platform", "\"Windows\"");
+        let req = if post && path == MEDAL_LIKE {
+            req.header("Origin", "https://t.bilibili.com")
+                .header("Accept", "application/json, text/plain, */*")
+                .header("Accept-Language", "zh-CN,zh;q=0.9")
+        } else {
+            req
+        };
         self.diagnostic(request, LogEvent::Start(kind), |_| format!("{} {action} · 准备请求", if post { "POST" } else { "GET" }));
         // 准备日志也可能等锁。写完再读一遍实时开关和截止时间，避免用排队前的判断放行。
         if post { self.check_write()?; } else { self.guard()?; }
@@ -535,7 +605,8 @@ impl Api {
         if let Some(view) = &self.logs {
             // 脱敏和序列化在共享锁外完成，保留整个响应信封，不改变业务代码读取的 data。
             let redaction = view.lock().unwrap().response_redaction(kind);
-            let response = redaction.map(|redact| crate::logging::ResponseBody::with_redaction(&body, redact));
+            // SPI 原始正文包含设备标识，即使用户关闭一般响应脱敏也不能把其写入日志。
+            let response = redaction.map(|redact| crate::logging::ResponseBody::with_redaction(&body, redact || path == BUVID3));
             view.lock().unwrap().log_response(request, response, |brief| {
                 let shape = response_shape(&body["data"], brief);
                 let status = code.map_or_else(|| "业务码缺失或无效".into(), |c| format!("业务码 {c}"));
@@ -678,6 +749,9 @@ impl Api {
     pub async fn like_medal(&self, uid: u64, room: u64, anchor: u64, clicks: u64) -> Result<()> {
         ensure!(uid > 0 && room > 0 && anchor > 0 && (1..=MAX_MEDAL_CLICKS).contains(&clicks), "点赞参数无效");
         self.check_uid(uid)?;
+        self.check_write()?;
+        ensure!(cookie_value(&self.cookie, "bili_jct").is_some_and(|value| !value.is_empty()), "缺少CSRF凭据，请重新登录");
+        self.ensure_buvid3().await?;
         self.post(LIVE, MEDAL_LIKE, &[("click_time", clicks.to_string()), ("room_id", room.to_string()),
             ("anchor_id", anchor.to_string()), ("uid", uid.to_string())]).await?;
         Ok(())
@@ -957,7 +1031,168 @@ pub fn sign_query(params: &[(&str, String)], mix: &str, ts: u64) -> String {
             }
         });
     }
+    fn mock_sequence(bodies: &[&str]) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let bodies = bodies.iter().map(|body| (*body).to_owned()).collect::<Vec<_>>();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for body in bodies {
+                let started = std::time::Instant::now();
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && started.elapsed() < Duration::from_secs(5) => std::thread::sleep(Duration::from_millis(5)),
+                        Err(error) => panic!("mock accept failed: {error}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                requests.push(crate::test_http::request(&mut socket).unwrap());
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).unwrap();
+            }
+            requests
+        });
+        (endpoint, server)
+    }
     #[test] fn cookie_parse() { assert_eq!(cookie_value("a=x; bili_jct=abc; SESSDATA=a=b", "SESSDATA"), Some("a=b")); }
+    #[test]
+    fn medal_like_fetches_and_persists_buvid3_and_buvid4_then_reuses_them() {
+        let (endpoint, server) = mock_sequence(&[
+            r#"{"code":0,"data":{"b_3":"fixture-buvid3","b_4":"fixture-buvid4"}}"#,
+            r#"{"code":0,"data":{}}"#,
+            r#"{"code":0,"data":{}}"#,
+        ]);
+        let saved = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let capture = saved.clone();
+        let api = Api::new("DedeUserID=7; bili_jct=mock".into(), Default::default()).unwrap()
+            .with_test_endpoint(endpoint)
+            .with_buvid3_saver(move |cookie| { capture.lock().unwrap().push(cookie.to_owned()); Ok(()) });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            api.like_medal(7, 8, 9, 1).await.unwrap();
+            api.like_medal(7, 8, 9, 1).await.unwrap();
+        });
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].starts_with("GET /x/frontend/finger/spi"));
+        assert!(requests[1].starts_with("POST /xlive/app-ucenter/v1/like_info_v3/like/likeReportV3"));
+        assert!(requests[2].starts_with("POST /xlive/app-ucenter/v1/like_info_v3/like/likeReportV3"));
+        for request in &requests[1..] {
+            let cookie = request.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("Cookie").then_some(value.trim())
+            }).expect("POST request must carry Cookie");
+            assert_eq!(cookie_value(cookie, "DedeUserID"), Some("7"));
+            assert_eq!(cookie_value(cookie, "bili_jct"), Some("mock"));
+            assert_eq!(cookie_value(cookie, "buvid3"), Some("fixture-buvid3"));
+            assert_eq!(cookie_value(cookie, "buvid4"), Some("fixture-buvid4"));
+        }
+        let saved = saved.lock().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].contains("DedeUserID=7") && saved[0].contains("bili_jct=mock") && saved[0].contains("buvid3=fixture-buvid3"));
+        assert_eq!(cookie_value(&saved[0], "buvid3"), Some("fixture-buvid3"));
+        assert_eq!(cookie_value(&saved[0], "buvid4"), Some("fixture-buvid4"));
+
+        // A newly constructed Api from the persisted DPAPI cookie must reuse both identifiers without another SPI call.
+        let saved_cookie = saved[0].clone();
+        drop(saved);
+        let (endpoint, server) = mock_sequence(&[r#"{"code":0,"data":{}}"#]);
+        let rebuilt = Api::new(saved_cookie, Default::default()).unwrap().with_test_endpoint(endpoint);
+        runtime.block_on(rebuilt.like_medal(7, 8, 9, 1)).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("POST /xlive/app-ucenter/v1/like_info_v3/like/likeReportV3"));
+    }
+    #[test]
+    fn missing_buvid3_is_not_persisted_or_followed_by_like() {
+        let (endpoint, server) = mock_sequence(&[r#"{"code":0,"data":{}}"#]);
+        let saved = Arc::new(StdMutex::new(0usize));
+        let capture = saved.clone();
+        let api = Api::new("DedeUserID=7; bili_jct=mock".into(), Default::default()).unwrap()
+            .with_test_endpoint(endpoint)
+            .with_buvid3_saver(move |_| { *capture.lock().unwrap() += 1; Ok(()) });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(runtime.block_on(api.like_medal(7, 8, 9, 1)).is_err());
+        assert_eq!(*saved.lock().unwrap(), 0);
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+    #[test]
+    fn missing_buvid4_does_not_persist_partial_fingerprint_or_send_like() {
+        let (endpoint, server) = mock_sequence(&[r#"{"code":0,"data":{"b_3":"fixture-buvid3"}}"#]);
+        let saved = Arc::new(StdMutex::new(0usize));
+        let capture = saved.clone();
+        let api = Api::new("DedeUserID=7; bili_jct=mock".into(), Default::default()).unwrap()
+            .with_test_endpoint(endpoint)
+            .with_buvid3_saver(move |_| { *capture.lock().unwrap() += 1; Ok(()) });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(runtime.block_on(api.like_medal(7, 8, 9, 1)).is_err());
+        assert_eq!(*saved.lock().unwrap(), 0);
+        assert!(api.buvid3.lock().unwrap().is_none());
+        assert!(api.buvid4.lock().unwrap().is_none());
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /x/frontend/finger/spi"));
+    }
+    #[test]
+    fn saved_buvid3_buvid4_skip_spi_and_trace_does_not_receive_either() {
+        let (endpoint, server) = mock_sequence(&[r#"{"code":0,"data":{}}"#]);
+        let saved_cookie = ["DedeUserID=7", "bili_jct=mock", "buvid3=fixture-buvid3", "buvid4=fixture-buvid4"].join("; ");
+        let api = Api::new(saved_cookie.clone(), Default::default()).unwrap()
+            .with_test_endpoint(endpoint);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(api.like_medal(7, 8, 9, 1)).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("POST /xlive/app-ucenter/v1/like_info_v3/like/likeReportV3"));
+        assert!(requests[0].lines().any(|line| line.contains("buvid3=fixture-buvid3")));
+
+        let (endpoint, server) = mock_sequence(&[r#"{"code":0,"data":{}}"#]);
+        let api = Api::new(saved_cookie, Default::default()).unwrap().with_test_endpoint(endpoint);
+        runtime.block_on(api.medal_heartbeat(8)).unwrap();
+        let request = server.join().unwrap().pop().unwrap();
+        assert!(request.starts_with("GET /xlive/rdata-interface/v1/heartbeat/webHeartBeat"));
+        let cookie = request.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("Cookie").then_some(value.trim())
+        }).expect("TRACE request must carry filtered Cookie");
+        assert!(cookie_value(cookie, "buvid3").is_none());
+        assert!(cookie_value(cookie, "buvid4").is_none());
+    }
+    #[test]
+    fn buvid3_cookie_value_rejects_cookie_delimiters() {
+        for invalid in ["", "a b", "a;b", "a,b", "a\\b", "a\"b", "a\r"] {
+            assert!(!valid_cookie_value(invalid), "accepted invalid cookie value: {invalid:?}");
+        }
+        assert!(valid_cookie_value("fixture-buvid3"));
+        assert!(valid_cookie_value("fixture-buvid4"));
+        for invalid in ["", "a b", "a;b", "a,b", "a\\b", "a\"b", "a\r"] {
+            assert!(!valid_cookie_value(invalid), "accepted invalid b4 value: {invalid:?}");
+        }
+    }
+    #[test]
+    fn unauthenticated_like_does_not_fetch_or_persist_buvid3() {
+        let api = Api::new("DedeUserID=7".into(), Default::default()).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let error = runtime.block_on(api.like_medal(7, 8, 9, 1)).unwrap_err();
+        assert!(error.to_string().contains("缺少CSRF凭据"));
+        assert!(api.buvid3.lock().unwrap().is_none());
+    }
+    #[test]
+    fn buvid3_persistence_failure_does_not_update_memory_or_send_like() {
+        let (endpoint, server) = mock_sequence(&[r#"{"code":0,"data":{"b_3":"fixture-buvid3","b_4":"fixture-buvid4"}}"#]);
+        let api = Api::new("DedeUserID=7; bili_jct=mock".into(), Default::default()).unwrap()
+            .with_test_endpoint(endpoint)
+            .with_buvid3_saver(|_| bail!("offline saver"));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(runtime.block_on(api.like_medal(7, 8, 9, 1)).is_err());
+        assert!(api.buvid3.lock().unwrap().is_none());
+        assert!(api.buvid4.lock().unwrap().is_none());
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
     #[test] fn wbi_encoding() { let q = sign_query(&[("foo", "a b!*中".into())], "key", 123); assert!(q.starts_with("foo=a%20b%E4%B8%AD&wts=123&w_rid=")); }
     #[test] fn wbi_key_is_reusable_from_account_validation() {
         let nav=json!({"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}});

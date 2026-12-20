@@ -96,13 +96,24 @@ async fn fetch(directory: &Path, source: &str) -> Result<PathBuf> {
 }
 
 async fn cached_image_async(directory: &Path, source: &str) -> Option<PathBuf> {
+    cached_image_with_budget(directory, source, FETCH_BUDGET).await
+}
+
+/// 取图总预算：覆盖缓存锁等待、网络与解码。锁等待不再游离在超时之外，
+/// 并发取图时调用方等待有界；超时只放弃本次取图，文字通知照常派发一次。
+const FETCH_BUDGET: Duration = Duration::from_secs(6);
+
+async fn cached_image_with_budget(directory: &Path, source: &str, budget: Duration) -> Option<PathBuf> {
     let normalized = crate::medal_avatar::normalize_url(source)?;
-    let _guard = CACHE_LOCK.lock().await;
-    let target = cache_path(directory, &normalized);
-    if valid_png(&target) { return Some(target); }
-    match tokio::time::timeout(Duration::from_secs(6), fetch(directory, &normalized)).await {
-        Ok(Ok(path)) => Some(path),
-        _ => None,
+    // 超时丢弃整个 future：tokio 锁守卫随 drop 释放，不会长时间占用缓存锁。
+    match tokio::time::timeout(budget, async {
+        let _guard = CACHE_LOCK.lock().await;
+        let target = cache_path(directory, &normalized);
+        if valid_png(&target) { return Some(target); }
+        fetch(directory, &normalized).await.ok()
+    }).await {
+        Ok(result) => result,
+        Err(_) => None,
     }
 }
 
@@ -161,6 +172,40 @@ mod tests {
         fs::write(&target, vec![0; MAX_BYTES + 1]).unwrap();
         assert!(!valid_png(&target));
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn lock_wait_counts_toward_the_total_image_budget() {
+        let directory = std::env::temp_dir().join(format!("bili-prize-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let source = "https://i0.hdslb.com/bfs/live/lock-budget.png";
+        let normalized = crate::medal_avatar::normalize_url(source).unwrap();
+        let target = cache_path(&directory, &normalized);
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(2, 2))
+            .write_to(&mut encoded, ImageFormat::Png).unwrap();
+        fs::write(&target, encoded.get_ref()).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let result = runtime.block_on(async {
+            // 并发请求先持有缓存锁；等待方的总预算必须覆盖锁等待，准时降级为无图。
+            let holder = tokio::spawn(async {
+                let _guard = CACHE_LOCK.lock().await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let start = std::time::Instant::now();
+            let result = cached_image_with_budget(&directory, source, Duration::from_millis(200)).await;
+            assert!(result.is_none(), "锁等待超过预算应准时降级为无图");
+            assert!(start.elapsed() < Duration::from_millis(450), "锁等待不应被计入预算之外");
+            holder.await.unwrap();
+            // 锁释放后预算内的缓存命中恢复正常，不因超时污染后续请求。
+            cached_image_with_budget(&directory, source, FETCH_BUDGET).await
+        });
+        assert_eq!(result.as_deref(), Some(target.as_path()));
+        runtime.shutdown_background();
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]

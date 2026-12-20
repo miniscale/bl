@@ -16,7 +16,7 @@ pub(crate) const SENSITIVE_MARKERS: &[&str] = &[
 /// 键名去掉 `-` 和 `_` 并转为 ASCII 小写后等于这些短名时，无论值是什么都整体隐藏。
 const SENSITIVE_FIELDS: &[&str] = &[
     "key", "sign", "wts", "wrid", "wbiimg", "session", "sessionid",
-    "apikey", "auth", "passwd", "refreshkey", "privatekey",
+    "apikey", "auth", "passwd", "refreshkey", "privatekey", "b3", "b4",
 ];
 
 /// 原样文本是否包含敏感关键词。只做 ASCII 小写，不去分隔符。
@@ -60,7 +60,7 @@ mod tests {
     #[test]
     fn field_matching_keeps_ascii_case_folding_and_separator_removal() {
         // 键名允许大小写及连字符变体；值只做 ASCII 大小写折叠，不能误以为也会去掉分隔符。
-        for key in ["Access-Key", "ACCESS_KEY", "wbi-img", "Refresh-Token", "W_rid", "passwd", "Api-Key"] {
+        for key in ["Access-Key", "ACCESS_KEY", "wbi-img", "Refresh-Token", "W_rid", "passwd", "Api-Key", "b_3", "b-4"] {
             assert!(is_sensitive_field(key), "{key}");
         }
         for key in ["room_id", "title", "code", "data", "roomId"] {

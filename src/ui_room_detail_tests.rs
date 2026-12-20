@@ -1,0 +1,227 @@
+//! Room detail duration logic and opt-in real GPUI interaction regression.
+use super::{room_live_duration, room_live_duration_in};
+use gpui_kit::{Bounds, FocusHandle, Pixels, ScrollHandle};
+use std::cell::RefCell;
+
+thread_local! {
+    pub(super) static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static INFO: RefCell<Vec<(u64, Bounds<Pixels>)>> = const { RefCell::new(Vec::new()) };
+    pub(super) static DETAIL_LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    pub(super) static INFO_KEY_EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    pub(super) static NOTICE: std::cell::Cell<Option<Bounds<Pixels>>> = const { std::cell::Cell::new(None) };
+    pub(super) static CLOSE: std::cell::Cell<Option<Bounds<Pixels>>> = const { std::cell::Cell::new(None) };
+    pub(super) static SCROLL: std::cell::Cell<Option<ScrollHandle>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn live_duration_requires_streaming_valid_local_time_and_non_future_instant() {
+    let zone = jiff::tz::TimeZone::try_system().unwrap();
+    let start = jiff::Timestamp::from_second(1_704_067_200).unwrap();
+    let local = zone.to_datetime(start).strftime("%Y-%m-%d %H:%M:%S").to_string();
+    let now = start.as_second() as u64 + 90_061;
+    assert_eq!(room_live_duration_in(Some(1), Some(&local), now, &zone).as_deref(), Some("1 天 1 小时 1 分钟"));
+    assert_eq!(room_live_duration_in(None, Some(&local), now, &zone), None);
+    assert_eq!(room_live_duration_in(Some(0), Some(&local), now, &zone), None);
+    assert_eq!(room_live_duration_in(Some(2), Some(&local), now, &zone), None);
+    assert_eq!(room_live_duration_in(Some(1), Some("2024-01-01 00:00:00"), 1, &zone), None);
+    assert_eq!(room_live_duration_in(Some(1), Some("not a timestamp"), now, &zone), None);
+    assert_eq!(room_live_duration_in(Some(1), None, now, &zone), None);
+}
+
+#[test]
+fn live_duration_rejects_dst_gap_and_overlap_instead_of_guessing() {
+    let zone = jiff::tz::TimeZone::get("America/New_York").unwrap();
+    assert_eq!(room_live_duration_in(Some(1), Some("2024-03-10 02:30:00"), 1_800_000_000, &zone), None,
+        "a civil time inside the spring-forward gap has no instant");
+    assert_eq!(room_live_duration_in(Some(1), Some("2024-11-03 01:30:00"), 1_800_000_000, &zone), None,
+        "a repeated fall-back civil time has two instants and must remain unknown");
+}
+
+#[test]
+fn production_duration_uses_the_operating_system_zone() {
+    assert!(room_live_duration(Some(0), Some("2024-01-01 08:00:00"), u64::MAX).is_none());
+}
+
+// This UI test intentionally requires a Windows graphical environment and is run separately.
+#[test]
+#[ignore = "needs Windows graphics; run individually with --ignored --test-threads=1 --nocapture"]
+fn hidden_room_detail_real_click_scroll_escape_and_close() {
+    use super::{preview, LotteryApp, Page};
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::{point, px, size, App, AppContext, KeyDownEvent, Keystroke, MouseButton,
+        MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta, ScrollEvent,
+        Window, WindowBounds, WindowOptions};
+    use std::{cell::Cell, rc::Rc, time::Duration};
+    fn draw(window: &mut Window, cx: &mut App) { for _ in 0..2 { window.refresh(); window.draw(cx).clear(cx); } }
+    fn click(bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let position = bounds.center();
+        assert_visible(bounds, window);
+        for event in [
+            PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
+            PlatformInput::MouseDown(MouseDownEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+            PlatformInput::MouseUp(MouseUpEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+        ] { window.dispatch_event(event, cx); draw(window, cx); }
+    }
+    fn assert_visible(bounds: Bounds<Pixels>, window: &Window) {
+        assert!(bounds.size.width > px(1.) && bounds.size.height > px(1.), "空点击区域 {bounds:?}");
+        assert!(bounds.left() >= px(0.) && bounds.top() >= px(0.)
+            && bounds.right() <= window.viewport_size().width + px(1.)
+            && bounds.bottom() <= window.viewport_size().height + px(1.),
+            "控件超出实际视口 {:?}: {bounds:?}", window.viewport_size());
+    }
+    let _reset = struct_reset::Reset;
+    ACTIVE.set(true);
+    let completed = Rc::new(Cell::new(false));
+    let done = completed.clone();
+    let error = Rc::new(RefCell::new(None::<String>));
+    let report = error.clone();
+    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+        gpui_kit::init(cx);
+        cx.spawn(async move |cx| {
+            let mut opened = None;
+            let result: anyhow::Result<()> = async {
+                let options = WindowOptions { show: false, focus: false,
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1200.), px(480.))))), ..Default::default() };
+                let (handle, app) = cx.update(|cx| gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| {
+                    let (mut config, shared, _) = preview::sample();
+                    config.rooms = vec![10001]; config.auto_start_monitor = false;
+                    config.live_notice_rooms = vec![10001];
+                    shared.lock().unwrap().rooms = vec![crate::model::RoomSnapshot { source: 10001, id: 20001,
+                        name: "离线验证主播".into(), title: "短标题".into(), live_time: Some("2024-01-01 08:00:00".into()),
+                        live: Some(1), connected: true }];
+                    let mut ui = LotteryApp::new(config, shared, None, true, None, window, cx);
+                    ui.ui_preferences
+                        .room_labels.insert(10001, crate::ui_layout::RoomLabel {
+                        group: "常看分组".into(), note: "本地备注信息用于展示".into(), pinned: false,
+                    });
+                    // Give the room grid its collapsed-sidebar width so every existing inline
+                    // operation button is in the synthetic mouse viewport.
+                    ui.ui_preferences.sidebar_collapsed = true;
+                    ui.native = None; ui.footer = Default::default(); ui
+                }))).await?;
+                opened = Some(handle);
+                handle.update(cx, |_, window, cx| {
+                    window.resize(size(px(1200.), px(480.)));
+                    window.bounds_changed(cx);
+                })?;
+                // Match the other real-window harnesses: wait for native bounds/events to settle
+                // before prepaint sampling and synthetic hit testing.
+                cx.background_executor().timer(Duration::from_millis(80)).await;
+                handle.update(cx, |_, window, cx| {
+                    app.update(cx, |ui, cx| { ui.navigate(Page::Dashboard, window, cx); ui.refresh(window, cx); });
+                    draw(window, cx);
+                    let info = INFO.with_borrow(|items| items.last().filter(|(room, _)| *room == 10001).map(|(_, bounds)| *bounds)).expect("latest room info must be painted");
+                    click(info, window, cx);
+                    assert!(window.has_active_dialog(cx), "clicking host/title opens detail");
+                    match window.debug_a11y_tree_json() {
+                        Some(raw) => {
+                            let tree: serde_json::Value = serde_json::from_str(&raw).expect("detail accessibility tree should be valid JSON");
+                            let values = tree["nodes"].as_object().into_iter().flat_map(|nodes| nodes.values())
+                                .filter_map(|node| node["aria"]["value"].as_str()).collect::<Vec<_>>();
+                            for required in ["10001", "20001", "离线验证主播", "短标题", "常看分组", "本地备注信息用于展示", "已开启"] {
+                                assert!(values.contains(&required), "detail accessibility tree should expose {required:?}; values={values:?}");
+                            }
+                        }
+                        None => eprintln!("ROOM_DETAIL_A11Y_UNAVAILABLE debug_a11y_tree_json returned None; accessibility-tree validation not executed"),
+                    }
+                    let lines = DETAIL_LINES.with_borrow(Clone::clone);
+                    for required in ["原始房间号=10001", "规范房间号=20001", "主播=离线验证主播", "直播状态=直播中", "连接状态=监听中", "服务端开播时间=2024-01-01 08:00:00", "分组=常看分组", "备注=本地备注信息用于展示", "开播提醒=已开启"] {
+                        assert!(lines.iter().any(|line| line == required), "detail should paint {required:?}; lines={lines:?}");
+                    }
+                    assert!(lines.iter().any(|line| line.starts_with("开播时长=") && line != "开播时长=未知"),
+                        "a live room with a valid past server start time should paint its duration: {lines:?}");
+                    assert!(lines.iter().any(|line| line == "完整标题=短标题"), "detail must paint the complete, untruncated title: lines={lines:?}");
+                    let scroll = SCROLL.take().unwrap();
+                    let viewport = scroll.bounds();
+                    let before = scroll.offset().y;
+                    window.dispatch_event(PlatformInput::Scroll(ScrollEvent { position: viewport.center(), delta: ScrollDelta::Pixels(point(px(0.), px(-90.))), ..Default::default() }), cx);
+                    draw(window, cx);
+                    assert!(viewport.size.width > px(0.) && viewport.size.height > px(0.));
+                    assert!(scroll.offset().y < before, "long detail body must actually scroll: before={before:?}, after={:?}", scroll.offset().y);
+                    let close = CLOSE.get().expect("close button must be painted");
+                    assert_visible(close, window);
+                    click(close, window, cx);
+                    assert!(!window.has_active_dialog(cx), "close button closes detail");
+                    app.update(cx, |ui, cx| ui.refresh(window, cx)); draw(window, cx);
+                    let info = INFO.with_borrow(|items| items.last().filter(|(room, _)| *room == 10001).map(|(_, bounds)| *bounds)).unwrap();
+                    click(info, window, cx);
+                    assert!(window.has_active_dialog(cx), "second info click opens detail before Escape check");
+                    window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent { keystroke: Keystroke::parse("escape").unwrap(), is_held: false, prefer_character_input: false }), cx);
+                    draw(window, cx);
+                    assert!(!window.has_active_dialog(cx), "Escape closes detail");
+                    app.update(cx, |ui, cx| ui.refresh(window, cx)); draw(window, cx);
+                    let notice = NOTICE.get().expect("inline reminder button must be painted");
+                    click(notice, window, cx);
+                    assert!(!window.has_active_dialog(cx), "inline reminder button must not bubble into room details");
+                    click(notice, window, cx);
+                    assert!(!window.has_active_dialog(cx), "inline reminder remains independent after restoring its setting");
+                    app.update(cx, |ui, cx| ui.refresh(window, cx)); draw(window, cx);
+                    // 详情行不再导出显式 FocusHandle：按真实 tab 遍历定位 room-info 行，
+                    // 用无关键 f9 探测 INFO_KEY_EVENTS 增长确认 handler 焦点，再验证激活。
+                    fn focus_room_info(window: &mut Window, cx: &mut App) -> FocusHandle {
+                        let mut handle = None;
+                        for step in 0..80 {
+                            if step > 0 { window.focus_next(cx); }
+                            draw(window, cx);
+                            let Some(focused) = window.focused(cx) else { continue };
+                            let events_before = INFO_KEY_EVENTS.with_borrow(Vec::len);
+                            window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
+                                keystroke: Keystroke::parse("f9").unwrap(), is_held: false, prefer_character_input: false,
+                            }), cx);
+                            draw(window, cx);
+                            if INFO_KEY_EVENTS.with_borrow(|events| events.len() > events_before) {
+                                assert!(focused.is_focused(window), "room info focus must survive redraw at step {step}");
+                                handle = Some(focused);
+                                break;
+                            }
+                        }
+                        let handle = handle.expect("focus_next must reach the room info key handler within 80 tab stops");
+                        draw(window, cx);
+                        assert!(handle.is_focused(window), "room info focus must persist across the pre-dispatch draw");
+                        handle
+                    }
+                    for key in ["enter", "space"] {
+                        app.update(cx, |ui, cx| ui.refresh(window, cx));
+                        draw(window, cx);
+                        focus_room_info(window, cx);
+                        let events_before = INFO_KEY_EVENTS.with_borrow(Vec::len);
+                        window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
+                            keystroke: Keystroke::parse(key).unwrap(), is_held: false, prefer_character_input: false,
+                        }), cx);
+                        draw(window, cx);
+                        let key_events = INFO_KEY_EVENTS.with_borrow(|events| events[events_before..].to_vec());
+                        assert!(!key_events.is_empty(), "room info key handler must receive {key}; events={key_events:?}");
+                        assert!(window.has_active_dialog(cx), "{key} opens focused room details");
+                        window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
+                            keystroke: Keystroke::parse("escape").unwrap(), is_held: false, prefer_character_input: false,
+                        }), cx);
+                        draw(window, cx);
+                        assert!(!window.has_active_dialog(cx), "Escape closes keyboard-opened details");
+                    }
+                    window.remove_window();
+                })?;
+                Ok(())
+            }.await;
+            if let Err(err) = result { *report.borrow_mut() = Some(format!("{err:#}")); }
+            done.set(true); cx.update(|cx| cx.quit());
+        }).detach();
+    });
+    assert!(completed.get(), "event loop must finish the hidden-window task");
+    let error = error.borrow_mut().take();
+    assert!(error.is_none(), "{}", error.unwrap_or_default());
+}
+
+mod struct_reset {
+    pub(super) struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::ACTIVE.set(false);
+            super::INFO.with_borrow_mut(Vec::clear);
+            super::DETAIL_LINES.with_borrow_mut(Vec::clear);
+            super::INFO_KEY_EVENTS.with_borrow_mut(Vec::clear);
+            super::NOTICE.set(None);
+            super::CLOSE.set(None);
+            super::SCROLL.set(None);
+        }
+    }
+}

@@ -1292,3 +1292,80 @@ fn hidden_storage_capacity_units_scroll_and_close_button() {
     assert!(finished.get(), "隐藏存储 UI 测试未执行至完成哨兵");
     assert!(error.is_none(), "{}", error.unwrap_or_default());
 }
+
+// 生产 tick 路径：32 条突发系统通知在远小于 300 秒有效期内全部交给托盘通道。
+// 旧实现受 10 秒全局节流与 pending 可选资源阻塞；新实现只暂缓带图提醒本身。
+#[test]
+#[ignore = "需要 Windows 图形环境，单独运行 --ignored --nocapture"]
+fn notification_burst_reaches_tray_without_gating_or_resource_blocking() {
+    let outcome = Rc::new(RefCell::new(None));
+    let report = outcome.clone();
+    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+        gpui_kit::init(cx);
+        let open = gpui_kit::open_window(WindowOptions {
+            show: false, focus: false, ..Default::default()
+        }, cx, |window, cx| cx.new(|cx| {
+            let (mut config, shared, _) = preview::sample();
+            config.notifications_enabled = true;
+            config.notify_failed = true;
+            let mut ui = LotteryApp::new(config, shared,
+                Some(crate::ui::tray::Tray::detached()), true, None, window, cx);
+            ui.native = None;
+            ui
+        }));
+        cx.spawn(async move |cx| {
+            let opened = open.await;
+            if let Ok((handle, app)) = &opened {
+                let _ = handle.update(cx, |_, window, _| window.resize(size(px(960.), px(640.))));
+                // 与既有隐藏窗口用例一致：窗口操作在外层 handle 闭包，
+                // 强类型 LotteryApp 实体在里层，托盘借用逐轮取放避免与 tick 冲突。
+                let checked = handle.update(cx, |_, window, cx| {
+                    app.update(cx, |ui, cx| -> anyhow::Result<()> {
+                        use crate::notification::{enqueue, Kind, RecordId, Target};
+                        ui.preview = false;
+                        ui.exiting = false;
+                        // 最坏情况：可选资源槽位占满且有在途开播资料请求。
+                        ui.resource_slots = crate::ui::RESOURCE_SLOTS;
+                        ui.pending_live.push(Rc::new(u64::MAX));
+                        {
+                            let cfg = ui.config.clone();
+                            let mut view = ui.shared.lock().unwrap();
+                            view.notifications.clear();
+                            for id in 1..=32u64 {
+                                enqueue(&mut view, &cfg, Kind::Failed(RecordId { uid: 1, room: 2, red: false, id }),
+                                    format!("参与异常{id}"), "证据");
+                            }
+                        }
+                        let mut submitted: Vec<Target> = Vec::new();
+                        for _ in 0..64 {
+                            ui.tick(window, cx);
+                            submitted.extend(ui.tray.as_ref().expect("突发测试需要测试托盘").take_requests());
+                            if submitted.len() >= 32 { break; }
+                        }
+                        anyhow::ensure!(submitted.len() == 32,
+                            "32 条突发应全部进入托盘通道，实际 {}，队列剩余 {} 条",
+                            submitted.len(), ui.shared.lock().unwrap().notifications.len());
+                        let expected: Vec<Target> = (1..=32u64)
+                            .map(|id| Kind::Failed(RecordId { uid: 1, room: 2, red: false, id }).target())
+                            .collect();
+                        anyhow::ensure!(submitted == expected, "派发顺序与点击目标必须保持入队顺序：{submitted:?}");
+                        // 队列清空后没有重复派发或滞留。
+                        ui.tick(window, cx);
+                        anyhow::ensure!(ui.tray.as_ref().unwrap().take_requests().is_empty(), "队列清空后不应有重复请求");
+                        anyhow::ensure!(ui.shared.lock().unwrap().notifications.is_empty(), "突发后通知队列应清空");
+                        Ok(())
+                    })
+                }).unwrap_or_else(|_| Err(anyhow::anyhow!("突发测试窗口在检查期间已关闭")));
+                if let Err(error) = checked {
+                    *report.borrow_mut() = Some(format!("{error:#}"));
+                }
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            } else if let Err(error) = &opened {
+                *report.borrow_mut() = Some(format!("创建通知突发测试窗口失败：{error:#}"));
+            }
+            cx.update(|cx| cx.quit());
+        }).detach();
+    });
+    let error = outcome.borrow_mut().take();
+    assert!(error.is_none(), "{}", error.unwrap_or_default());
+}
