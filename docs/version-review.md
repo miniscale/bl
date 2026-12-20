@@ -551,3 +551,10 @@
 - 过程：修复前该图形用例停在关闭按钮（bounds 有效但点击 handler 计数 0，`active_before=true`），原因为入场动画使 prepaint 采样 bounds 与点击命中区错位；并发会话已在 `ui_view.rs` 为测试补 `DialogEntrance::None`。主代理遗漏并发落盘后误加同款调用，发现重复即移除，保留单处，并在清理后的最终代码重跑以上全部命令均退出 0。
 - 未验证/边界：隐藏窗口 `debug_a11y_tree_json()` 返回 None，A11y 树断言只记录未执行（源码保留 `Role::Button`、`aria_label`、`tab_stop`）；详情弹窗未单独跑深色主题/字号 18 矩阵；未做整窗截图、真实 Win32 焦点/HiDPI 检查；未运行全量测试、Release 构建、打包或安装验证。
 - 结论不变：新增用户可用功能属 MINOR，候选 `0.8.0`；当前保持 `0.7.1`（并发批次），本次未改版本号。
+
+## 2026-12-20：勋章工作器测试夹具补齐设备指纹（测试修复，不升版）
+
+- 现象：CI 日志 `test result: FAILED. 727 passed; 10 failed; 23 ignored`，失败全部为 `medal::worker_tests::*`（含 `adapt_tests`）中的点赞批次用例，报错 `unexpected request: GET /x/frontend/finger/spi`。原因：0.7.1 在 `like_medal` 前新增按需获取 buvid3/buvid4 的 SPI 请求，`src/medal_worker_tests.rs` 的 `worker()` 夹具 Cookie 仍只有 `DedeUserID`/`bili_jct`，未预置设备指纹，导致点赞前多出 SPI 请求，打乱各用例预定的回环请求序列；同一提交已为 `medal_api_tests.rs` 补夹具，但遗漏了 `worker()`。
+- 修改：`src/medal_worker_tests.rs` 的 `worker()` 夹具 Cookie 增加预置的 `buvid3`/`buvid4` 设备指纹字段（取值与 `medal_api_tests.rs` 现有夹具一致）；不改生产代码、不改断言、不改版本文件。`git diff --check` 退出 0。
+- 验证：`cargo test --locked --offline --bin bili-lottery-desktop medal::worker_tests -- --test-threads=1` 退出 0（66 passed，0 failed，694 filtered），日志 `.build-temp/fix-tests/worker-tests.log`；随后完整 `build.cmd --test` 得到 735 passed、2 failed、23 ignored（日志 `.build-temp/fix-tests/full-test-after.log`），10 项勋章工作器失败全部消除。剩余 2 项 `database::backups::tests::restore_apply_revalidates_preview_and_keeps_rollback_snapshot` 与 `database::sync::tests::backup_sync_cross_file_second_commit_failure_and_startup_recovery_restore_every_component` 为本机环境问题：在隔离目录用独立脚本调用 `ReplaceFileW` 也返回 `lastError=5`（拒绝访问）；CI 日志显示这两项在 GitHub Actions 上通过（本地修复前 725 passed 与 CI 727 passed 之差即这两项）。未改动数据库代码，本地全量测试因此仍退出 1。
+- 分类与版本：仅测试夹具修复，不改用户可见行为与发布产物，按 `VERSIONING.md` 不升版，保持 `0.7.1`；未提交 Git、打标签或发布。
