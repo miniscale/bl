@@ -92,22 +92,22 @@ fn hidden_danmaku_candidates_select_scroll_and_cancel() {
                     });
                     draw(window, cx);
                     assert!(window.has_active_dialog(cx));
-                    assert_eq!(DANMAKU_TEST_COUNT.get(), 7);
+                    assert_eq!(DANMAKU_TEST_COUNT.get(), 8);
                     assert_distinct_progress_nodes(window);
                     let scroll = DANMAKU_TEST_SCROLL.with_borrow(|s| s.clone()).unwrap();
-                    assert_eq!(scroll.item_count(), 7);
+                    assert_eq!(scroll.item_count(), 8);
                     let first = DANMAKU_TEST_ROWS.with_borrow(|rows| rows.iter().find(|r| r.0 == 1).copied()).expect("首位候选实际绘制");
                     click(first.1, window, cx);
-                    assert_eq!(DANMAKU_TEST_COUNT.get(), 6, "真实取消勾选后数量更新");
+                    assert_eq!(DANMAKU_TEST_COUNT.get(), 7, "真实取消勾选后数量更新");
                     draw(window, cx);
                     let first = DANMAKU_TEST_ROWS.with_borrow(|rows| rows.iter().find(|r| r.0 == 1).copied()).expect("取消后首位候选仍在名单");
                     click(first.1, window, cx);
-                    assert_eq!(DANMAKU_TEST_COUNT.get(), 7, "重新勾选后数量恢复");
-                    for (index, anchor) in [1, 2, 8, 9, 10, 11, 12].into_iter().enumerate() {
+                    assert_eq!(DANMAKU_TEST_COUNT.get(), 8, "重新勾选后数量恢复");
+                    for (index, anchor) in [1, 2, 1_703_797_642, 8, 9, 10, 11, 12].into_iter().enumerate() {
                         scroll.scroll_to(ListOffset { item_ix: index, offset_in_item: px(0.) });
                         draw(window, cx);
                         let target = DANMAKU_TEST_ROWS.with_borrow(|rows| rows.iter().copied().find(|(id, b)| *id == anchor && scroll.viewport_bounds().contains(&b.center()))).expect("滚动行应可见");
-                        assert!(![3,4,5,6,1_703_797_642].contains(&target.0));
+                        assert!(![3,4,5,6].contains(&target.0));
                         click(target.1, window, cx);
                     }
                     assert_eq!(DANMAKU_TEST_COUNT.get(), 0, "逐项取消全部候选");

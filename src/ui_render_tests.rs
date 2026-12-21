@@ -10,6 +10,7 @@ thread_local! {
     pub(super) static WEBDAV_BOUNDS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
     pub(super) static WEBDAV_ACTIONS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
     pub(super) static WEBDAV_SWITCH: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
+    pub(super) static NOTICE_BUTTONS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
     pub(super) static WEBDAV_MINIMUM_VIEWPORT: Cell<bool> = const { Cell::new(false) };
     pub(super) static MEDAL_ACTUAL_VIEWPORT: Cell<bool> = const { Cell::new(false) };
 }
@@ -1366,6 +1367,116 @@ fn notification_burst_reaches_tray_without_gating_or_resource_blocking() {
             cx.update(|cx| cx.quit());
         }).detach();
     });
+    let error = outcome.borrow_mut().take();
+    assert!(error.is_none(), "{}", error.unwrap_or_default());
+}
+
+// 设置页「系统通知」分组同时提供文字与图片两个测试通知按钮：真实点击图片按钮后
+// 应向托盘入队携带本地示例图（hero PNG）的测试请求，点击文字按钮仍为无图请求。
+#[test]
+#[ignore = "需要 Windows 图形环境，单独运行 --ignored --nocapture"]
+fn settings_image_test_notice_button_sends_detached_image_request() {
+    let outcome = Rc::new(RefCell::new(None));
+    let report = outcome.clone();
+    // 隔离用户数据目录，避免测试进程改写真实应用数据/缓存。
+    let root = std::env::temp_dir().join(format!("bili-image-notice-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let previous_appdata = std::env::var_os("LOCALAPPDATA");
+    std::env::set_var("LOCALAPPDATA", &root);
+    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+        gpui_kit::init(cx);
+        let open = gpui_kit::open_window(WindowOptions {
+            show: false, focus: false, ..Default::default()
+        }, cx, |window, cx| cx.new(|cx| {
+            let (mut config, shared, _) = preview::sample();
+            config.notifications_enabled = true;
+            let mut ui = LotteryApp::new(config, shared,
+                Some(crate::ui::tray::Tray::detached()), true, None, window, cx);
+            ui.native = None;
+            ui
+        }));
+        cx.spawn(async move |cx| {
+            let opened = open.await;
+            if let Ok((handle, app)) = &opened {
+                let _ = handle.update(cx, |_, window, _| window.resize(size(px(1200.), px(820.))));
+                // 隐藏窗口需等待一次真实布局周期后再读取客户区尺寸。
+                cx.background_executor().timer(Duration::from_millis(80)).await;
+                cx.update(|cx| { let _ = handle.update(cx, |_, window, cx| window.bounds_changed(cx)); });
+                let checked = handle.update(cx, |_, window, cx| -> anyhow::Result<()> {
+                    use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta, ScrollEvent};
+                    app.update(cx, |ui, cx| {
+                        ui.preview = false;
+                        ui.exiting = false;
+                        ui.setting_group = "系统通知";
+                        ui.navigate(Page::Settings, window, cx);
+                        cx.notify();
+                    });
+                    window.bounds_changed(cx);
+                    let draw = |window: &mut Window, cx: &mut App| {
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                    };
+                    draw(window, cx);
+                    let viewport = window.viewport_size();
+                    let mut buttons = NOTICE_BUTTONS.take();
+                    anyhow::ensure!(buttons.len() == 2, "设置页应渲染文字与图片两个测试通知按钮，实际 {}", buttons.len());
+                    // 按钮位于设置卡片末尾，像用户一样滚动设置页把按钮带进视口。
+                    for _ in 0..12 {
+                        if buttons.iter().all(|b| b.top() >= px(0.) && b.bottom() <= viewport.height) { break; }
+                        window.dispatch_event(PlatformInput::Scroll(ScrollEvent {
+                            position: point(px(480.), px(320.)),
+                            delta: ScrollDelta::Pixels(point(px(0.), px(-220.))),
+                            ..Default::default()
+                        }), cx);
+                        draw(window, cx);
+                        buttons = NOTICE_BUTTONS.take();
+                        if buttons.len() != 2 { break; }
+                    }
+                    for button in &buttons {
+                        anyhow::ensure!(button.left() >= px(0.) && button.right() <= viewport.width
+                            && button.top() >= px(0.) && button.bottom() <= viewport.height,
+                            "测试通知按钮应在视口内可见：{button:?} / {viewport:?}");
+                    }
+                    anyhow::ensure!(buttons[1].left() >= buttons[0].right()
+                        && (buttons[1].top() - buttons[0].top()).abs() < px(4.),
+                        "图片测试按钮应紧邻文字测试按钮并排展示：{:?}", buttons);
+                    let click = |position: gpui_kit::Point<Pixels>, window: &mut Window, cx: &mut App| {
+                        for event in [
+                            PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
+                            PlatformInput::MouseDown(MouseDownEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+                            PlatformInput::MouseUp(MouseUpEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+                        ] { window.dispatch_event(event, cx); draw(window, cx); }
+                    };
+                    click(buttons[0].center(), window, cx);
+                    let plain = app.read(cx).tray.as_ref().expect("测试托盘").take_request_summaries();
+                    anyhow::ensure!(plain.len() == 1 && plain[0].0 == "通知测试" && plain[0].1.is_none(),
+                        "点击文字测试按钮应入队无图测试通知：{plain:?}");
+                    click(buttons[1].center(), window, cx);
+                    let image = app.read(cx).tray.as_ref().expect("测试托盘").take_request_summaries();
+                    anyhow::ensure!(image.len() == 1 && image[0].0 == "图片通知测试"
+                        && image[0].1.as_ref().is_some_and(|path| path.is_file()),
+                        "点击图片测试按钮应入队带本地示例图的测试通知：{image:?}");
+                    let footer = app.read(cx).footer.current.as_ref().map(|f| f.message.clone()).unwrap_or_default();
+                    anyhow::ensure!(footer.contains("图片测试通知"), "点击后应提示正在发送图片测试通知：{footer:?}");
+                    Ok(())
+                }).unwrap_or_else(|_| Err(anyhow::anyhow!("测试窗口在检查期间已关闭")));
+                if let Err(error) = checked {
+                    *report.borrow_mut() = Some(format!("{error:#}"));
+                }
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            } else if let Err(error) = &opened {
+                *report.borrow_mut() = Some(format!("创建测试通知设置窗口失败：{error:#}"));
+            }
+            cx.update(|cx| cx.quit());
+        }).detach();
+    });
+    if let Some(previous) = previous_appdata {
+        std::env::set_var("LOCALAPPDATA", previous);
+    } else {
+        std::env::remove_var("LOCALAPPDATA");
+    }
+    let _ = std::fs::remove_dir_all(&root);
     let error = outcome.borrow_mut().take();
     assert!(error.is_none(), "{}", error.unwrap_or_default());
 }

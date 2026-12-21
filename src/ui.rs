@@ -525,6 +525,8 @@ struct LotteryApp {
     stopping: bool,
     exiting: bool,
     preview: bool,
+    last_task_progress: Option<crate::notification::TaskProgress>,
+    suppressed_terminal_task: Option<u64>,
     // 持有订阅和定时任务，保证它们与窗口实体同寿命；下划线不表示可删除。
     _subscriptions: Vec<Subscription>,
     _timer: Task<()>,
@@ -1014,6 +1016,8 @@ impl LotteryApp {
             stopping: false,
             exiting: false,
             preview: is_preview,
+            last_task_progress: None,
+            suppressed_terminal_task: None,
             _subscriptions: subscriptions,
             _timer: timer,
         };
@@ -1620,13 +1624,26 @@ impl LotteryApp {
             self.tray
                 .as_ref()
                 .context("示例预览不发送系统通知")?
-                .send_test(&self.config)
+                .send_test(&self.config, None)
         })();
         self.report(
             result,
             "正在发送测试通知…",
             cx,
         );
+    }
+    // 图片测试通知复用系统通知链路：生成一张离线示例图并作为 hero 图发送，便于验证带图横幅显示。
+    fn test_notice_image(&mut self, cx: &mut Context<Self>) {
+        let result = (|| -> Result<()> {
+            ensure!(
+                self.config.notifications_enabled,
+                "请先保存开启系统通知的设置"
+            );
+            let tray = self.tray.as_ref().context("示例预览不发送系统通知")?;
+            let image = crate::prize_image::test_image(&store::dir().join("prize-images"))?;
+            tray.send_test(&self.config, Some(image))
+        })();
+        self.report(result, "正在发送图片测试通知…", cx);
     }
     /// 两类账号任务均结束后才替换凭据，并清理旧 Api、勋章视图及任务弹幕草稿。
     fn save_cookie(&mut self, verified: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1809,9 +1826,16 @@ impl LotteryApp {
                     }
                 }
                 tray::Event::Activate(target) => self.activate_notice(target, window, cx),
-                tray::Event::TestSent(native) => self.report(Ok(()), if native {
-                    "Windows 已接受测试通知，显示与声音受系统设置影响"
-                } else { "已使用兼容托盘通知，显示时长由系统决定" }, cx),
+                tray::Event::TestSent { native, image } => self.report(Ok(()), match (native, image) {
+                    (true, true) => "Windows 已接受图片测试通知，图片与显示效果受系统设置影响",
+                    (true, false) => "Windows 已接受测试通知，显示与声音受系统设置影响",
+                    (false, true) => "已使用兼容托盘通知；兼容气泡不支持图片，仅显示文字",
+                    (false, false) => "已使用兼容托盘通知，显示时长由系统决定",
+                }, cx),
+                tray::Event::TaskNotificationError(error) => {
+                    // 任务通知失败不降级为普通提醒，避免每秒占用页脚；保留日志供诊断。
+                    self.shared.lock().unwrap().log(error);
+                }
                 tray::Event::NoticeError(error, fallback) => {
                     self.shared.lock().unwrap().log(format!("系统通知发送失败：{error}"));
                     if let Some(notice) = fallback {
@@ -1860,6 +1884,7 @@ impl LotteryApp {
             // 后台任务结束时，工作台快捷入口及账号页也要解除禁用。
             cx.notify();
         }
+        self.sync_task_notification(cx);
         if !self.ui_suspended {
             if self.page == Page::LogArchive {
                 self.log_service_status(cx);
@@ -1972,6 +1997,29 @@ impl LotteryApp {
     }
     fn notification_background(&self) -> bool {
         self.config.notification_background_only && self.native.is_some_and(NativeWindow::notification_background)
+    }
+    /// 每秒从共享勋章状态复制轻量任务快照；不读取 MedalPanel 的可见 `view`。
+    /// 任务通知只尊重总开关并强制后台，前台、预览、退出或无托盘时撤回已展示批次。
+    fn sync_task_notification(&mut self, cx: &mut Context<Self>) {
+        let allowed = self.config.notifications_enabled
+            && self.native.is_some_and(NativeWindow::notification_background)
+            && !self.exiting && !self.preview;
+        // 无论是否允许展示都读取轻量快照：前台完成/终止的批次必须被记录并抑制，避免切后台补发过期完成通知。
+        let progress = self.medal_panel.read(cx).task_progress();
+        let Some(tray) = self.tray.as_ref() else {
+            self.last_task_progress = None;
+            return;
+        };
+        match task_notification_decision(
+            allowed,
+            progress.as_ref(),
+            &mut self.last_task_progress,
+            &mut self.suppressed_terminal_task,
+        ) {
+            Some(crate::notification::TaskNotification::Update(progress)) => tray.publish_task_progress(progress),
+            Some(crate::notification::TaskNotification::Clear) => tray.clear_task_progress(),
+            None => {}
+        }
     }
     // 获取开播头像期间用户可能已切回应用或关闭提醒。重新核对有效期和分类开关，再决定显示渠道。
     fn dispatch_notice(&mut self, notice: crate::notification::Notice, avatar: Option<std::path::PathBuf>, prize_image: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
@@ -2247,6 +2295,50 @@ impl LotteryApp {
         let _ = window;
     }
 }
+
+/// 决定本轮应向托盘投递的任务通知。
+/// 前台/禁用/预览/退出（`allowed=false`）时只撤回已展示任务；遇到终态批次记录其稳定 ID，
+/// 稍后切回后台也不补发过期完成通知。新批次会清除旧抑制并允许重新展示。
+fn task_notification_decision(
+    allowed: bool,
+    current: Option<&crate::notification::TaskProgress>,
+    last: &mut Option<crate::notification::TaskProgress>,
+    suppressed_terminal: &mut Option<u64>,
+) -> Option<crate::notification::TaskNotification> {
+    use crate::notification::{TaskNotification, TaskPhase};
+    match (allowed, current) {
+        (true, Some(progress)) => {
+            if suppressed_terminal.as_ref() == Some(&progress.batch_id) {
+                return None;
+            }
+            if *suppressed_terminal != Some(progress.batch_id) {
+                *suppressed_terminal = None;
+            }
+            if last.as_ref() != Some(progress) {
+                *last = Some(progress.clone());
+                Some(TaskNotification::Update(progress.clone()))
+            } else {
+                None
+            }
+        }
+        (true, None) => {
+            last.take().map(|_| TaskNotification::Clear)
+        }
+        (false, Some(progress)) => {
+            if matches!(progress.phase,
+                TaskPhase::Completed | TaskPhase::Stopped | TaskPhase::Failed)
+            {
+                *suppressed_terminal = Some(progress.batch_id);
+            } else {
+                // 运行中/暂停的任务未被抑制：回后台后应重新展示当前进度。
+                *suppressed_terminal = None;
+            }
+            last.take().map(|_| TaskNotification::Clear)
+        }
+        (false, None) => last.take().map(|_| TaskNotification::Clear),
+    }
+}
+
 fn save_error(error: anyhow::Error, rollback: Result<()>) -> anyhow::Error {
     match rollback {
         Ok(()) => error,
@@ -2285,6 +2377,77 @@ mod tests {
     use super::{log_row_height, Config, IdleReclaim, LedgerRestore, LogEntry, LogPosition, View};
     use gpui_kit::{px, ListAlignment, ListOffset, ListState};
     use std::time::{Duration, Instant};
+
+    fn task_progress(batch_id: u64, phase: crate::notification::TaskPhase, done: u64) -> crate::notification::TaskProgress {
+        crate::notification::TaskProgress {
+            batch_id,
+            kind: crate::notification::TaskKind::Like,
+            phase,
+            done,
+            total: Some(3),
+            title: "批量点赞".into(),
+            status: format!("已处理 {done} 位主播"),
+        }
+    }
+
+    #[test]
+    fn foreground_finished_tasks_are_not_republished_after_switching_background() {
+        use super::task_notification_decision;
+        use crate::notification::{TaskNotification, TaskPhase};
+        let running = task_progress(1, TaskPhase::Running, 0);
+        let finished = task_progress(1, TaskPhase::Completed, 3);
+        let mut last = None;
+        let mut suppressed = None;
+        // 后台运行：首次展示，稳定状态不重复提交。
+        assert_eq!(task_notification_decision(true, Some(&running), &mut last, &mut suppressed),
+            Some(TaskNotification::Update(running.clone())));
+        assert_eq!(task_notification_decision(true, Some(&running), &mut last, &mut suppressed), None);
+        // 前台完成：先撤回已展示任务，并记录终态抑制。
+        assert_eq!(task_notification_decision(false, Some(&finished), &mut last, &mut suppressed),
+            Some(TaskNotification::Clear));
+        assert_eq!(last, None);
+        assert_eq!(suppressed, Some(1));
+        // 切回后台：同批完成不补发。
+        assert_eq!(task_notification_decision(true, Some(&finished), &mut last, &mut suppressed), None);
+        assert_eq!(suppressed, Some(1));
+        // 新批次清除抑制并可重新展示。
+        let next = task_progress(2, TaskPhase::Preparing, 0);
+        assert_eq!(task_notification_decision(true, Some(&next), &mut last, &mut suppressed),
+            Some(TaskNotification::Update(next)));
+        assert_eq!(suppressed, None);
+    }
+
+    #[test]
+    fn disabled_or_foreground_running_task_withdraws_then_reshows_progress() {
+        use super::task_notification_decision;
+        use crate::notification::{TaskNotification, TaskPhase};
+        let paused = task_progress(3, TaskPhase::Paused, 1);
+        let mut last = Some(task_progress(3, TaskPhase::Running, 1));
+        let mut suppressed = None;
+        // 运行中任务回到前台：撤回展示，但不再抑制后续后台更新。
+        assert_eq!(task_notification_decision(false, Some(&paused), &mut last, &mut suppressed),
+            Some(TaskNotification::Clear));
+        assert_eq!((last.as_ref().map(|p| p.batch_id), suppressed), (None, None));
+        let resumed = task_progress(3, TaskPhase::Running, 2);
+        assert_eq!(task_notification_decision(true, Some(&resumed), &mut last, &mut suppressed),
+            Some(TaskNotification::Update(resumed)));
+        // 已展示的运行中任务进入终态：撤回已展示通知并抑制同批终态。
+        let failed = task_progress(3, TaskPhase::Failed, 2);
+        assert_eq!(task_notification_decision(false, Some(&failed), &mut last, &mut suppressed),
+            Some(TaskNotification::Clear), "已展示的运行中通知必须随终态撤回");
+        assert_eq!(last, None);
+        assert_eq!(suppressed, Some(3));
+        // 从未展示过的终态不产生通知，只记录抑制。
+        let mut last = None;
+        let terminal = task_progress(4, TaskPhase::Completed, 4);
+        assert_eq!(task_notification_decision(false, Some(&terminal), &mut last, &mut suppressed), None);
+        assert_eq!(suppressed, Some(4));
+        // 无任务时撤回已展示通知。
+        last = Some(task_progress(3, TaskPhase::Running, 2));
+        assert_eq!(task_notification_decision(false, None, &mut last, &mut suppressed),
+            Some(TaskNotification::Clear));
+        assert_eq!(last, None);
+    }
 
     #[test]
     fn preference_write_retries_with_capped_backoff_and_resets_after_success() {

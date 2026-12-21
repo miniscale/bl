@@ -2,6 +2,7 @@
 param(
     [switch]$SkipBuild,
     [switch]$PortableOnly,
+    [switch]$VersionOnly,
     [string]$IsccPath = $env:BILI_ISCC_EXE
 )
 
@@ -11,7 +12,25 @@ $root = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $root 'dist'
 $stage = $null
 
+function Get-PackageVersion {
+    # Both local packaging and CI call this single Cargo metadata interface.
+    $versionScript = Join-Path $root 'scripts\get-cargo-package-version.ps1'
+    if (-not (Test-Path -LiteralPath $versionScript -PathType Leaf)) {
+        throw "Shared Cargo version resolver is missing: $versionScript"
+    }
+    $versionOutput = & $versionScript -ManifestPath (Join-Path $root 'Cargo.toml') -PackageName 'bili-lottery-desktop'
+    if ($LASTEXITCODE -ne 0) { throw "Cargo version resolver failed ($LASTEXITCODE)." }
+    $version = ($versionOutput | Out-String).Trim()
+    if (-not $version) { throw 'Cargo version resolver returned an empty package version.' }
+    return $version
+}
+
 try {
+    if ($VersionOnly) {
+        Get-PackageVersion
+        return
+    }
+
     # 缺少安装编译器时尽早失败；只打免安装包不需要 Inno Setup。
     if (-not $PortableOnly) {
         if ($IsccPath) {
@@ -48,11 +67,7 @@ try {
         throw 'dist\bili-lottery-desktop.exe is missing. Run build.cmd first or omit -SkipBuild.'
     }
     $exeVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
-    # 从 Cargo 的 package 段读取版本，不维护第二份版本号。
-    $cargo = Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') -Raw -Encoding UTF8
-    $packageSection = [regex]::Match($cargo, '(?ms)^\[package\]\s*\r?\n(.*?)(?=^\[|\z)').Groups[1].Value
-    $version = [regex]::Match($packageSection, '(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"\s*$').Groups[1].Value
-    if (-not $version) { throw 'Cargo.toml must contain a numeric package version (major.minor.patch).' }
+    $version = Get-PackageVersion
     if ($exeVersion.ProductVersion -ne "$version.0") {
         throw "EXE version ($($exeVersion.ProductVersion)) does not match Cargo ($version). Rebuild before packaging."
     }

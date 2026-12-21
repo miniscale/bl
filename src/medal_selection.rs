@@ -62,7 +62,6 @@ struct DanmakuPreview {
     completed: usize,
     unqueried: usize,
     missing_task: usize,
-    excluded: usize,
 }
 
 fn danmaku_done(row: &Medal, day: u64) -> bool {
@@ -74,20 +73,21 @@ fn danmaku_done(row: &Medal, day: u64) -> bool {
 }
 
 impl DanmakuPreview {
+    fn all_selected(view: &MedalState, visible: &[usize], day: u64, message: &str) -> Result<Self> {
+        // 弹幕任务按完整勾选名单预览，不受勋章墙当前分类或搜索词影响。
+        Self::new(view, visible, day, TaskScope::AllSelected, message)
+    }
+
     fn new(view: &MedalState, visible: &[usize], day: u64, scope: TaskScope, message: &str) -> Result<Self> {
         // 预览只纳入明确未开播或轮播的目标，未知状态单独计数，不能当成离线候选。
         let message = message.trim();
         medal::validate_message(message)?;
         let mut targets = scope.targets(view, visible, day);
         let (mut live, mut unknown) = (0, 0);
-        let (mut completed, mut unqueried, mut missing_task, mut excluded) = (0, 0, 0, 0);
+        let (mut completed, mut unqueried, mut missing_task) = (0, 0, 0);
         let mut recipients = Vec::new();
         for (index, row) in view.medals.iter().enumerate() {
             if !targets.anchors.contains(&row.anchor) { continue; }
-            if row.anchor == 1_703_797_642 {
-                excluded += 1;
-                continue;
-            }
             if danmaku_done(row, day) {
                 completed += 1;
                 continue;
@@ -117,7 +117,7 @@ impl DanmakuPreview {
         // 仅提交预览列出的主播。后台再刷新墙时，即便其他主播刚刚下播，也不能补进本轮。
         targets.anchors = recipients.iter().map(|row| row.anchor).collect();
         Ok(Self { scope, targets, message: message.into(), recipients, live, unknown,
-            completed, unqueried, missing_task, excluded })
+            completed, unqueried, missing_task })
     }
 
     fn selected_targets(&self, selected: &BTreeSet<u64>) -> TaskTargets {
@@ -151,8 +151,8 @@ impl MedalPanel {
                 .text_color(if active { c.accent } else { c.muted })
                 .disabled(self.busy() || self.closing)
                 .tooltip(match scope {
-                    TaskScope::Filtered => "查询、点赞和弹幕只处理符合当前分类与搜索的已选主播，包括未滚动到的结果。",
-                    TaskScope::AllSelected => "查询、点赞和弹幕包含筛选外的勾选。保存选择、快捷和自动点赞的名单不受此开关影响。",
+                    TaskScope::Filtered => "查询和点赞只处理符合当前分类与搜索的已选主播，包括未滚动到的结果。任务弹幕预览始终检查全部已勾选主播。",
+                    TaskScope::AllSelected => "查询和点赞包含筛选外的勾选。任务弹幕预览始终检查全部已勾选主播；保存选择、快捷和自动点赞的名单不受此开关影响。",
                 })
                 .on_click(cx.listener(move |panel, _, _, cx| {
                     panel.task_scope = scope;
@@ -178,8 +178,8 @@ impl MedalPanel {
 
     fn danmaku_plan(&self, cx: &App) -> Result<DanmakuPreview> {
         let day = medal::beijing_day(crate::model::now());
-        DanmakuPreview::new(&self.view, &self.visible_indices(cx, day), day, self.task_scope,
-            &self.message.read(cx).value())
+        let visible = self.visible_indices(cx, day);
+        DanmakuPreview::all_selected(&self.view, &visible, day, &self.message.read(cx).value())
     }
 
     pub(super) fn preview_danmaku(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -210,7 +210,7 @@ impl MedalPanel {
                 .child(label(format!("账号 UID {uid} · {} · 候选 {count} 位 · 本次选择 {chosen_count} 位", plan.scope.label())).text_sm())
                 .child(div().p_3().bg(c.soft).rounded_lg().text_color(c.ink).child(label(plan.message.clone())))
                 .child(label(format!("已排除任务完成 {} 位、直播中 {} 位、状态未知 {} 位", plan.completed, plan.live, plan.unknown)).text_xs().text_color(c.muted))
-                .child(label(format!("任务待查 {} 位、无弹幕任务 {} 位、指定 UID 排除 {} 位", plan.unqueried, plan.missing_task, plan.excluded)).text_xs().text_color(c.muted))
+                .child(label(format!("任务待查 {} 位、无弹幕任务 {} 位", plan.unqueried, plan.missing_task)).text_xs().text_color(c.muted))
                 .when(plan.unqueried > 0, |d| d.child(label("部分主播缺少当日已查询进度，请先点“查询任务”再重新预览。").text_sm().text_color(c.amber)))
                 .when(hidden > 0, |d| d.child(label(format!("候选中包含筛选外 {hidden} 位主播")).text_sm().text_color(c.amber)));
             let dialog = if count == 0 {
@@ -698,7 +698,36 @@ mod tests {
     }
 
     #[test]
-    fn danmaku_preview_only_lists_queried_incomplete_tasks_and_excludes_blocked_uid() {
+    fn danmaku_preview_uses_all_selected_hosts_even_when_filter_has_no_matches() {
+        let view = MedalState {
+            medals: vec![danmaku_candidate(1, Some(0), 8), danmaku_candidate(2, Some(2), 8)],
+            selected: [1, 2].into(),
+            ..Default::default()
+        };
+
+        // 墙当前分类/搜索可以没有结果；弹幕预览仍从全部已勾选主播中找可执行任务。
+        let plan = DanmakuPreview::all_selected(&view, &[], 8, "晚上好").unwrap();
+        assert_eq!(plan.scope, TaskScope::AllSelected);
+        assert_eq!(plan.targets.anchors, BTreeSet::from([1, 2]));
+        assert!(plan.recipients.iter().all(|row| row.hidden));
+    }
+
+    #[test]
+    fn danmaku_preview_marks_only_unmatched_selected_hosts_as_hidden() {
+        let view = MedalState {
+            medals: vec![danmaku_candidate(1, Some(0), 8), danmaku_candidate(2, Some(2), 8)],
+            selected: [1, 2].into(),
+            ..Default::default()
+        };
+
+        // 匹配墙面筛选的主播正常显示，筛选外候选仍进入预览并被明确标注。
+        let plan = DanmakuPreview::all_selected(&view, &[0], 8, "晚上好").unwrap();
+        assert_eq!(plan.targets.anchors, BTreeSet::from([1, 2]));
+        assert_eq!(plan.recipients.iter().map(|row| row.hidden).collect::<Vec<_>>(), [false, true]);
+    }
+
+    #[test]
+    fn danmaku_preview_only_lists_queried_incomplete_tasks() {
         // 覆盖官方完成、计数达标、本地已接受下限、过期/未查询、无任务、开播与未知状态。
         let mut medals: Vec<_> = (1..=12).map(|anchor| danmaku_candidate(anchor, Some(0), 8)).collect();
         medals[0].tasks.danmaku.as_mut().unwrap().done = true;
@@ -723,11 +752,13 @@ mod tests {
         let visible: Vec<_> = (0..view.medals.len()).collect();
         for scope in [TaskScope::Filtered, TaskScope::AllSelected] {
             let plan = DanmakuPreview::new(&view, &visible, 8, scope, "晚上好").unwrap();
-            assert_eq!(plan.targets.anchors, BTreeSet::from([10, 11]));
-            assert_eq!(plan.recipients.iter().map(|row| row.anchor).collect::<Vec<_>>(), [10, 11]);
+            assert_eq!(plan.targets.anchors, BTreeSet::from([10, 11, 1_703_797_642]));
+            assert_eq!(plan.recipients.iter().map(|row| row.anchor).collect::<Vec<_>>(), [10, 11, 1_703_797_642]);
             assert_eq!((plan.completed, plan.unqueried, plan.missing_task), (3, 2, 1));
-            assert_eq!((plan.live, plan.unknown, plan.excluded), (1, 2, 1));
-            assert!(!plan.selected_targets(&BTreeSet::from([1, 10, 12, 1_703_797_642])).anchors.contains(&1_703_797_642));
+            assert_eq!((plan.live, plan.unknown), (1, 2));
+            assert!(plan.selected_targets(&BTreeSet::from([1, 12])).anchors.is_empty());
+            assert_eq!(plan.selected_targets(&BTreeSet::from([1, 10, 1_703_797_642])).anchors,
+                BTreeSet::from([10, 1_703_797_642]));
         }
     }
 
@@ -756,7 +787,7 @@ mod tests {
         assert_eq!(chosen.len(), 1, "重新勾选后实时数量增加");
         set_recipient_selected(&mut chosen, 2, true);
         set_recipient_selected(&mut chosen, 1_703_797_642, true);
-        assert_eq!(plan.selected_targets(&chosen).anchors, BTreeSet::from([1]));
+        assert_eq!(plan.selected_targets(&chosen).anchors, BTreeSet::from([1]), "本次勾选不能加入计划外主播");
         assert_eq!(view.selected, BTreeSet::from([1, 2, 500]));
         assert_eq!(view.saved_selection.as_deref(), Some(&BTreeSet::from([2])));
         assert_eq!(DanmakuPreview::new(&view, &[0, 499], 8, TaskScope::Filtered, "晚上好").unwrap(), plan);

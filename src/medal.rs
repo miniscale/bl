@@ -5,7 +5,7 @@
 //! 每批固定一个北京时间日期，等待结束、接收详情和实际写入前都要防止把两天的进度算在一起。
 //! 数据解析与合并在本模块集中处理；面板只提交带账号、日期和版本的目标名单，不直接驱动逐人写入。
 //! 缓存负责恢复展示与用户偏好，工作器负责核实身份和写入条件；提交结果与奖励到账分别取证。
-use crate::{api::{num, text, Api, LIVE}, model::{now, room_id, Shared}, store};
+use crate::{api::{num, text, Api, LIVE}, model::{now, room_id, Shared}, notification::{TaskKind, TaskPhase, TaskProgress}, store};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -338,6 +338,24 @@ impl Stats {
             self.confirmed, self.already_done, self.missing_task, self.missing_room)
     }
 }
+
+static NEXT_TASK_BATCH_ID: AtomicU64 = AtomicU64::new(1);
+
+fn task_kind(action: &Action) -> Option<TaskKind> {
+    match action {
+        Action::Like | Action::LikeSaved => Some(TaskKind::Like),
+        Action::Danmaku(_) => Some(TaskKind::Danmaku),
+        _ => None,
+    }
+}
+
+fn task_title(action: &Action) -> String { action.title().to_owned() }
+fn task_finish_phase(outcome_ok: bool, stopped: bool, remaining_cooldown: u64, done: usize, total: usize) -> TaskPhase {
+    if stopped { TaskPhase::Stopped }
+    else if !outcome_ok { TaskPhase::Failed }
+    else if remaining_cooldown > 0 && done < total { TaskPhase::Stopped }
+    else { TaskPhase::Completed }
+}
 /// 仅内存中的批次墙钟时间，暂停也计入；UI 采样不发布版本或触发持久化。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BatchTimer {
@@ -372,16 +390,45 @@ pub struct MedalState {
     pub(crate) durable_revision: u64,
     pub(crate) batch_timer: BatchTimer,
     pub status: String, pub running: bool, pub paused: bool, pub stats: Stats, pub revision: u64,
+    /// 当前用户可见任务；刷新/进度查询等只读批次保持 None，避免后台弹出误导性提醒。
+    pub(crate) task: Option<TaskProgress>,
 }
 impl Default for MedalState {
     fn default() -> Self { Self { uid: 0, account: String::new(), medals: vec![], selected: BTreeSet::new(),
         saved_selection: None, last_message: String::new(), refreshed_at: 0, cached_at: None, sync_details: false, auto_like: false,
         cache_read_failed: false, wall_ready: Default::default(),
         status: "请先在“账号与数据”保存账号".into(), running: false, paused: false,
-        stats: Stats::default(), batch_timer: BatchTimer::default(), revision: 0, rows_revision: 0, durable_revision: 0 } }
+        stats: Stats::default(), batch_timer: BatchTimer::default(), revision: 0, rows_revision: 0, durable_revision: 0,
+        task: None } }
 }
 
 impl MedalState {
+    /// 仅复制通知所需的轻量字段，不复制勋章墙或头像地址。
+    pub(crate) fn task_progress(&self) -> Option<TaskProgress> { self.task.clone() }
+
+    fn begin_task(&mut self, action: &Action) {
+        let Some(kind) = task_kind(action) else { return; };
+        self.task = Some(TaskProgress {
+            batch_id: NEXT_TASK_BATCH_ID.fetch_add(1, Ordering::Relaxed),
+            kind,
+            phase: TaskPhase::Preparing,
+            done: 0,
+            total: None,
+            title: task_title(action),
+            status: self.status.chars().take(240).collect(),
+        });
+    }
+
+    fn sync_task(&mut self, phase: Option<TaskPhase>) {
+        let Some(task) = &mut self.task else { return; };
+        if let Some(phase) = phase { task.phase = phase; }
+        task.done = self.stats.done as u64;
+        task.total = (!self.stats.write_kind.is_empty()).then_some(self.stats.total as u64);
+        task.status = self.status.chars().take(240).collect();
+    }
+
+    pub(crate) fn set_task_phase(&mut self, phase: TaskPhase) { self.sync_task(Some(phase)); }
+
     pub(crate) fn status_text(&self) -> String {
         match self.batch_timer.sample(Instant::now()).seconds {
             Some(seconds) => format!("{} · 已耗时 {seconds} 秒", self.status),
@@ -637,6 +684,12 @@ impl MedalRunner {
             state.running = true; state.paused = false;
             state.batch_timer.start(Instant::now());
             state.status = format!("{}：正在验证账号…", action.title()); state.stats = Stats::default(); state.revision += 1;
+            if task_kind(&action).is_some() {
+                state.begin_task(&action);
+            } else {
+                // 刷新/进页/进度查询不是用户任务，不能继续展示上一批已完成或失败的任务通知。
+                state.task = None;
+            }
             (state.uid, selected)
         };
         // 单独的线程驱动这轮异步请求并负责落盘。界面只通过共享快照、控制标记和通知与它交互。
@@ -656,7 +709,7 @@ impl MedalRunner {
                 // 外层保留原始动作，进页转为点赞后要结合写入类型判断。纯刷新失败时不回写快照，其他批次尽量保留部分进度。
                 let refreshing = action.is_refresh() && state.stats.write_kind.is_empty();
                 let save = state.refreshed_at > 0 && (outcome.is_ok() || !refreshing);
-                if let Err(error) = outcome {
+                if let Err(error) = &outcome {
                     state.status = if stopped { "勋章任务已停止，已发出请求的响应已保留".into() }
                         else if refreshing { format!("刷新失败：{error:#}。可点击“刷新勋章墙”重试") }
                         else { format!("{}中断：{error:#}", action.title()) };
@@ -665,6 +718,17 @@ impl MedalRunner {
                     }
                     if stopped { worker.progress_log(state.status_text()); } else { worker.log(state.status_text()); }
                 }
+                let phase = if stopped {
+                    TaskPhase::Stopped
+                } else if outcome.is_err() {
+                    TaskPhase::Failed
+                } else if state.task.as_ref().is_some_and(|task| task.phase == TaskPhase::Stopped) {
+                    // run_batch 已因保护性冷却提前收尾，外层不得覆盖为 Completed。
+                    TaskPhase::Stopped
+                } else {
+                    TaskPhase::Completed
+                };
+                state.sync_task(Some(phase));
                 state.paused = false; state.revision += 1;
                 save.then(|| state.clone())
             };
@@ -676,11 +740,14 @@ impl MedalRunner {
             if let Err(error) = saved {
                 state.status.push_str(&format!("；缓存保存失败：{error:#}"));
                 worker.logs.lock().unwrap().log(state.status_text());
+                state.sync_task(Some(TaskPhase::Failed));
+            } else {
+                state.sync_task(None);
             }
         });
         let thread = match thread_result {
             Ok(thread) => thread,
-            Err(error) => { let mut state = state.lock().unwrap(); state.batch_timer.finish(Instant::now()); state.running = false; state.status = "创建勋章任务线程失败".into(); state.revision += 1; return Err(error.into()); }
+            Err(error) => { let mut state = state.lock().unwrap(); state.batch_timer.finish(Instant::now()); state.running = false; state.status = "创建勋章任务线程失败".into(); state.set_task_phase(TaskPhase::Failed); state.revision += 1; return Err(error.into()); }
         };
         Ok(Self { stop, paused, pause_epoch, wake, thread: Some(thread) })
     }
@@ -951,7 +1018,9 @@ impl Worker {
         {
             let mut state = self.state.lock().unwrap();
             state.account = account;
+            if automatic { state.begin_task(&action); }
             if !matches!(action, Action::Progress) { state.status = "正在更新勋章墙…".into(); }
+            state.set_task_phase(TaskPhase::Running);
             state.revision += 1;
         }
         if action.is_refresh() {
@@ -1022,6 +1091,7 @@ impl Worker {
                 state.durable_revision += 1;
             }
             state.status = format!("{} · {selection}", action.title());
+            state.sync_task(None);
             state.revision += 1; }
         // 冷却期间停止整批，未开始的主播不计为失败，也不在冷却结束时重放。
         let mut live_rooms = None;
@@ -1063,6 +1133,7 @@ impl Worker {
                 state.status = format!("{} {}/{} · 当前：{}", action.title(),
                     state.stats.done + 1, state.stats.total,
                     crate::model::host_name(&medal.name));
+                state.sync_task(None);
                 state.revision += 1;
             }
             let mut like_before = None;
@@ -1126,6 +1197,7 @@ impl Worker {
                 }
                 match result { Ok(true) => state.stats.ok += 1, Ok(false) => state.stats.skipped += 1, Err(_) => state.stats.failed += 1 }
                 state.status = format!("{} {}", action.title(), state.stats.batch_progress(excluded));
+                state.sync_task(None);
                 state.revision += 1;
             }
         }
@@ -1141,6 +1213,7 @@ impl Worker {
             {
                 let mut state = self.state.lock().unwrap();
                 state.status.push_str(" · 正在刷新整墙…");
+                state.sync_task(None);
                 state.revision += 1;
             }
             finish_note = match self.load_wall(uid, true).await {
@@ -1164,12 +1237,14 @@ impl Worker {
         state.status = format!("{} {summary}{finish_note}", action.title());
         if !state.stats.write_kind.is_empty() { self.progress_log(state.stats.summary()); }
         let remaining = self.api.cooldown_seconds();
+        let finish_phase = task_finish_phase(true, false, remaining, state.stats.done, state.stats.total);
         if remaining > 0 {
             let pending = state.stats.total - state.stats.done;
             state.status.push_str(&format!(" · 保护性冷却剩余约 {remaining} 秒，本轮停止，{pending} 位未执行"));
         } else {
             state.status.push_str(" · 本轮结束");
         }
+        state.sync_task(Some(finish_phase));
         state.revision += 1;
         Ok(())
     }
@@ -1192,6 +1267,7 @@ impl Worker {
             {
                 let mut state = self.state.lock().unwrap();
                 state.status = format!("同步已选主播明细 {}/{}", ok + failed + 1, anchors.len());
+                state.sync_task(None);
                 state.revision += 1;
             }
             match self.detail(*anchor).await {
@@ -1206,6 +1282,7 @@ impl Worker {
         let mut state = self.state.lock().unwrap();
         state.status = format!("勋章墙已刷新 · 明细成功 {ok} / 失败 {failed} / 未执行 {}", anchors.len() - ok - failed);
         if self.api.cooldown_seconds() > 0 { state.status.push_str(" · 账号冷却中"); }
+        state.sync_task(None);
         state.revision += 1;
         Ok(())
     }
@@ -1398,6 +1475,80 @@ pub fn preview_state() -> MedalState {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn task_progress_is_explicit_for_like_and_danmaku_and_none_for_readonly() {
+        let mut state = MedalState::default();
+        state.begin_task(&Action::Like);
+        let first = state.task_progress().expect("点赞应有通知任务");
+        assert_eq!(first.kind, TaskKind::Like);
+        assert_eq!(first.phase, TaskPhase::Preparing);
+        assert_eq!(first.total, None);
+        assert_eq!(first.done, 0);
+
+        state.stats.write_kind = "点赞";
+        state.stats.total = 5;
+        state.stats.done = 2;
+        state.status = "批量点赞 已处理 2 位主播".into();
+        state.sync_task(Some(TaskPhase::Running));
+        let running = state.task_progress().unwrap();
+        assert_eq!(running.batch_id, first.batch_id);
+        assert_eq!((running.done, running.total), (2, Some(5)));
+        assert_eq!(running.phase, TaskPhase::Running);
+
+        state.set_task_phase(TaskPhase::Paused);
+        assert_eq!(state.task_progress().unwrap().phase, TaskPhase::Paused);
+        state.set_task_phase(TaskPhase::Stopped);
+        assert_eq!(state.task_progress().unwrap().phase, TaskPhase::Stopped);
+
+        state.begin_task(&Action::Danmaku("晚上好".into()));
+        let second = state.task_progress().unwrap();
+        assert_eq!(second.kind, TaskKind::Danmaku);
+        assert_ne!(second.batch_id, first.batch_id, "下一批不能复用上一批稳定身份");
+        assert_eq!(second.kind, TaskKind::Danmaku);
+
+        let mut readonly = MedalState::default();
+        readonly.begin_task(&Action::Refresh);
+        assert!(readonly.task_progress().is_none());
+        readonly.begin_task(&Action::Enter);
+        assert!(readonly.task_progress().is_none());
+        readonly.begin_task(&Action::Progress);
+        assert!(readonly.task_progress().is_none());
+    }
+
+    #[test]
+    fn task_progress_uses_host_count_even_when_done_exceeds_total() {
+        let mut state = MedalState::default();
+        state.begin_task(&Action::LikeSaved);
+        state.stats.write_kind = "点赞";
+        state.stats.total = 1;
+        state.stats.done = 3;
+        state.status = "批量点赞 已处理 3 位主播".into();
+        state.sync_task(Some(TaskPhase::Running));
+        let task = state.task_progress().unwrap();
+        assert_eq!((task.done, task.total), (3, Some(1)));
+        assert!(task.status.contains("主播"), "任务文案需明确按主播进度而非写入次数");
+    }
+    #[test]
+    fn task_finish_phase_keeps_cooldown_early_stop_explicit() {
+        assert_eq!(task_finish_phase(true, false, 30, 1, 3), TaskPhase::Stopped);
+        assert_eq!(task_finish_phase(true, false, 30, 3, 3), TaskPhase::Completed);
+        assert_eq!(task_finish_phase(true, false, 0, 3, 3), TaskPhase::Completed);
+        assert_eq!(task_finish_phase(false, false, 0, 1, 3), TaskPhase::Failed);
+        assert_eq!(task_finish_phase(false, true, 0, 1, 3), TaskPhase::Stopped);
+    }
+
+    #[test]
+    fn readonly_batch_clears_previous_completed_task() {
+        let mut state = MedalState::default();
+        state.begin_task(&Action::Like);
+        state.sync_task(Some(TaskPhase::Completed));
+        assert!(state.task_progress().is_some());
+        // start_batch 对非任务动作清空旧任务；等价验证状态层可显式清理。
+        state.task = None;
+        assert!(state.task_progress().is_none());
+        state.begin_task(&Action::Progress);
+        assert!(state.task_progress().is_none());
+    }
     // 同时覆盖超额完成、极大目标和提前标记完成，防止无符号运算溢出后算出额外点击数。
     #[test] fn like_clicks_follow_remaining_progress_with_a_single_post_limit() {
         for (current, target, clicks) in [

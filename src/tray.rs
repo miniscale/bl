@@ -2,7 +2,7 @@
 //!
 //! 原生窗口过程处理图标和菜单，将恢复、暂停、退出等业务操作转交界面线程。
 //! Explorer 重启后重新安装图标，无法恢复时请求显示主窗口并反馈错误。
-use crate::notification::{Notice, Target};
+use crate::notification::{Notice, Target, TaskNotification, TaskProgress};
 use anyhow::{ensure, Context, Result};
 #[path = "toast.rs"]
 mod toast;
@@ -30,6 +30,7 @@ const TRAY_MESSAGE: u32 = WM_APP + 83;
 const SEND_NOTICE: u32 = WM_APP + 84;
 const UPDATE_TIP: u32 = WM_APP + 85;
 const DRAIN_BALLOONS: u32 = WM_APP + 86;
+const TASK_PROGRESS: u32 = WM_APP + 87;
 // 看门狗是无结束回调气泡的保守撤回点，不是显示时长；真实显示时长由系统辅助功能设置支配。
 const BALLOON_WATCHDOG: Duration = Duration::from_secs(30);
 const REQUEST_LIMIT: usize = 8;
@@ -42,7 +43,8 @@ pub enum Event {
     Activate(Target),
     NoticeError(String, Option<Notice>),
     NoticeFallback(Notice),
-    TestSent(bool),
+    TaskNotificationError(String),
+    TestSent { native: bool, image: bool },
     Start,
     Pause,
     PauseFor(u64), // 分钟，由界面线程管理恢复时间
@@ -103,6 +105,32 @@ struct State {
     taskbar_message: u32,
     balloon: Cell<Option<(Target, Instant)>>,
     requests: Arc<Mutex<VecDeque<Request>>>,
+    task_mailbox: Arc<Mutex<TaskMailbox>>,
+    task_error_batch: Cell<Option<u64>>,
+}
+
+/// 任务通知独立于普通提醒队列的 latest-only 信箱；最多保留一个待处理值。
+/// Clear 拥有优先权，避免回前台后旧进度再次弹出。
+#[derive(Default)]
+struct TaskMailbox { pending: Option<TaskNotification> }
+
+impl TaskMailbox {
+    fn publish(&mut self, notification: TaskNotification) -> bool {
+        match (&self.pending, &notification) {
+            (Some(TaskNotification::Clear), TaskNotification::Update(_)) => false,
+            _ => {
+                self.pending = Some(notification);
+                true
+            }
+        }
+    }
+    fn take(&mut self) -> Option<TaskNotification> { self.pending.take() }
+}
+
+fn report_task_error_once(last: &Cell<Option<u64>>, batch_id: u64) -> bool {
+    if last.get() == Some(batch_id) { return false; }
+    last.set(Some(batch_id));
+    true
 }
 // 共享队列是请求唯一所有者：提交失败当场取回，托盘线程取走后界面不再回退，避免双发。
 struct Request {
@@ -142,6 +170,7 @@ pub struct Tray {
     events: Receiver<Event>,
     status: SharedStatus,
     requests: Arc<Mutex<VecDeque<Request>>>,
+    task_mailbox: Arc<Mutex<TaskMailbox>>,
     next_id: AtomicU64,
     stop: Arc<OwnedHandle>,
     thread: Option<JoinHandle<()>>,
@@ -290,6 +319,8 @@ impl Tray {
         let (events_tx, events) = mpsc::channel();
         let requests = Arc::new(Mutex::new(VecDeque::new()));
         let thread_requests = requests.clone();
+        let task_mailbox = Arc::new(Mutex::new(TaskMailbox::default()));
+        let thread_task_mailbox = task_mailbox.clone();
         let status = Arc::new(Mutex::new(Status {
             summary: "正在初始化".into(),
             controls: Controls { running: false, busy: true, scheduled: false },
@@ -307,6 +338,8 @@ impl Tray {
                     balloon: Default::default(),
                     requests: thread_requests,
                     taskbar_message: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+                    task_mailbox: thread_task_mailbox,
+                    task_error_batch: Cell::new(None),
                 });
                 let class = wide("BiliLotteryGpuiTrayOwner");
                 let instance = GetModuleHandleW(null());
@@ -364,7 +397,10 @@ impl Tray {
                     // 兼容气泡占用期间每秒轮询，看门狗到期撤回；空闲时等待唤醒或退出信号。
                     let timeout = if state.balloon.get().is_some() { BALLOON_POLL_MS } else { INFINITE };
                     let result = MsgWaitForMultipleObjectsEx(1, &handle, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                    if result == WAIT_OBJECT_0 { break; }
+                    if result == WAIT_OBJECT_0 {
+                        let _ = toasts.clear_task_progress();
+                        break;
+                    }
                     if result == WAIT_TIMEOUT {
                         drain_balloons(hwnd, &state);
                         continue;
@@ -372,10 +408,14 @@ impl Tray {
                     if result != WAIT_OBJECT_0 + 1 {
                         let _ = state.events.send(Event::Error(format!("托盘消息循环失败：{}",std::io::Error::last_os_error())));
                         let _ = state.events.send(Event::Restore);
+                        let _ = toasts.clear_task_progress();
                         break;
                     }
                     if PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) == 0 { continue; }
-                    if message.message == WM_QUIT { break; }
+                    if message.message == WM_QUIT {
+                        let _ = toasts.clear_task_progress();
+                        break;
+                    }
                     if message.hwnd == hwnd && message.message == DRAIN_BALLOONS {
                         drain_balloons(hwnd, &state);
                         continue;
@@ -384,12 +424,17 @@ impl Tray {
                         send_requests(&mut toasts, &state, hwnd);
                         continue;
                     }
+                    if message.hwnd == hwnd && message.message == TASK_PROGRESS {
+                        send_task_notification(&mut toasts, &state, hwnd);
+                        continue;
+                    }
                     TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }
                 if IsWindow(hwnd) != 0 {
                     DestroyWindow(hwnd);
                 }
+                let _ = toasts.clear_task_progress();
             })
             .context("启动托盘消息线程失败")?;
         match ready_rx.recv().context("托盘消息线程未返回初始化状态")? {
@@ -398,6 +443,7 @@ impl Tray {
                 events,
                 status,
                 requests,
+                task_mailbox,
                 next_id: AtomicU64::new(0),
                 stop,
                 thread: Some(thread),
@@ -426,11 +472,38 @@ impl Tray {
         drop(status);
         unsafe { PostMessageW(self.hwnd as HWND, UPDATE_TIP, 0, 0); }
     }
+    /// 投递最新后台任务状态；不进入普通 8 条提醒队列，也不会累计每秒快照。
+    pub fn publish_task_progress(&self, progress: TaskProgress) {
+        let accepted = self.task_mailbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .publish(TaskNotification::Update(progress));
+        if !accepted { return; }
+        #[cfg(test)]
+        if self.test_wake { return; }
+        unsafe { PostMessageW(self.hwnd as HWND, TASK_PROGRESS, 0, 0); }
+    }
+    /// 清理任务 tag/group，Clear 在信箱内优先于尚未消费的进度更新。
+    pub fn clear_task_progress(&self) {
+        self.task_mailbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .publish(TaskNotification::Clear);
+        #[cfg(test)]
+        if self.test_wake { return; }
+        unsafe { PostMessageW(self.hwnd as HWND, TASK_PROGRESS, 0, 0); }
+    }
     // 测试通知定位设置页，没有可回退的业务 Notice，由发送结果事件更新界面提示。
-    pub fn send_test(&self, config: &crate::model::Config) -> Result<()> {
+    // image 为 Some 时发送带图测试通知，用于验证 hero 图片在系统横幅中的显示效果。
+    pub fn send_test(&self, config: &crate::model::Config, image: Option<std::path::PathBuf>) -> Result<()> {
+        let (title, body) = if image.is_some() {
+            ("图片通知测试", "这条测试通知携带了图片，点击返回助手的系统通知设置。")
+        } else {
+            ("通知测试", "点击这条通知，返回助手的系统通知设置。")
+        };
         self.submit(Request::new(
-            "通知测试".into(), "点击这条通知，返回助手的系统通知设置。".into(),
-            Target::Settings, None, None, None,
+            title.into(), body.into(),
+            Target::Settings, None, image, None,
             config.notification_sound, config.notification_duration.clone(),
         )).map_err(|(error, _)| error)
     }
@@ -537,7 +610,7 @@ unsafe fn send_requests(toasts: &mut toast::Toasts, state: &State, hwnd: HWND) {
             Ok(false) => {}
             Ok(true) => {
                 if request.target == Target::Settings {
-                    let _ = state.events.send(Event::TestSent(true));
+                    let _ = state.events.send(Event::TestSent { native: true, image: request.prize_image.is_some() });
                 }
             }
             Err(error) => {
@@ -553,7 +626,7 @@ unsafe fn send_requests(toasts: &mut toast::Toasts, state: &State, hwnd: HWND) {
                     match send_balloon(hwnd, state, &request) {
                         Ok(()) => {
                             if request.target == Target::Settings {
-                                let _ = state.events.send(Event::TestSent(false));
+                                let _ = state.events.send(Event::TestSent { native: false, image: request.prize_image.is_some() });
                             }
                         }
                         Err(balloon_error) => {
@@ -570,6 +643,30 @@ unsafe fn send_requests(toasts: &mut toast::Toasts, state: &State, hwnd: HWND) {
     // 预算耗尽仍有积压时自唤醒一次；队列已空时这条消息安全跳过。
     if !state.requests.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
         PostMessageW(hwnd, SEND_NOTICE, 0, 0);
+    }
+}
+
+/// 仅托盘线程消费任务信箱，WinRT 对象不会跨线程；错误按批次限报一次。
+unsafe fn send_task_notification(toasts: &mut toast::Toasts, state: &State, hwnd: HWND) {
+    let Some(notification) = state.task_mailbox.lock().unwrap_or_else(|e| e.into_inner()).take() else { return; };
+    match notification {
+        TaskNotification::Update(progress) => {
+            if let Err(error) = toasts.update_task_progress(&progress, &state.events) {
+                if report_task_error_once(&state.task_error_batch, progress.batch_id) {
+                    let _ = state.events.send(Event::TaskNotificationError(format!(
+                        "后台任务通知更新失败（批次 {}）：{error:#}", progress.batch_id
+                    )));
+                }
+            }
+        }
+        TaskNotification::Clear => {
+            if let Err(error) = toasts.clear_task_progress() {
+                let _ = state.events.send(Event::TaskNotificationError(format!("清理后台任务通知失败：{error:#}")));
+            }
+        }
+    }
+    if state.task_mailbox.lock().unwrap_or_else(|e| e.into_inner()).pending.is_some() {
+        PostMessageW(hwnd, TASK_PROGRESS, 0, 0);
     }
 }
 
@@ -606,6 +703,8 @@ unsafe fn send_balloon(hwnd: HWND, state: &State, request: &Request) -> Result<(
 }
 impl Drop for Tray {
     fn drop(&mut self) {
+        // 主线程退出前先投递 Clear；消息线程在释放 WinRT/COM 对象前消费并撤回任务通知。
+        self.clear_task_progress();
         // 关闭消息与内核事件双路唤醒；最多等待两秒，超时后由消息线程继续拥有其状态和句柄。
         if let Some(thread) = self.thread.take() {
             if !thread.is_finished() {
@@ -634,6 +733,7 @@ impl Tray {
                 controls: Controls { running: false, busy: false, scheduled: false },
             })),
             requests: Arc::new(Mutex::new(VecDeque::new())),
+            task_mailbox: Arc::new(Mutex::new(TaskMailbox::default())),
             next_id: AtomicU64::new(0),
             stop: stop_signal().expect("测试托盘需要退出事件"),
             thread: None,
@@ -645,6 +745,11 @@ impl Tray {
     pub(crate) fn take_requests(&self) -> Vec<Target> {
         let mut queue = self.requests.lock().unwrap_or_else(|e| e.into_inner());
         queue.drain(..).map(|request| request.target).collect()
+    }
+    // 取走排队请求的标题与图片字段，用于核对文字/图片测试通知的载荷。
+    pub(crate) fn take_request_summaries(&self) -> Vec<(String, Option<std::path::PathBuf>)> {
+        let mut queue = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+        queue.drain(..).map(|request| (request.title, request.prize_image)).collect()
     }
 }
 
@@ -725,9 +830,11 @@ fn balloon_watchdog_keeps_fresh_bubble_and_withdraws_stale_one() {
             controls: Controls { running: false, busy: false, scheduled: false },
         })),
         taskbar_message: 0,
-        balloon: Cell::new(None),
-        requests: Arc::default(),
-    };
+            balloon: Cell::new(None),
+            requests: Arc::default(),
+            task_mailbox: Arc::new(Mutex::new(TaskMailbox::default())),
+            task_error_batch: Cell::new(None),
+        };
     assert!(matches!(balloon_step(&state), BalloonStep::Idle));
     state.balloon.set(Some((Target::Room(1), Instant::now())));
     assert!(matches!(balloon_step(&state), BalloonStep::Keep));
@@ -776,6 +883,21 @@ fn detached_tray_submits_in_order_and_rejects_overflow_with_original_notice() {
 }
 
 #[test]
+fn send_test_distinguishes_plain_and_image_requests() {
+    let tray = Tray::detached();
+    let config = crate::model::Config::default();
+    tray.send_test(&config, None).expect("文字测试通知应入队");
+    let image = std::path::PathBuf::from(r"C:\test\hero.png");
+    tray.send_test(&config, Some(image.clone())).expect("图片测试通知应入队");
+    let sent = tray.take_request_summaries();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].0, "通知测试");
+    assert!(sent[0].1.is_none());
+    assert_eq!(sent[1].0, "图片通知测试");
+    assert_eq!(sent[1].1.as_deref(), Some(image.as_path()));
+}
+
+#[test]
 fn stale_requests_expire_against_the_original_notice_age() {
     let fresh = Request::new("新".into(), String::new(), Target::Account, None, None,
         Some(crate::notification::test_notice(crate::notification::Kind::LoginExpired, "过期", Duration::ZERO)), true, "short".into());
@@ -788,4 +910,66 @@ fn stale_requests_expire_against_the_original_notice_age() {
     assert!(!request_expired(&test_only));
     test_only.created = Instant::now() - Duration::from_secs(301);
     assert!(request_expired(&test_only));
+}
+
+#[test]
+fn task_mailbox_keeps_latest_only_and_clear_has_priority() {
+    use crate::notification::{TaskKind, TaskPhase, TaskProgress};
+    let progress = |batch_id, done| TaskProgress {
+        batch_id,
+        kind: TaskKind::Like,
+        phase: TaskPhase::Running,
+        done,
+        total: Some(10),
+        title: "批量点赞".into(),
+        status: format!("已处理 {done} 位"),
+    };
+    let mut mailbox = TaskMailbox::default();
+    assert!(mailbox.publish(TaskNotification::Update(progress(1, 0))));
+    assert!(mailbox.publish(TaskNotification::Update(progress(1, 1))));
+    assert_eq!(mailbox.pending, Some(TaskNotification::Update(progress(1, 1))));
+    assert!(mailbox.publish(TaskNotification::Clear));
+    assert!(!mailbox.publish(TaskNotification::Update(progress(1, 2))));
+    assert_eq!(mailbox.take(), Some(TaskNotification::Clear));
+    assert!(mailbox.take().is_none());
+    assert!(mailbox.publish(TaskNotification::Update(progress(2, 0))));
+    assert_eq!(mailbox.pending, Some(TaskNotification::Update(progress(2, 0))));
+}
+
+#[test]
+fn task_mailbox_is_bounded_and_isolated_from_ordinary_requests() {
+    use crate::notification::{TaskKind, TaskPhase, TaskProgress};
+    let tray = Tray::detached();
+    let config = crate::model::Config::default();
+    for done in 0..1000 {
+        tray.publish_task_progress(TaskProgress {
+            batch_id: 7,
+            kind: TaskKind::Danmaku,
+            phase: TaskPhase::Running,
+            done,
+            total: Some(1000),
+            title: "发送任务弹幕".into(),
+            status: format!("已处理 {done} 位主播"),
+        });
+    }
+    assert_eq!(tray.task_mailbox.lock().unwrap().pending.as_ref().map(|p| match p {
+        TaskNotification::Update(progress) => progress.done,
+        TaskNotification::Clear => u64::MAX,
+    }), Some(999));
+    let notice = crate::notification::test_notice(crate::notification::Kind::LoginExpired, "登录过期", Duration::ZERO);
+    for _ in 0..REQUEST_LIMIT {
+        tray.send_event(notice.clone(), None, None, &config).expect("任务通知不能占用普通提醒队列");
+    }
+    assert_eq!(tray.take_requests().len(), REQUEST_LIMIT);
+    tray.clear_task_progress();
+    assert_eq!(tray.task_mailbox.lock().unwrap().pending, Some(TaskNotification::Clear));
+}
+
+#[test]
+fn task_notification_error_is_reported_at_most_once_per_batch() {
+    let last = Cell::new(None);
+    assert!(report_task_error_once(&last, 3));
+    assert!(!report_task_error_once(&last, 3));
+    assert!(report_task_error_once(&last, 4));
+    assert!(report_task_error_once(&last, 3));
 }

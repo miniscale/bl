@@ -47,6 +47,15 @@ fn rejection(ordinary:bool,condition:Condition,unsafe_data:UnsafeData)->Rejectio
 fn numeric_fees(v:&Value,keys:&[&str])->bool {
     keys.iter().all(|key|v.get(*key).is_none_or(|x|x.as_u64().is_some()))&&keys.iter().any(|key|v[*key].as_u64().is_some_and(|n|n>0))
 }
+// 显式关注标志必须是可识别的布尔值；未知值不能回退为 false 放行参与。
+// 字段缺失仍表示接口未提供该附加条件，由 join_requirement 等结构化条件决定。
+fn explicit_need_follow(v:&Value)->Result<Option<bool>,Rejection> {
+    let Some(flag)=v.get("need_follow") else {return Ok(None);};
+    if let Some(value)=flag.as_bool() {return Ok(Some(value));}
+    if flag.as_u64()==Some(0)||flag.as_str()==Some("0") {return Ok(Some(false));}
+    if flag.as_u64()==Some(1)||flag.as_str()==Some("1") {return Ok(Some(true));}
+    Err(Rejection::Unsafe(UnsafeData::Requirement))
+}
 /// 确认天选参与方式免费、无礼物费用且资格类型已知，返回是否要求关注主播。
 /// join_type：0 直接参与，1 赠送礼物，2 预约当前挂载的游戏。只有 0 继续核验；
 /// 1 和 2 是已确认但本程序不自动执行的参与方式，其余值或非数值资料仍按未知处理。
@@ -70,10 +79,11 @@ pub fn anchor_free(v:&Value)->Result<bool,Rejection>{
 pub fn red_free(v:&Value,fans:bool)->Result<bool,Rejection>{
     let requirement=v["join_requirement"].as_u64();let rp=v["rp_type"].as_u64();
     if v["receive_type"].as_u64()!=Some(0) {return Err(rejection(v["receive_type"].as_u64()==Some(1),Condition::Share,UnsafeData::Receive));}
+    let need_follow=explicit_need_follow(v)?;
     // 类型 4 还要有非空亲密度说明、数值零总价，且不能附带关注要求。
-    // 允许省略 need_follow，但显式的 null 不能当成已确认无需关注。
+    // 所有类型都允许省略 need_follow，但显式值必须已由上面的严格解析确认。
     let intimacy=rp==Some(4)&&!text(&v["intimacy_desc"]).trim().is_empty();
-    let no_follow=v.get("need_follow").is_none_or(|flag|*flag==false||*flag==0||*flag=="0");
+    let no_follow=need_follow.is_none_or(|flag|!flag);
     // 类型 5 沿用关注主播的规则，仅接受明确要求关注的上舰奖池。领取方式、费用和购买提示均须独立通过。
     let captain=rp==Some(5)&&requirement==Some(1)&&crate::lottery_info::captain_pool(v).is_some();
     if !(matches!(rp,Some(0..=3))||captain||(intimacy&&v["total_price"].as_u64()==Some(0)&&matches!(requirement,Some(0|2))&&no_follow)) {
@@ -98,7 +108,7 @@ pub fn red_free(v:&Value,fans:bool)->Result<bool,Rejection>{
     let hint=format!("{} {} {}",text(&v["require_text"]),text(&v["requireText"]),text(&v["join_requirement_text"]));
     if ["投喂","购买","付费","送礼"].iter().any(|s|hint.contains(s)) {return Err(Rejection::Condition(Condition::PaidHint));}
     if (hint.contains("粉丝团")||hint.contains("入团"))&&!(requirement==Some(2)&&fans) {return Err(Rejection::Unsafe(UnsafeData::FansHint));}
-    Ok(requirement==Some(1)||v["need_follow"]==true||num(&v["need_follow"])==1)
+    Ok(requirement==Some(1)||need_follow==Some(true))
 }
 /// 按调用时的本机 Unix 秒换算。需要排队时，由调用方在入队前固定换算结果。
 pub fn end_at(v:&Value)->u64 {end_at_at(v,crate::model::now())}
@@ -162,6 +172,34 @@ pub fn end_at_at(v:&Value,now:u64)->u64{
         assert_eq!(at(110,0,500),110);
     }
     #[test]fn red_fans(){let v=json!({"receive_type":0,"rp_type":3,"join_requirement":2});assert!(red_free(&v,false).is_err());assert!(red_free(&v,true).is_ok());}
+    #[test]fn red_need_follow_is_strict_for_all_supported_types(){
+        for rp in 0..=3 {
+            let base=json!({"receive_type":0,"rp_type":rp,"join_requirement":0});
+            assert_eq!(red_free(&base,false),Ok(false),"missing rp_type={rp}");
+            for value in [json!(false),json!(0),json!("0")] {
+                let mut v=base.clone();v["need_follow"]=value;assert_eq!(red_free(&v,false),Ok(false),"{v}");
+            }
+            for value in [json!(true),json!(1),json!("1")] {
+                let mut v=base.clone();v["need_follow"]=value;assert_eq!(red_free(&v,false),Ok(true),"{v}");
+            }
+            for value in [json!(null),json!(2),json!(-1),json!("2"),json!("true"),json!([]),json!({})] {
+                let mut v=base.clone();v["need_follow"]=value;let error=red_free(&v,false).unwrap_err();
+                assert!(matches!(error,Rejection::Unsafe(UnsafeData::Requirement)),"rp_type={rp} {v} -> {error}");
+            }
+        }
+    }
+    #[test]fn red_need_follow_strictness_applies_to_captain_pool(){
+        for value in [json!(null),json!(2),json!("unknown"),json!([])] {
+            let mut v=json!({"receive_type":0,"rp_type":5,"join_requirement":1,"sender_uid":7,"awards":[{"gift_name":"1折上舰"}]});
+            v["need_follow"]=value;let error=red_free(&v,false).unwrap_err();
+            assert!(matches!(error,Rejection::Unsafe(UnsafeData::Requirement)),"{v} -> {error}");
+        }
+        let base=json!({"receive_type":0,"rp_type":5,"join_requirement":1,"sender_uid":7,"awards":[{"gift_name":"1折上舰"}]});
+        assert_eq!(red_free(&base,false),Ok(true));
+        for value in [json!(false),json!(0),json!("0"),json!(true),json!(1),json!("1")] {
+            let mut v=base.clone();v["need_follow"]=value;assert_eq!(red_free(&v,false),Ok(true),"{v}");
+        }
+    }
     // 每次只修改合法样本的一个字段，防止某个条件提前拒绝而掩盖其他检查失效。
     #[test]fn intimacy_requires_free_details_and_no_additional_follow(){
         let mut v=json!({"receive_type":0,"rp_type":4,"join_requirement":0,"intimacy_desc":"亲密度红包","total_price":0});

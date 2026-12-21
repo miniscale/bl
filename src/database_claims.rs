@@ -50,7 +50,7 @@ impl Claim {
     }
 
     // 按 Unicode 标量计数限制两百字，拒绝控制字符及 Unicode 行分隔符。
-    fn validate_note(note: &str) -> Result<()> {
+    pub(crate) fn validate_note(note: &str) -> Result<()> {
         ensure!(note.chars().nth(200).is_none(), "备注最多 200 个字");
         ensure!(
             !note.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
@@ -371,6 +371,23 @@ mod tests {
             db.execute("UPDATE lottery_claims SET note=?", [bad])?;
             assert!(current(&db, &key).is_err());
             assert!(read_page(&db, None, 0).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn note_validation_keeps_unicode_scalar_and_single_line_boundaries() -> Result<()> {
+        for note in ["a".repeat(199), "a".repeat(200), "🧪".repeat(200)] {
+            Claim { stage: Stage::Done, note }.validate()?;
+        }
+        for note in [
+            "a".repeat(201),
+            "a\0b".into(),
+            "a\u{001f}b".into(),
+            "a\u{2028}b".into(),
+            "a\u{2029}b".into(),
+        ] {
+            assert!(Claim { stage: Stage::Done, note }.validate().is_err());
         }
         Ok(())
     }

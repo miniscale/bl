@@ -8,9 +8,33 @@ use std::time::{Duration, Instant};
 const QUEUE_LIMIT: usize = 32;
 const MAX_AGE: Duration = Duration::from_secs(300);
 
+/// 用户可见的勋章后台任务快照。`done` 按主播计数；弹幕一次主播可能提交多条，
+/// 具体提交数仍只留在勋章统计中，不能将这里的进度解释为弹幕条数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TaskKind { Like, Danmaku }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TaskPhase { Preparing, Running, Paused, Completed, Stopped, Failed }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TaskProgress {
+    pub(crate) batch_id: u64,
+    pub(crate) kind: TaskKind,
+    pub(crate) phase: TaskPhase,
+    /// 已处理主播数，不是点赞次数或弹幕条数。
+    pub(crate) done: u64,
+    /// 已建立队列时为 Some；准备期为 None。
+    pub(crate) total: Option<u64>,
+    pub(crate) title: String,
+    pub(crate) status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TaskNotification { Update(TaskProgress), Clear }
+
 /// 记录类通知只保存活动键，点击时再查找当前记录。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Target { Room(u64), Record(RecordId), Log(u64), Settings, Account }
+pub enum Target { Room(u64), Record(RecordId), Log(u64), Settings, Account, Medals }
 
 // 统一生成官方直播间地址，拒绝零房间号，供外部打开入口复用。
 pub fn room_url(room: u64) -> anyhow::Result<String> {

@@ -467,11 +467,17 @@ impl MedalPanel {
     pub fn busy(&self) -> bool {
         self.runner.is_some() || self.saving.is_some()
     }
+    /// 仅复制后台通知所需的轻量快照；不依赖可见页的 `view`，隐藏期间也保持最新。
+    pub(crate) fn task_progress(&self) -> Option<crate::notification::TaskProgress> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).task_progress()
+    }
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         if let Some(runner) = &self.runner {
             runner.stop();
             self.view.status = "正在停止勋章任务，等待已发送请求的响应…".into();
-            self.state.lock().unwrap().status = self.view.status.clone();
+            let mut state = self.state.lock().unwrap();
+            state.status = self.view.status.clone();
+            state.set_task_phase(crate::notification::TaskPhase::Stopped);
             cx.notify();
         }
     }
@@ -770,6 +776,11 @@ impl MedalPanel {
             // 只同步暂停标记。后台若还有其他变更，保留版本差异交给 tick 一次性接收。
             let in_sync = self.view.revision == state.revision && self.view.uid == state.uid;
             state.paused = paused;
+            state.set_task_phase(if paused {
+                crate::notification::TaskPhase::Paused
+            } else {
+                crate::notification::TaskPhase::Running
+            });
             state.revision += 1;
             self.view.paused = paused;
             if in_sync { self.view.revision = state.revision; }

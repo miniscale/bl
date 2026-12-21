@@ -2743,6 +2743,33 @@ mod live_time_tests;
             assert!(matches!(policy_event(error),LogEvent::Always),"{kind}: {v}");
         }
     }
+    #[tokio::test]
+    async fn invalid_red_need_follow_never_reaches_participation_post() -> Result<()> {
+        let dir=std::env::temp_dir().join(format!("bili-invalid-follow-{}-{}",std::process::id(),now()));
+        std::fs::create_dir(&dir)?;
+        let mut ledger=Ledger::open(&dir)?;
+        let cfg=runtime_config(Config{rooms:vec![12],auto_red:true,auto_follow:true,..Default::default()});
+        let mut room=configured_room(&cfg,12);room.anchor=77;
+        for (index,value) in [json!(null),json!(2),json!(-1),json!("unknown"),json!([]),json!({})].into_iter().enumerate() {
+            let id=200+index as u64;
+            let mut packet=json!({"lot_id":id,"room_id":12,"end_time":now()+600,"join_requirement":0,"receive_type":0,"rp_type":3});
+            packet["need_follow"]=value;
+            let detail=packet.clone();
+            let server=local_server(move |request,_| {
+                if request.contains("RedPocketGetInfo") {json!([detail])} else {json!({})}
+            });
+            let stop=Arc::new(AtomicBool::new(false));
+            let api=Api::new(String::new(),stop.clone())?.with_test_endpoint(server.endpoint.clone());
+            let view=Shared::default();
+            handle_lottery(&api,&cfg,1,&room,"red",packet,&mut ledger,&view,&stop).await?;
+            let row=ledger.find(1,12,"red",id).context("invalid need_follow row missing")?;
+            assert_eq!(row.status,"skipped","invalid need_follow must be conservatively skipped");
+            let requests=server.requests.lock().unwrap();
+            assert!(requests.iter().all(|request|request.starts_with("GET ")),"unexpected participation request: {requests:?}");
+            assert_eq!(requests.iter().filter(|request|request.starts_with("POST ")).count(),0,"invalid need_follow issued POST: {requests:?}");
+        }
+        drop(ledger);std::fs::remove_dir_all(dir)?;Ok(())
+    }
     #[test]fn skipped_logs_compare_persisted_status_and_reason(){
         let mut row=sample_row();row.status="skipped".into();row.detail="仅监控，自动参与未开启".into();
         assert!(changed_skip(None,&row));assert!(!changed_skip(Some(&row),&row));

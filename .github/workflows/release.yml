@@ -6,32 +6,45 @@ on:
       - main
   workflow_dispatch:
 
+# Build scripts never receive a repository write token.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Windows x64 Release
+  build:
+    name: Windows x64 Build and Package
     runs-on: windows-latest
     timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     env:
       CARGO_TERM_COLOR: always
 
     steps:
+      # Official ref: https://api.github.com/repos/actions/checkout/git/ref/tags/v4.2.2
       - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Rust (MSVC)
-        uses: dtolnay/rust-toolchain@stable
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          persist-credentials: false
+
+      # Official ref: https://api.github.com/repos/dtolnay/rust-toolchain/git/ref/heads/stable
+      - name: Setup Rust (MSVC)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable snapshot
+        with:
+          toolchain: stable
           targets: x86_64-pc-windows-msvc
 
-      - name: Cache Cargo registry
-        uses: actions/cache@v4
+      # Official ref: https://api.github.com/repos/actions/cache/git/ref/tags/v4.2.3
+      # Restore-only: no cache writes from the read-only build job.
+      - name: Restore Cargo registry cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: |
             ~/.cargo/registry
@@ -40,16 +53,13 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Resolve version from Cargo.toml
+      - name: Resolve version from Cargo metadata
         id: version
         shell: pwsh
         run: |
-          $cargo = Get-Content -LiteralPath 'Cargo.toml' -Raw -Encoding UTF8
-          $packageSection = [regex]::Match($cargo, '(?ms)^\[package\]\s*\r?\n(.*?)(?=^\[|\z)').Groups[1].Value
-          $version = [regex]::Match($packageSection, '(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"\s*$').Groups[1].Value
-          if (-not $version) { throw 'Cannot read [package].version from Cargo.toml.' }
+          $version = & ./packaging/package.ps1 -VersionOnly
+          if (-not $? -or $LASTEXITCODE -ne 0) { throw 'Shared Cargo version resolver failed.' }
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "tag=v$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Install Inno Setup
         shell: pwsh
@@ -75,16 +85,6 @@ jobs:
         run: |
           & cmd.exe /d /c 'package.cmd'
           if ($LASTEXITCODE -ne 0) { throw "package.cmd failed ($LASTEXITCODE)." }
-
-      - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-x64-${{ steps.version.outputs.version }}
-          path: |
-            dist/bili-lottery-desktop-*-windows-x64-setup.exe
-            dist/bili-lottery-desktop-*-windows-x64-portable.zip
-            dist/bili-lottery-desktop-*-windows-x64-SHA256SUMS.txt
-          if-no-files-found: error
 
       - name: Prepare release notes
         shell: pwsh
@@ -117,33 +117,146 @@ jobs:
           '@ -f $version, $body
           [IO.File]::WriteAllText((Join-Path $PWD 'release-notes.md'), $notes, [Text.UTF8Encoding]::new($false))
 
+      - name: Verify release files and seal handoff manifest
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          Set-StrictMode -Version Latest
+          $version = & ./packaging/package.ps1 -VersionOnly
+          if (-not $? -or $LASTEXITCODE -ne 0 -or $version -cne $env:VERSION) { throw 'Cargo version changed during packaging.' }
+          $prefix = "bili-lottery-desktop-$version-windows-x64"
+          $assetNames = @("$prefix-setup.exe", "$prefix-portable.zip", "$prefix-SHA256SUMS.txt")
+          $fileNames = @($assetNames) + @('release-notes.md')
+          $artifactDir = Join-Path $env:GITHUB_WORKSPACE 'release-artifact'
+          # Fail closed instead of deleting any pre-existing workspace path.
+          New-Item -ItemType Directory -Path $artifactDir -ErrorAction Stop | Out-Null
+          $files = @(foreach ($name in $fileNames) {
+            $source = if ($name -eq 'release-notes.md') { Join-Path $env:GITHUB_WORKSPACE $name } else { Join-Path $env:GITHUB_WORKSPACE (Join-Path 'dist' $name) }
+            $item = Get-Item -LiteralPath $source -Force
+            if ($item.PSIsContainer -or ($item.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Hidden))) { throw "Not a normal release file: $name" }
+            Copy-Item -LiteralPath $source -Destination (Join-Path $artifactDir $name)
+            $copy = Get-Item -LiteralPath (Join-Path $artifactDir $name) -Force
+            @{ name = $name; sha256 = (Get-FileHash -LiteralPath $copy.FullName -Algorithm SHA256).Hash.ToLowerInvariant(); length = $copy.Length }
+          })
+          $sumLines = @(Get-Content -LiteralPath (Join-Path $artifactDir $assetNames[2]) -Encoding utf8)
+          if ($sumLines.Count -ne 2) { throw 'Expected exactly two SHA256SUMS records.' }
+          foreach ($name in $assetNames[0..1]) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $artifactDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($sumLines -cnotcontains "$hash  $name") { throw "Invalid or duplicate SHA256SUMS record for $name." }
+          }
+          $manifest = @{ schema = 1; version = $version; commit = $env:TARGET_SHA; files = $files }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $artifactDir 'release-artifact-manifest.json') -Encoding utf8
+
+      # Official ref: https://api.github.com/repos/actions/upload-artifact/git/ref/tags/v4.6.2
+      - name: Upload exact release handoff files
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            release-artifact/bili-lottery-desktop-${{ steps.version.outputs.version }}-windows-x64-setup.exe
+            release-artifact/bili-lottery-desktop-${{ steps.version.outputs.version }}-windows-x64-portable.zip
+            release-artifact/bili-lottery-desktop-${{ steps.version.outputs.version }}-windows-x64-SHA256SUMS.txt
+            release-artifact/release-notes.md
+            release-artifact/release-artifact-manifest.json
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      TARGET_SHA: ${{ github.sha }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      # No checkout, build scripts, cache restore, or artifact-provided code in this job.
+      - name: Reject missing or ambiguous artifact ID
+        shell: pwsh
+        env:
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
+        run: |
+          if ($env:ARTIFACT_ID -cnotmatch '^[1-9][0-9]*$') { throw 'Expected exactly one immutable artifact ID.' }
+
+      # Official ref: https://api.github.com/repos/actions/download-artifact/git/ref/tags/v4.3.0
+      - name: Download this run's exact immutable artifact ID
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: release
+          # Never turn an artifact-supplied name into a directory path.
+          merge-multiple: true
+
+      - name: Verify artifact provenance, exact files, lengths and hashes
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $version = $env:VERSION
+          if ($version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Invalid release version.' }
+          if ($env:TARGET_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid target commit.' }
+          $prefix = "bili-lottery-desktop-$version-windows-x64"
+          $assetNames = @("$prefix-setup.exe", "$prefix-portable.zip", "$prefix-SHA256SUMS.txt")
+          $fileNames = @($assetNames) + @('release-notes.md')
+          $expected = @($fileNames) + @('release-artifact-manifest.json')
+          $directory = Get-Item -LiteralPath 'release' -Force
+          if (-not $directory.PSIsContainer -or ($directory.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Hidden))) { throw 'Unsafe release directory.' }
+          $items = @(Get-ChildItem -LiteralPath 'release' -Force)
+          if ($items.Count -ne $expected.Count) { throw 'Unexpected release file count.' }
+          foreach ($item in $items) {
+            if ($item.PSIsContainer -or ($item.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Hidden)) -or $item.Name -cnotin $expected) { throw "Unexpected release file: $($item.Name)" }
+          }
+          $manifest = Get-Content -LiteralPath 'release/release-artifact-manifest.json' -Raw -Encoding utf8 | ConvertFrom-Json -ErrorAction Stop
+          if ($manifest.schema -ne 1 -or $manifest.version -isnot [string] -or $manifest.version -cne $version -or $manifest.commit -isnot [string] -or $manifest.commit -cne $env:TARGET_SHA) { throw 'Release manifest provenance mismatch.' }
+          $entries = @($manifest.files)
+          if ($entries.Count -ne $fileNames.Count) { throw 'Unexpected manifest file count.' }
+          $seen = @()
+          foreach ($entry in $entries) {
+            # Exact case-sensitive allowlist BEFORE any artifact-supplied filename is used as a path.
+            if ($entry.name -isnot [string] -or $entry.name -cnotin $fileNames -or $entry.name -cin $seen) { throw 'Unsafe or duplicate manifest filename.' }
+            $seen += $entry.name
+            if ($entry.sha256 -isnot [string] -or $entry.sha256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid manifest hash.' }
+            if (($entry.length -isnot [long] -and $entry.length -isnot [int]) -or $entry.length -lt 0) { throw 'Invalid manifest length.' }
+            $path = Join-Path 'release' $entry.name
+            if ((Get-Item -LiteralPath $path -Force).Length -ne $entry.length) { throw "Length mismatch: $($entry.name)" }
+            $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($hash -cne $entry.sha256) { throw "Hash mismatch: $($entry.name)" }
+          }
+          $sumLines = @(Get-Content -LiteralPath (Join-Path 'release' $assetNames[2]) -Encoding utf8)
+          if ($sumLines.Count -ne 2) { throw 'Expected exactly two SHA256SUMS records.' }
+          foreach ($name in $assetNames[0..1]) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path 'release' $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($sumLines -cnotcontains "$hash  $name") { throw "Invalid or duplicate SHA256SUMS record for $name." }
+          }
+
       - name: Create or update GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
-          TAG: ${{ steps.version.outputs.tag }}
-          TARGET_SHA: ${{ github.sha }}
         run: |
           $version = $env:VERSION
-          $tag = $env:TAG
+          $tag = "v$version"
           $assets = @(
-            "dist/bili-lottery-desktop-$version-windows-x64-setup.exe",
-            "dist/bili-lottery-desktop-$version-windows-x64-portable.zip",
-            "dist/bili-lottery-desktop-$version-windows-x64-SHA256SUMS.txt"
+            "release/bili-lottery-desktop-$version-windows-x64-setup.exe",
+            "release/bili-lottery-desktop-$version-windows-x64-portable.zip",
+            "release/bili-lottery-desktop-$version-windows-x64-SHA256SUMS.txt"
           )
-          foreach ($asset in $assets) {
-            if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing release asset: $asset" }
-          }
-          gh release view $tag *> $null
+          $notes = 'release/release-notes.md'
+          gh release view $tag --repo $env:GH_REPO *> $null
           if ($LASTEXITCODE -eq 0) {
             Write-Host "Release $tag already exists; updating assets and notes."
-            gh release upload $tag @assets --clobber
+            gh release upload $tag @assets --repo $env:GH_REPO --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)." }
-            gh release edit $tag --notes-file release-notes.md
+            gh release edit $tag --repo $env:GH_REPO --notes-file $notes
             if ($LASTEXITCODE -ne 0) { throw "gh release edit failed ($LASTEXITCODE)." }
           } else {
             Write-Host "Creating release $tag at $env:TARGET_SHA."
-            gh release create $tag @assets --title "v$version" --notes-file release-notes.md --target $env:TARGET_SHA
+            gh release create $tag @assets --repo $env:GH_REPO --title "v$version" --notes-file $notes --target $env:TARGET_SHA
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)." }
           }

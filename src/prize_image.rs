@@ -15,6 +15,11 @@ use std::{
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CACHE_FILES: usize = 128;
 const CACHE_VERSION: &str = "v1";
+// Windows Toast 的 hero 区域按 16:9 横向裁切；统一把图片等比适配后居中放到透明画布，
+// 避免方形红包图标或竖版奖品图被裁掉上下部分。按 2x 基准输出 728×360。
+const HERO_WIDTH: u32 = 728;
+const HERO_HEIGHT: u32 = 360;
+const TEST_IMAGE_NAME: &str = "test-notification-image.png";
 static CACHE_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 fn cache_path(directory: &Path, source: &str) -> PathBuf {
@@ -26,11 +31,11 @@ fn valid_png(path: &Path) -> bool {
     let Ok(mut reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format() else { return false; };
     if reader.format() != Some(ImageFormat::Png) { return false; }
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(256);
-    limits.max_image_height = Some(256);
-    limits.max_alloc = Some(4 * 1024 * 1024);
+    limits.max_image_width = Some(HERO_WIDTH);
+    limits.max_image_height = Some(HERO_HEIGHT);
+    limits.max_alloc = Some(8 * 1024 * 1024);
     reader.limits(limits);
-    reader.decode().is_ok()
+    matches!(reader.decode(), Ok(image) if image.width() == HERO_WIDTH && image.height() == HERO_HEIGHT)
 }
 
 fn prune_cache(directory: &Path, current: &Path) {
@@ -61,9 +66,72 @@ fn normalized_png(bytes: &[u8]) -> Result<Vec<u8>> {
     limits.max_image_height = Some(4096);
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
+    let source = reader.decode()?;
+    let fitted = source.resize(HERO_WIDTH, HERO_HEIGHT, image::imageops::FilterType::Lanczos3).to_rgba8();
+    let mut canvas = image::RgbaImage::from_pixel(HERO_WIDTH, HERO_HEIGHT, image::Rgba([0, 0, 0, 0]));
+    let x = i64::from((HERO_WIDTH - fitted.width()) / 2);
+    let y = i64::from((HERO_HEIGHT - fitted.height()) / 2);
+    image::imageops::overlay(&mut canvas, &fitted, x, y);
     let mut output = Cursor::new(Vec::new());
-    reader.decode()?.thumbnail(256, 256).write_to(&mut output, ImageFormat::Png)?;
+    canvas.write_to(&mut output, ImageFormat::Png)?;
     Ok(output.into_inner())
+}
+
+/// 生成或复用设置页「发送图片测试通知」使用的本地示例图。离线可用，不依赖网络。
+pub fn test_image(directory: &Path) -> Result<PathBuf> {
+    let target = directory.join(TEST_IMAGE_NAME);
+    if valid_png(&target) { return Ok(target); }
+    let bytes = test_png()?;
+    fs::create_dir_all(directory).context("创建测试图片目录失败")?;
+    crate::store::atomic_write(&target, &bytes)?;
+    Ok(target)
+}
+
+// 模拟红包图标：红色圆角方块 + 白色圆形 + 闪电，居中放在透明 16:9 画布上。
+fn test_png() -> Result<Vec<u8>> {
+    let mut canvas = image::RgbaImage::from_pixel(HERO_WIDTH, HERO_HEIGHT, image::Rgba([0, 0, 0, 0]));
+    let size = 232u32;
+    let left = (HERO_WIDTH - size) / 2;
+    let top = (HERO_HEIGHT - size) / 2;
+    let red = image::Rgba([241, 65, 79, 255]);
+    let white = image::Rgba([255, 255, 255, 255]);
+    let (cx, cy) = (HERO_WIDTH as i32 / 2, HERO_HEIGHT as i32 / 2);
+    for y in top..top + size {
+        for x in left..left + size {
+            if !rounded_inside(x, y, left, top, size, 44) { continue; }
+            let dx = x as i32 - cx;
+            let dy = y as i32 - cy;
+            let pixel = if dx * dx + dy * dy <= 62 * 62 && !inside_bolt(dx, dy) { white } else { red };
+            canvas.put_pixel(x, y, pixel);
+        }
+    }
+    let mut output = Cursor::new(Vec::new());
+    canvas.write_to(&mut output, ImageFormat::Png)?;
+    Ok(output.into_inner())
+}
+
+fn rounded_inside(x: u32, y: u32, left: u32, top: u32, size: u32, radius: u32) -> bool {
+    fn corner(pos: u32, size: u32, radius: u32) -> u32 {
+        if pos < radius { radius - pos } else if pos >= size - radius { pos - (size - radius) + 1 } else { 0 }
+    }
+    let dx = corner(x - left, size, radius);
+    let dy = corner(y - top, size, radius);
+    dx * dx + dy * dy <= radius * radius
+}
+
+fn inside_bolt(dx: i32, dy: i32) -> bool {
+    let points = [(20, -50), (-28, 6), (-2, 6), (-14, 50), (30, -8), (4, -8)];
+    let mut inside = false;
+    let mut j = points.len() - 1;
+    for i in 0..points.len() {
+        let (xi, yi) = points[i];
+        let (xj, yj) = points[j];
+        if (yi > dy) != (yj > dy) && dx < (xj - xi) * (dy - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
 }
 
 async fn fetch(directory: &Path, source: &str) -> Result<PathBuf> {
@@ -133,6 +201,14 @@ pub fn cached_image(directory: &Path, source: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    // 生成一张符合 hero 画布规格的缓存夹具，模拟旧版下载后归一化落盘的文件。
+    fn hero_fixture() -> Vec<u8> {
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(2, 2))
+            .write_to(&mut encoded, ImageFormat::Png).unwrap();
+        normalized_png(encoded.get_ref()).unwrap()
+    }
+
     #[test]
     fn cache_key_is_stable_and_source_is_domain_checked() {
         let dir = Path::new("cache");
@@ -148,8 +224,31 @@ mod tests {
         let mut encoded = Cursor::new(Vec::new());
         image::DynamicImage::ImageRgba8(image).write_to(&mut encoded, ImageFormat::Png).unwrap();
         let result = normalized_png(encoded.get_ref()).unwrap();
-        assert_eq!(ImageReader::new(Cursor::new(result)).with_guessed_format().unwrap().format(), Some(ImageFormat::Png));
+        let mut reader = ImageReader::new(Cursor::new(&result)).with_guessed_format().unwrap();
+        assert_eq!(reader.format(), Some(ImageFormat::Png));
+        let decoded = reader.decode().unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (HERO_WIDTH, HERO_HEIGHT), "hero 画布必须固定 16:9 尺寸");
+        let rgba = decoded.to_rgba8();
+        assert_eq!(rgba.get_pixel(0, 0)[3], 0, "居中留白应为透明，避免 Toast 裁切原图");
+        assert!(rgba.get_pixel(HERO_WIDTH / 2, HERO_HEIGHT / 2)[3] > 0, "原图内容应完整保留在画布中央");
         assert!(normalized_png(&vec![0; MAX_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn test_image_is_generated_reused_and_repaired() {
+        let directory = std::env::temp_dir().join(format!("bili-prize-test-image-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        let target = test_image(&directory).unwrap();
+        assert!(valid_png(&target), "示例图必须是可交给 Toast 的 hero PNG");
+        let first = fs::read(&target).unwrap();
+        assert_eq!(test_image(&directory).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), first, "有效示例图应直接复用");
+        fs::write(&target, b"broken").unwrap();
+        assert!(!valid_png(&target));
+        let repaired = test_image(&directory).unwrap();
+        assert!(valid_png(&repaired), "损坏的示例图应重新生成");
+        assert!(fs::read(&repaired).unwrap().len() > 100);
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]
@@ -161,12 +260,15 @@ mod tests {
         let normalized = crate::medal_avatar::normalize_url(source).unwrap();
         let target = cache_path(&directory, &normalized);
 
-        let mut encoded = Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(image::RgbaImage::new(2, 2))
-            .write_to(&mut encoded, ImageFormat::Png).unwrap();
-        fs::write(&target, encoded.get_ref()).unwrap();
+        fs::write(&target, hero_fixture()).unwrap();
         assert_eq!(cached_image(&directory, source).as_deref(), Some(target.as_path()));
 
+        // 旧版 256px 方形缩略图不再视为可用 hero 图，避免 Toast 继续裁切。
+        let mut square = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(250, 256))
+            .write_to(&mut square, ImageFormat::Png).unwrap();
+        fs::write(&target, square.get_ref()).unwrap();
+        assert!(!valid_png(&target));
         fs::write(&target, [0, 1, 2, 3]).unwrap();
         assert!(!valid_png(&target));
         fs::write(&target, vec![0; MAX_BYTES + 1]).unwrap();
@@ -182,10 +284,7 @@ mod tests {
         let source = "https://i0.hdslb.com/bfs/live/lock-budget.png";
         let normalized = crate::medal_avatar::normalize_url(source).unwrap();
         let target = cache_path(&directory, &normalized);
-        let mut encoded = Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(image::RgbaImage::new(2, 2))
-            .write_to(&mut encoded, ImageFormat::Png).unwrap();
-        fs::write(&target, encoded.get_ref()).unwrap();
+        fs::write(&target, hero_fixture()).unwrap();
 
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let result = runtime.block_on(async {
@@ -216,10 +315,7 @@ mod tests {
         let source = "https://i0.hdslb.com/bfs/live/thread-cache-hit.png";
         let normalized = crate::medal_avatar::normalize_url(source).unwrap();
         let target = cache_path(&directory, &normalized);
-        let mut encoded = Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(image::RgbaImage::new(2, 2))
-            .write_to(&mut encoded, ImageFormat::Png).unwrap();
-        fs::write(&target, encoded.get_ref()).unwrap();
+        fs::write(&target, hero_fixture()).unwrap();
 
         // 普通 std 线程没有 Tokio 运行时上下文，模拟 GPUI 后台执行器调用。
         let thread_dir = directory.clone();
@@ -239,10 +335,7 @@ mod tests {
         let source = "https://i0.hdslb.com/bfs/live/gpui-executor-cache-hit.png";
         let normalized = crate::medal_avatar::normalize_url(source).unwrap();
         let target = cache_path(&directory, &normalized);
-        let mut encoded = Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(image::RgbaImage::new(2, 2))
-            .write_to(&mut encoded, ImageFormat::Png).unwrap();
-        fs::write(&target, encoded.get_ref()).unwrap();
+        fs::write(&target, hero_fixture()).unwrap();
 
         let cleanup = directory.clone();
         gpui_kit::application().run(move |cx| {

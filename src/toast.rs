@@ -10,7 +10,7 @@ use windows::{
     core::{h, IInspectable, Interface, PCWSTR},
     Data::Xml::Dom::XmlDocument,
     Foundation::TypedEventHandler,
-    UI::Notifications::{NotificationSetting, ToastFailedEventArgs, ToastNotification, ToastNotificationManager, ToastNotifier},
+    UI::Notifications::{NotificationData, NotificationSetting, NotificationUpdateResult, ToastFailedEventArgs, ToastNotification, ToastNotificationManager, ToastNotifier},
     Win32::{
         Storage::EnhancedStorage::PKEY_AppUserModel_ID,
         System::Com::{
@@ -27,6 +27,8 @@ use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIA
 
 const APP_ID: &str = "BiliLotteryRust.Desktop";
 const SHORTCUT_NAME: &str = "B站直播抽奖助手.lnk";
+const NOTIFICATION_ICON: &[u8] = include_bytes!("../notification-icon.png");
+const TASK_GROUP: &str = "bili-lottery-task";
 
 // 仅初始化成功才构造守卫，托盘线程退出时配对调用 COM 反初始化。
 struct Apartment;
@@ -102,6 +104,43 @@ fn ensure_shortcut() -> Result<()> {
         .with_context(|| format!("无法注册系统通知快捷方式：{}", link.display()))
 }
 
+// 保留可供 Shell 读取的本地 PNG；路径不依赖可移动的程序安装目录。
+fn persist_notification_icon(root: &Path) -> Result<PathBuf> {
+    let directory = root.join("BiliLotteryRust").join(APP_ID);
+    std::fs::create_dir_all(&directory)
+        .with_context(|| format!("无法创建通知图标目录：{}", directory.display()))?;
+    let icon = directory.join("notification-icon.png");
+    if std::fs::read(&icon).ok().as_deref() != Some(NOTIFICATION_ICON) {
+        let temporary = directory.join(format!(".notification-icon-{}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&temporary);
+        let write_result = (|| -> Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+            file.write_all(NOTIFICATION_ICON)?;
+            file.sync_all()?;
+            drop(file);
+            let source = wide_os(temporary.as_os_str());
+            let destination = wide_os(icon.as_os_str());
+            // Both files are siblings, so replacement stays on one volume and is atomic.
+            let replaced = unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileExW(
+                source.as_ptr(), destination.as_ptr(),
+                windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING,
+            ) };
+            if replaced == 0 { return Err(std::io::Error::last_os_error().into()); }
+            Ok(())
+        })();
+        if write_result.is_err() { let _ = std::fs::remove_file(&temporary); }
+        write_result.with_context(|| format!("无法原子保存通知图标：{}", icon.display()))?;
+    }
+    std::path::absolute(&icon).with_context(|| format!("无法解析通知图标绝对路径：{}", icon.display()))
+}
+
+fn ensure_notification_icon() -> Result<PathBuf> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .context("未找到当前用户的 LOCALAPPDATA 目录")?;
+    persist_notification_icon(Path::new(&local_app_data))
+}
+
 // 用 DOM 创建标题、正文、头像与声音设置；点击目标由进程内回调持有，不写入外部协议。
 fn document(request: &Request) -> Result<XmlDocument> {
     let doc = XmlDocument::new()?;
@@ -148,6 +187,138 @@ fn failure_message(code: i32) -> String {
     format!("Windows 通知显示失败（HRESULT 0x{code:08X}）")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskDelivery { Ready, Pending, Shown, Failed }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TaskToastTracker {
+    batch_id: Option<u64>,
+    last: Option<crate::notification::TaskProgress>,
+    sequence: u32,
+    delivery: TaskDelivery,
+}
+impl Default for TaskToastTracker {
+    fn default() -> Self { Self { batch_id: None, last: None, sequence: 0, delivery: TaskDelivery::Ready } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskToastPlan { Skip, Show { old_batch: Option<u64> }, Update { sequence: u32 } }
+impl TaskToastTracker {
+    fn plan(&mut self, progress: &crate::notification::TaskProgress) -> TaskToastPlan {
+        if self.batch_id != Some(progress.batch_id) {
+            let old_batch = if self.delivery == TaskDelivery::Shown { self.batch_id } else { None };
+            self.batch_id = Some(progress.batch_id);
+            self.last = Some(progress.clone());
+            self.sequence = 1;
+            // 先占用本批次的唯一首次 Show 槽，底层失败后不再每秒补弹。
+            self.delivery = TaskDelivery::Pending;
+            return TaskToastPlan::Show { old_batch };
+        }
+        if self.delivery != TaskDelivery::Shown || self.last.as_ref() == Some(progress) {
+            return TaskToastPlan::Skip;
+        }
+        if self.sequence == u32::MAX {
+            self.fail();
+            return TaskToastPlan::Skip;
+        }
+        self.last = Some(progress.clone());
+        self.sequence += 1;
+        TaskToastPlan::Update { sequence: self.sequence }
+    }
+
+    fn fail(&mut self) { self.delivery = TaskDelivery::Failed; }
+    fn mark_shown(&mut self) { self.delivery = TaskDelivery::Shown; }
+    fn clear(&mut self) -> Option<u64> {
+        let old = self.batch_id.take();
+        self.last = None;
+        self.sequence = 0;
+        self.delivery = TaskDelivery::Ready;
+        old
+    }
+}
+
+fn task_tag(batch_id: u64) -> String { format!("medal-task-{batch_id}") }
+
+fn task_activation_event() -> Event {
+    Event::Activate(crate::notification::Target::Medals)
+}
+
+fn task_phase_default_status(phase: crate::notification::TaskPhase) -> &'static str {
+    use crate::notification::TaskPhase::*;
+    match phase {
+        Preparing => "准备中", Running => "进行中", Paused => "已暂停",
+        Completed => "已完成", Stopped => "已停止", Failed => "执行失败",
+    }
+}
+
+fn task_progress_values(progress: &crate::notification::TaskProgress) -> [(&'static str, String); 4] {
+    let (value, value_text) = match progress.total {
+        Some(total) if total > 0 => {
+            let done = progress.done.min(total);
+            (format!("{:.4}", done as f64 / total as f64), format!("{done}/{total} 位主播"))
+        }
+        Some(0) if progress.phase == crate::notification::TaskPhase::Completed => ("1".into(), "0/0 位主播".into()),
+        _ => ("indeterminate".into(), "正在准备".into()),
+    };
+    let title = clean_task_text(&progress.title, 120);
+    let status = if progress.status.trim().is_empty() {
+        task_phase_default_status(progress.phase).to_owned()
+    } else {
+        clean_task_text(&progress.status, 160)
+    };
+    [("taskTitle", title), ("taskStatus", status), ("taskValue", value), ("taskValueString", value_text)]
+}
+
+fn clean_task_text(text: &str, limit: usize) -> String {
+    text.chars().filter(|&c| matches!(c, '\t' | '\n' | '\r' | ' '..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..))
+        .take(limit).collect()
+}
+
+fn task_document() -> Result<XmlDocument> {
+    let doc = XmlDocument::new()?;
+    let toast = doc.CreateElement(h!("toast"))?;
+    doc.AppendChild(&toast)?;
+    let visual = doc.CreateElement(h!("visual"))?;
+    toast.AppendChild(&visual)?;
+    let binding = doc.CreateElement(h!("binding"))?;
+    binding.SetAttribute(h!("template"), h!("ToastGeneric"))?;
+    visual.AppendChild(&binding)?;
+    let text = doc.CreateElement(h!("text"))?;
+    text.SetInnerText(&"后台任务进度".into())?;
+    binding.AppendChild(&text)?;
+    let text = doc.CreateElement(h!("text"))?;
+    text.SetInnerText(&"查看当前处理进度".into())?;
+    binding.AppendChild(&text)?;
+    let bar = doc.CreateElement(h!("progress"))?;
+    bar.SetAttribute(h!("title"), h!("{taskTitle}"))?;
+    bar.SetAttribute(h!("value"), h!("{taskValue}"))?;
+    bar.SetAttribute(h!("valueStringOverride"), h!("{taskValueString}"))?;
+    bar.SetAttribute(h!("status"), h!("{taskStatus}"))?;
+    binding.AppendChild(&bar)?;
+    // 后台进度是非紧急更新，首次 Show 也不触发系统提示音。
+    let audio = doc.CreateElement(h!("audio"))?;
+    audio.SetAttribute(h!("silent"), h!("true"))?;
+    toast.AppendChild(&audio)?;
+    Ok(doc)
+}
+
+fn task_notification_data(progress: &crate::notification::TaskProgress, sequence: u32) -> Result<NotificationData> {
+    let data = NotificationData::new()?;
+    data.SetSequenceNumber(sequence)?;
+    let values = data.Values()?;
+    for (key, value) in task_progress_values(progress) {
+        let key: windows::core::HSTRING = key.into();
+        let value: windows::core::HSTRING = value.into();
+        values.Insert(&key, &value)?;
+    }
+    Ok(data)
+}
+
+fn set_task_data(toast: &ToastNotification, progress: &crate::notification::TaskProgress, sequence: u32) -> Result<()> {
+    toast.SetData(&task_notification_data(progress, sequence)?)?;
+    Ok(())
+}
+
 // 首次失败携带原 Notice 回退应用内一次；同步 Show 失败已标记后，迟到的异步
 // Failed 只记录错误，不再叠加应用内回退。
 fn failure_event(reported: &AtomicBool, message: String, fallback: &Option<Notice>) -> Event {
@@ -172,22 +343,53 @@ pub(super) struct Toasts {
     notifier: Option<ToastNotifier>,
     apartment: Option<Apartment>,
     shortcut_ready: bool,
+    task_tracker: TaskToastTracker,
+    task_failure: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for Toasts {
+    fn drop(&mut self) {
+        // 托盘线程丢弃 Toasts 时仍处于同一 COM apartment；尽力撤回唯一任务通知。
+        let _ = self.clear_task_progress();
+    }
 }
 
 impl Toasts {
-    /// 返回真表示系统已接受请求，实际显示仍可能异步失败。返回假表示策略禁用，
-    /// 已向界面报告原因。只有返回错误时，托盘线程才会尝试兼容气泡。
-    pub(super) fn show(&mut self, request: &Request, events: &Sender<Event>) -> Result<bool> {
+    fn sync_task_failure(&mut self) {
+        if self.task_failure.as_ref().is_some_and(|failed| failed.load(Ordering::Acquire)) {
+            self.task_tracker.fail();
+        }
+    }
+
+    fn ensure_registered(&mut self) -> Result<()> {
         if self.apartment.is_none() { self.apartment = Some(Apartment::new()?); }
         if !self.shortcut_ready {
             ensure_shortcut()?;
             self.shortcut_ready = true;
         }
         if self.notifier.is_none() {
-            windows_registry::CURRENT_USER.create(format!(r"Software\Classes\AppUserModelId\{APP_ID}"))?
-                .set_string("DisplayName", "B站直播抽奖助手")?;
+            let app_key = windows_registry::CURRENT_USER
+                .create(format!(r"Software\Classes\AppUserModelId\{APP_ID}"))?;
+            app_key.set_string("DisplayName", "B站直播抽奖助手")?;
+            // IconUri 是兼容实现中使用的附加元数据；图标写入或注册失败时
+            // 保留原有 shortcut / DisplayName 通知路径，不让视觉增强阻断 Toast。
+            match ensure_notification_icon() {
+                Ok(icon) => {
+                    if let Err(error) = app_key.set_string("IconUri", &icon.to_string_lossy()) {
+                        eprintln!("通知图标 IconUri 注册失败，继续使用原通知路径：{error}");
+                    }
+                }
+                Err(error) => eprintln!("通知图标准备失败，继续使用原通知路径：{error:#}"),
+            }
             self.notifier = Some(ToastNotificationManager::CreateToastNotifierWithId(&APP_ID.into())?);
         }
+        Ok(())
+    }
+
+    /// 返回真表示系统已接受请求，实际显示仍可能异步失败。返回假表示策略禁用，
+    /// 已向界面报告原因。只有返回错误时，托盘线程才会尝试兼容气泡。
+    pub(super) fn show(&mut self, request: &Request, events: &Sender<Event>) -> Result<bool> {
+        self.ensure_registered()?;
         let notifier = self.notifier.as_ref().unwrap();
         // 系统禁用时不尝试兼容气泡，交回界面显示应用内提醒。
         if notifier.Setting()? != NotificationSetting::Enabled {
@@ -222,6 +424,89 @@ impl Toasts {
         self.active.push_back(toast);
         Ok(true)
     }
+
+    /// 每批仅 Show 一次；后续内容按稳定 tag/group 更新。失败或 NotFound 后
+    /// 本批次进入终止状态，避免每次采样都重新弹出。
+    pub(super) fn update_task_progress(&mut self, progress: &crate::notification::TaskProgress, events: &Sender<Event>) -> Result<()> {
+        self.sync_task_failure();
+        let plan = self.task_tracker.plan(progress);
+        let (old_batch, sequence, is_show) = match plan {
+            TaskToastPlan::Skip => return Ok(()),
+            TaskToastPlan::Show { old_batch } => (old_batch, 1, true),
+            TaskToastPlan::Update { sequence } => (None, sequence, false),
+        };
+        if let Some(old_batch) = old_batch {
+            if let Err(error) = self.remove_task_batch(old_batch) {
+                self.task_tracker.fail();
+                return Err(error);
+            }
+        }
+        let operation = (|| -> Result<()> {
+            self.ensure_registered()?;
+            let notifier = self.notifier.as_ref().expect("registered notifier");
+            if is_show {
+                let toast = ToastNotification::CreateToastNotification(&task_document()?)?;
+                toast.SetTag(&task_tag(progress.batch_id).into())?;
+                toast.SetGroup(&TASK_GROUP.into())?;
+                set_task_data(&toast, progress, sequence)?;
+                let sender = events.clone();
+                toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, _| {
+                    let _ = sender.send(task_activation_event());
+                    Ok(())
+                }))?;
+                let failed = Arc::new(AtomicBool::new(false));
+                let async_failed = failed.clone();
+                toast.Failed(&TypedEventHandler::<ToastNotification, ToastFailedEventArgs>::new(move |_, _| {
+                    if !async_failed.swap(true, Ordering::AcqRel) {
+                        eprintln!("后台任务通知异步失败，本批次不再重新弹出");
+                    }
+                    Ok(())
+                }))?;
+                notifier.Show(&toast)?;
+                cap_active(&mut self.active, 32);
+                self.active.push_back(toast);
+                self.task_failure = Some(failed);
+                self.task_tracker.mark_shown();
+            } else {
+                let data = task_notification_data(progress, sequence)?;
+                let result = notifier.UpdateWithTagAndGroup(
+                    &data,
+                    &task_tag(progress.batch_id).into(),
+                    &TASK_GROUP.into(),
+                )?;
+                if result == NotificationUpdateResult::NotificationNotFound {
+                    self.task_tracker.fail();
+                    return Ok(());
+                }
+                if result != NotificationUpdateResult::Succeeded {
+                    anyhow::bail!("Windows 未能更新任务进度通知");
+                }
+            }
+            Ok(())
+        })();
+        if operation.is_err() { self.task_tracker.fail(); }
+        operation
+    }
+
+    /// 只移除任务 group 中当前批次的 tag，不清理普通通知。
+    pub(super) fn clear_task_progress(&mut self) -> Result<()> {
+        self.sync_task_failure();
+        let Some(batch_id) = self.task_tracker.batch_id else { return Ok(()); };
+        self.remove_task_batch(batch_id)?;
+        self.task_tracker.clear();
+        self.task_failure = None;
+        Ok(())
+    }
+
+    fn remove_task_batch(&mut self, batch_id: u64) -> Result<()> {
+        if self.apartment.is_none() { self.apartment = Some(Apartment::new()?); }
+        ToastNotificationManager::History()?.RemoveGroupedTagWithId(
+            &task_tag(batch_id).into(),
+            &TASK_GROUP.into(),
+            &APP_ID.into(),
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -233,6 +518,179 @@ mod tests {
     use std::time::Duration;
 
     const ISOLATED_TEST_ENV: &str = "BILI_LOTTERY_TOAST_TEST_CHILD";
+
+    #[test]
+    fn notification_icon_is_persisted_under_stable_local_root() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("bili-lottery-icon-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let result = (|| -> Result<()> {
+            let first = persist_notification_icon(&root)?;
+            assert!(first.is_absolute());
+            assert!(first.is_file());
+            assert_eq!(std::fs::read(&first)?, NOTIFICATION_ICON);
+            std::fs::write(&first, b"outdated icon contents")?;
+            let second = persist_notification_icon(&root)?;
+            assert_eq!(first, second);
+            assert_eq!(std::fs::read(&second)?, NOTIFICATION_ICON);
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    fn task_progress(batch_id: u64, done: u64, total: Option<u64>) -> crate::notification::TaskProgress {
+        crate::notification::TaskProgress {
+            batch_id,
+            kind: crate::notification::TaskKind::Like,
+            phase: crate::notification::TaskPhase::Running,
+            done,
+            total,
+            title: "批量点赞".into(),
+            status: "处理中".into(),
+        }
+    }
+
+    #[test]
+    fn task_tracker_shows_once_updates_only_changes_and_stops_after_failure() {
+        let mut tracker = TaskToastTracker::default();
+        let first = task_progress(7, 0, None);
+        assert_eq!(tracker.plan(&first), TaskToastPlan::Show { old_batch: None });
+        tracker.mark_shown();
+        assert_eq!(tracker.plan(&first), TaskToastPlan::Skip);
+        assert_eq!(tracker.plan(&task_progress(7, 1, Some(4))), TaskToastPlan::Update { sequence: 2 });
+        assert_eq!(tracker.plan(&task_progress(7, 1, Some(4))), TaskToastPlan::Skip);
+        tracker.fail();
+        assert_eq!(tracker.plan(&task_progress(7, 2, Some(4))), TaskToastPlan::Skip);
+        assert_eq!(tracker.plan(&task_progress(8, 0, None)), TaskToastPlan::Show { old_batch: None });
+        assert_eq!(tracker.clear(), Some(8));
+        assert_eq!(tracker.clear(), None);
+        assert!(matches!(task_activation_event(), Event::Activate(crate::notification::Target::Medals)));
+    }
+
+    #[test]
+    fn task_progress_xml_has_bound_progress_and_zero_total_is_safe() -> Result<()> {
+        run_isolated(
+            "ui::tray::toast::tests::task_progress_xml_has_bound_progress_and_zero_total_is_safe",
+            task_progress_xml_has_bound_progress_and_zero_total_is_safe_body,
+        )
+    }
+
+    fn task_progress_xml_has_bound_progress_and_zero_total_is_safe_body() -> Result<()> {
+        let _apartment = Apartment::new()?;
+        let preparing = task_progress(1, 0, None);
+        let xml = task_document()?.GetXml()?.to_string();
+        assert!(xml.contains("<progress"));
+        assert!(xml.contains("value=\"{taskValue}\"") && xml.contains("status=\"{taskStatus}\""));
+        assert!(xml.contains("<audio silent=\"true\"/>"));
+        assert_eq!(task_progress_values(&preparing)[2].1, "indeterminate");
+        let zero = crate::notification::TaskProgress {
+            phase: crate::notification::TaskPhase::Completed,
+            total: Some(0),
+            ..task_progress(2, 0, Some(0))
+        };
+        assert_eq!(task_progress_values(&zero)[2].1, "1");
+        assert_eq!(task_progress_values(&zero)[3].1, "0/0 位主播");
+        Ok(())
+    }
+
+    // 仅用于人工观察真实 WinRT 通知。运行前需由外部快照/恢复快捷方式、
+    // HKCU AppUserModelId 注册项及 LocalAppData 图标；不要放进普通测试套件。
+    #[test]
+    #[ignore = "手动原生 Toast 冒烟，接受本机 Shell 副作用"]
+    fn manual_native_task_progress_smoke() -> Result<()> {
+        use std::io::Write;
+        const SMOKE_BATCH_ID: u64 = 0x534D_4F4B;
+        let marker_log_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".shared")
+            .join("notification-progress-20261221")
+            .join("native-smoke-markers.log");
+        if let Some(parent) = marker_log_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut marker_log = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&marker_log_path)?;
+        let mut emit = |line: &str| -> Result<()> {
+            println!("{line}");
+            std::io::stdout().flush()?;
+            writeln!(marker_log, "{line}")?;
+            marker_log.flush()?;
+            Ok(())
+        };
+        let progress = |phase: crate::notification::TaskPhase, done: u64, total: Option<u64>, status: &str| crate::notification::TaskProgress {
+            batch_id: SMOKE_BATCH_ID,
+            kind: crate::notification::TaskKind::Like,
+            phase,
+            done,
+            total,
+            title: "后台任务原生冒烟测试".into(),
+            status: status.into(),
+        };
+        emit("TASK_PROGRESS_SMOKE_WARNING 测试预置 notifier 并跳过 ensure_registered 的快捷方式/注册表写入，仍发送真实 Toast；无业务网络请求。")?;
+        let mut toasts = Toasts::default();
+        toasts.apartment = Some(Apartment::new()?);
+        toasts.shortcut_ready = true;
+        toasts.notifier = Some(ToastNotificationManager::CreateToastNotifierWithId(&APP_ID.into())?);
+        let (sender, _events) = std::sync::mpsc::channel::<Event>();
+        let result = (|| -> Result<()> {
+            emit("TASK_PROGRESS_SMOKE Preparing Show indeterminate（等待约8s）")?;
+            toasts.update_task_progress(
+                &progress(crate::notification::TaskPhase::Preparing, 0, None, "准备中"),
+                &sender,
+            )?;
+            std::thread::sleep(Duration::from_secs(8));
+            emit("TASK_PROGRESS_SMOKE Running Update 1/3（等待约8s）")?;
+            toasts.update_task_progress(
+                &progress(crate::notification::TaskPhase::Running, 1, Some(3), "处理中"),
+                &sender,
+            )?;
+            std::thread::sleep(Duration::from_secs(8));
+            emit("TASK_PROGRESS_SMOKE Paused Update（等待约8s）")?;
+            toasts.update_task_progress(
+                &progress(crate::notification::TaskPhase::Paused, 1, Some(3), "已暂停"),
+                &sender,
+            )?;
+            std::thread::sleep(Duration::from_secs(8));
+            emit("TASK_PROGRESS_SMOKE Completed Update（等待约8s）")?;
+            toasts.update_task_progress(
+                &progress(crate::notification::TaskPhase::Completed, 3, Some(3), "已完成"),
+                &sender,
+            )?;
+            std::thread::sleep(Duration::from_secs(8));
+            emit("TASK_PROGRESS_SMOKE Clear current task notification")?;
+            toasts.clear_task_progress()?;
+            emit("TASK_PROGRESS_SMOKE Clear complete")?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = toasts.clear_task_progress();
+        }
+        result
+    }
+
+    // 为手动原生冒烟准备指向当前测试可执行文件的快捷方式；只写共享临时目录，
+    // 复制到真实开始菜单、运行冒烟和恢复原快捷方式由外部步骤完成。
+    #[test]
+    #[ignore = "手动生成原生冒烟所需快捷方式，接受共享目录写入"]
+    fn manual_prepare_native_smoke_shortcut() -> Result<()> {
+        use std::io::Write;
+        let link = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".shared")
+            .join("notification-progress-20261221")
+            .join("native-smoke-current-exe.lnk");
+        let _apartment = Apartment::new()?;
+        save_shortcut(&link, &std::env::current_exe()?)?;
+        let marker = format!("TASK_PROGRESS_SMOKE_PREPARE_SHORTCUT {}", link.display());
+        println!("{marker}");
+        std::io::stdout().flush()?;
+        let log = link.with_file_name("native-smoke-prepare.log");
+        let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&log)?;
+        writeln!(file, "{marker}")?;
+        file.flush()?;
+        Ok(())
+    }
 
     // WinRT XML/COM teardown can corrupt the next test in this process. Keep each
     // native test's assertions intact while running its body in a fresh process.
@@ -297,6 +755,7 @@ mod tests {
         request.duration = "system".into();
         let xml = document(&request)?.GetXml()?.to_string();
         assert!(!xml.contains("launch=") && !xml.contains("duration=") && !xml.contains("<audio"));
+        assert!(xml.contains("placement=\"hero\"") && xml.contains("prize.png"), "图片测试通知沿用 hero 图且点击只回界面");
         request.duration = "short".into();
         assert!(document(&request)?.GetXml()?.to_string().contains("duration=\"short\""));
         Ok(())

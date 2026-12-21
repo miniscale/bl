@@ -558,3 +558,119 @@
 - 修改：`src/medal_worker_tests.rs` 的 `worker()` 夹具 Cookie 增加预置的 `buvid3`/`buvid4` 设备指纹字段（取值与 `medal_api_tests.rs` 现有夹具一致）；不改生产代码、不改断言、不改版本文件。`git diff --check` 退出 0。
 - 验证：`cargo test --locked --offline --bin bili-lottery-desktop medal::worker_tests -- --test-threads=1` 退出 0（66 passed，0 failed，694 filtered），日志 `.build-temp/fix-tests/worker-tests.log`；随后完整 `build.cmd --test` 得到 735 passed、2 failed、23 ignored（日志 `.build-temp/fix-tests/full-test-after.log`），10 项勋章工作器失败全部消除。剩余 2 项 `database::backups::tests::restore_apply_revalidates_preview_and_keeps_rollback_snapshot` 与 `database::sync::tests::backup_sync_cross_file_second_commit_failure_and_startup_recovery_restore_every_component` 为本机环境问题：在隔离目录用独立脚本调用 `ReplaceFileW` 也返回 `lastError=5`（拒绝访问）；CI 日志显示这两项在 GitHub Actions 上通过（本地修复前 725 passed 与 CI 727 passed 之差即这两项）。未改动数据库代码，本地全量测试因此仍退出 1。
 - 分类与版本：仅测试夹具修复，不改用户可见行为与发布产物，按 `VERSIONING.md` 不升版，保持 `0.7.1`；未提交 Git、打标签或发布。
+
+## 2026-12-20：带图通知 hero 裁切修复与图片测试通知按钮（回归通过，未升版）
+
+- 范围一（修复带图系统通知显示异常）：真机实测运行中的已安装程序（`D:\BiliLotteryRust\bili-lottery-desktop.exe`，0.7.1，06:31 构建）发出的带图 Toast 只显示了图片局部。PowerShell WinRT 探针对照确认 `file:///` 本地 hero 图在未打包桌面应用中被系统接受，根因是系统 hero 区域按 16:9 裁切方形奖品图/红包图标。`src/prize_image.rs` 改为将奖品图等比缩放并居中放进 728×360 透明画布后落盘，`valid_png` 要求固定 hero 尺寸，旧 256px 方形缓存自动失效重取；新增离线生成示例 hero 图的 `test_image`（`test-notification-image.png`）。
+- 范围二（新增图片测试入口）：设置页「系统通知」分组在「发送测试通知」旁新增「发送图片测试通知」按钮（`src/ui_view.rs`，flex_wrap 换行防溢出）；`ui.rs` 新增 `test_notice_image`，`tray.rs` 的 `send_test` 支持可选图片参数并区分「图片通知测试」/「通知测试」标题，`Event::TestSent` 改为 `{ native, image }`，四种反馈文案区分原生/兼容渠道与带图/纯文字。新增 `prize_image` 示例图测试、`tray` 测试入队测试、隐藏窗口 GUI 测试（真实滚动到按钮、真实鼠标点击两个按钮并校验托盘队列载荷）。
+- 根因补充：用户此前运行的已安装程序（06:31 构建）早于 12-20 13:00 的通知重构提交 `ef957c9`，可能仍含旧的带图通知阻塞逻辑；需以新构建程序运行验证。测试中曾出现的 Toast 文字乱码来自主代理临时 PowerShell 探针脚本（UTF-8 无 BOM 被 Windows PowerShell 5.1 按 ANSI 读取），非应用代码问题；带 BOM 探针与截图确认应用 DOM 文本链路正常。
+- 验证（主代理独立执行，MSVC 经 `msvc-env.cmd`，TEMP/TMP 隔离至项目 target\tmp，DEV/TEST debug=0 与 incremental=0 规避 PDB 链接异常）：`cargo check --locked --bin` 退出 0；`cargo test --locked --bin` 定向回归 notification 12、prize_image 7（1 ignored）、tray 15、toast 5、`ui::tests` 18、inbox 2 全部通过；`notification_burst_reaches_tray_without_gating_or_resource_blocking -- --ignored` 1 通过；新增 `settings_image_test_notice_button_sends_detached_image_request -- --ignored` 1 通过（真实滚动、真实点击文字/图片按钮、图片请求携带本地示例图、队列与页脚反馈符合预期）；`cargo build --locked --bin` 调试程序构建通过；`git diff --check` 退出 0。真机 Windows Toast 截图为 `.shared/image-notify-20261220/real-toast-padded-image-after.png`（完整显示示例图与中文文案），修复前裁切对照 `real-toast-hero-cropped-before.png`；日志与代码见同目录。
+- 未验证/剩余条件：新构建的 Release 程序（含管理员清单）已按 build.cmd 步骤写入 `dist\bili-lottery-desktop.exe`，并部署到 `D:\BiliLotteryRust\bili-lottery-desktop.exe`（旧 06:31 程序备份为同目录 `bili-lottery-desktop.exe.old-20261220-194053`，当前运行中的旧进程需用户退出后重新启动才会加载新程序）；尚未在重启后的真实主窗口中点击图片测试按钮确认横幅，也未运行全量默认测试与安装包/升级验证；旧 `prize-images` 方形缓存需联网重新下载（离线时按既有降级只发文字）。
+- 分类与版本：修复 + 新增用户可见入口，最高为 MINOR，候选 `0.8.0`（同时覆盖前序通知可靠性修复 PATCH 候选与已提交的直播间详情候选）；当前保持 `0.7.1`，不改 Cargo、锁文件、CHANGELOG 或 README。
+- 发布状态：已本地构建 Release 程序、写入并校验管理员/PerMonitorV2 清单并部署到安装目录；未提交 Git、打标签、推送或发布安装包。版本保持 `0.7.1`，候选 `0.8.0`。
+
+## 2026-12-20：0.8.0 升版（通知可靠性、带图通知与图片测试入口、直播间详情）
+
+- 用户确认：真机验证带图系统通知（红包/图片测试）显示正常后要求「更新版本」；按 `VERSIONING.md` 在同一交付中统一升一次版。
+- 范围与级别：本批自 `0.7.1` 起包含通知可靠性修复（重构提交 `ef957c9`/`d67c628`：移除 10 秒全局节流出队与可选资源全局阻塞、取图总预算含锁等待、托盘请求取回恰好一次回退、兼容气泡不排队与 30 秒看门狗过期校验、Toast HRESULT 与一次性回退、满 32 条不再撤回旧通知）、本轮带图通知修复（hero 16:9 裁切改为 728×360 透明画布适配并失效旧方形缓存）、新增「发送图片测试通知」按钮（离线示例图、四类渠道/图片反馈）及已提交的直播间点击详情（隐藏房间号、详情弹窗、键盘打开、开播时长）。修复 + 新增用户可见入口/功能，最高为 MINOR，由 `0.7.1` 升至 `0.8.0`。
+- 版本同步：`Cargo.toml` 的 `[package].version` 改为 `0.8.0`（唯一人工版本来源）；`cargo check --offline --bin` 同步 `Cargo.lock` 本包版本（diff 仅该一行，无依赖变化）；`CHANGELOG.md` 顶部新增 `## 0.8.0`（含系统通知、工作台直播间两组）并保留 `0.7.1` 及全部历史；`README.md` 当前用法示例更新为 `v0.8.0 · 更新日志`。未修改依赖版本。
+- 最终代码独立验证（主代理串行执行，MSVC 经 `msvc-env.cmd`，项目 TEMP/TMP 隔离，日志 `target/version-080-sync-check.log`）：`cargo check --offline` 与 `cargo check --locked --bin` 退出 0；`cargo test --locked app_info::tests` 2 通过（更新日志首项与 Cargo 版本一致）；`notification::` 12 通过、`prize_image::` 7 通过（1 ignored）、`tray::` 15 通过、`toast::` 5 通过、GUI `settings_image_test_notice_button_sends_detached_image_request`（--ignored）1 通过；`cargo metadata --offline` 返回本包 `0.8.0`；`git diff --check` 此前通过。Release 构建与安装目录部署见同批构建记录。
+- 未验证/剩余条件：未运行本机全量默认测试（已知两项环境 ACL 失败）与安装包/升级/卸载运行验证；其余功能（勋章测试夹具等）未单独计入本批验收。
+- 发布状态：已完成 `0.8.0` Release 本地构建（`target/version-080-release-build.log`，退出 0），按 build.cmd 步骤写入管理员/PerMonitorV2 清单并校验通过（`dist\bili-lottery-desktop.exe`，SHA-256 `D4D32D00…E0989F`），随后部署到 `D:\BiliLotteryRust\bili-lottery-desktop.exe`（文件版本 0.8.0.0，与 dist 哈希一致；上一版 0.7.1 备份为同目录 `bili-lottery-desktop.exe.old-20261220-202104`）。未提交 Git、打标签、推送或发布安装包/上传；运行中的旧进程需用户退出后重新打开即加载 0.8.0。
+
+## 2026-12-21：后台任务进度通知与应用归属图标（实现受阻，未升版）
+
+- 范围：拟为点赞（含快捷点赞）和弹幕批次增加后台/失焦时的 Windows 可更新进度条通知；修复通知顶部归属区域应用图标显示默认方框。任务进度新增功能属于 MINOR，图标兼容修复属于 PATCH，合批候选版本为 `0.9.0`，当前保留 `0.8.0`。
+- 已完成：主代理读取微软通知管理、内容、进度栏文档，独立定位共享任务状态、UI 每秒 tick、原生后台判定、托盘和 Toast 链路；代理核对 windows 0.62.2 的 NotificationData、UpdateWithTagAndGroup 和按 tag/group 删除 API。设计与接续证据见 `.shared/notification-progress-20261221/implementation.md`，此文件明确不是实现完成证明。
+- 实现阻塞：Codex 执行器多次以 product-error 结束，Claude Code 执行器以 invalid-result/exit 1 结束，均无应用实现产物；继承编排角色约束的普通代理仅完成设计，不具应用源码修改权限。未绕过角色边界，未将旧有工作区差异归为本轮实现。
+- 验证状态：本轮未修改应用源码、依赖、图标资源或版本文件，未执行 cargo check、专项测试、构建或真实 Shell 图标/进度通知验收。仅保存基线 diff、哈希与状态，未把此前版本的通知验证当成本轮证据。四维验收（功能/审美/性能/无障碍）均尚未满足。
+- 补验条件：具备实现权限的执行器恢复后完成稳定批次身份、独立有界合并通道、首次 Show 后数据绑定更新、前台/禁用/退出撤回、失败/用户关闭抑制重弹与图标身份配置；随后主代理独立检查并运行相关回归、真实 Windows 显示和交互验收。Windows App SDK 官方快速入门注明 elevated 应用限制，但本项目使用 Windows.UI.Notifications 且此前有管理员发布程序实际显示记录，不能未经针对性验证就把 SDK 限制当作本次图标根因或擅改管理员清单。
+- 发布状态：本轮没有新的 EXE、安装包、部署、提交、标签或发布；现有 `0.8.0` 产物不包含这项尚未实现的需求。
+
+### 自动接续第1轮补验：仅现有基线编译通过
+
+- 对上一检查点「未执行 cargo check」作时序补充：主代理已使用绝对路径调用 `msvc-env.cmd` 和 `D:\Rust\.cargo\bin\cargo.exe`，运行 `cargo check --locked --manifest-path D:\miniscale\Documents\bili-lottery-desktop\Cargo.toml`，退出0；原始日志 `.shared/notification-progress-20261221/baseline-cargo-check-absolute.log` 第39行记录 dev 检查完成（7.47秒），退出码另存 `baseline-check-absolute-result.txt`。
+- 命令边界：第一次相对脚本调用失败退出1，不计为编译结果；绝对脚本启动时报告 `vswhere.exe` 不可识别，但回退后 Cargo 实际成功。保留全部启动及检查证据。实际日志含5项既有未使用警告，未顺便修改应用代码。
+- 实现依赖仍未解除：本轮 Claude Code 再次 invalid-result/exit 1，无应用实现产物；没有运行中的实现代理。上述检查仅证明需求实现前基线可编译，不是最终功能验证，不能据此认定通知或归属图标已修复。
+- 再评估：仍缺应用实现、相关回归、真实 Windows 用户路径与四维验收；实际版本保持 `0.8.0`，合批候选仍为 `0.9.0`。未新增 EXE/安装包、部署、Git 提交、标签或发布。
+
+### 自动接续第2轮补验：现有通知链路27项离线测试通过
+
+- 主代理先读取相关测试，核实不发送点赞/弹幕业务请求或系统通知；Toast原生测试只验证XML和临时目录快捷方式，沿既有隔离子进程机制运行，不更改真实开始菜单注册。
+- 实际串行执行（均带绝对 `--manifest-path`）：`cargo test --locked --offline notification:: -- --test-threads=1` 12通过；`cargo test --locked --offline ui::tray:: -- --test-threads=1` 15通过（内含5项Toast测试），均0失败/0忽略，合并退出0。原始日志在 `.shared/notification-progress-20261221/round2-notification-tests.log`、`round2-tray-toast-tests.log`；退出码见 `round2-tests-result.txt`。
+- 检查边界：测试编译2项既有未使用警告，启动器vswhere诊断保留；共27项是需求实现前基线，不覆盖新增进度状态机、NotificationData更新/撤回或真实归属图标。仅生成/复用target下测试目标，不构建、部署或发布应用交付程序。
+- 再评估仍不升版：缺应用实现、最终代码相关回归和真实Windows四维验收；保持 `0.8.0`，候选 `0.9.0` 不变。
+
+### 第2轮研究返回：归属图标候选有实现先例，仍未修复
+
+- 研究交付 `.shared/notification-progress-20261221/icon-proof.md` 已由主代理完整回读：Toolkit将持久PNG的原始绝对路径写入REG_SZ IconUri；Windows App SDK存在REG_EXPAND_SZ及BMP/ICO/JPG/PNG实现分支。固定commit、blob、行号和边界均已记录；这不是「PNG唯一格式」或OS完整注册契约。
+- 主代理独立访问两个固定blob成功HTTP200，但raw URL及另行PowerShell解码抓取网络失败；没有把未成功的全文摘录算作独立复核证据。研究论证审定与真实Shell效果验收严格区分。
+- 候选已补入实现交接：保留legacy shortcut+AUMID，以稳定本地PNG绝对路径补充IconUri，成功落盘后注册，并处理路径/缓存/失败边界；尚未实施。默认不改变管理员清单、不迁移通知API、不无据加入ShowInSettings。
+- 仅补充研究文档，不触发升版；实际保持 `0.8.0`，候选 `0.9.0` 等待实现、最终回归及真实四维验收，无新增应用交付产物或发布。
+
+### 自动接续第3轮：实现依赖连续阻塞，保持版本
+
+- 主代理重新核对Goal、Timeline、代理/作业状态及9项源码/配置/图标哈希，均无新应用实现交付；没有运行中的实现执行者。原始哈希复核见 `.shared/notification-progress-20261221/round3-source-recheck.txt`。
+- 同一阻塞已持续三轮：独立实现后端product-error/invalid-result后未恢复，编排/验收代理不能越权代写应用。已保存设计、图标研究、现有基线check及27项离线回归证据，不进行重复无效派发或把旧验证算作新功能验收。
+- 结论：本需求未完成，实际保持 `0.8.0`；候选 `0.9.0` 待可用实现执行器完成代码、最终相关回归及真实Windows四维验收后重新评估。无应用发布构建、部署、Git提交、标签或发布。
+
+### 自动接续第4轮：极小只读后端探测仍失败
+
+- 运行时重新激活目标后，仅派发一次Codex只读探测 `notify-backend-probe-r4`，范围为当前目录、Cargo版本和交接文档读取；执行器仍在turn阶段product-error，无正常读取报告或closing message，因此未继续派发完整实现。
+- 探测期间9项应用基线哈希仍一致；另有外部并发文档改动，未触碰或计入本需求。实现依赖未解除，候选 `0.9.0` 不具升版条件，实际保持 `0.8.0`；未新增本需求应用交付物、部署或发布。
+
+### 自动接续第6轮：禁止Codex，Claude Code狭窄实现仍失败
+
+- 用户明确要求不使用Codex，本轮仅派发Claude Code归属图标子任务 `notify-icon-claude-r6`，未派发共享Toast文件的进度任务；Claude Code在query-run阶段invalid-result/exit 1，无报告或日志产物。
+- 9项应用基线哈希独立复核未变，未有本需求实现。工作区另外出现packaging/package.ps1和src/policy.rs并发改动，不属于本次派发、未触碰且不纳入验收；此前check/27项测试是其发生前的基线证据，不声称当前整个工作区通过验证。
+- 持续缺少可用非Codex实现执行器、最终相关回归和真实Windows四维验收；实际仍 `0.8.0`，候选 `0.9.0` 不变，无本需求应用构建/部署/发布。
+
+## 2026-12-21：/logi 五项修复（验证阻塞，保持版本）
+
+- 范围：实施 `/logi` 报告中的五项兼容性修复：红包 `need_follow` 异常值保守拒绝（COR-96CE9）；发布 workflow 的 action SHA/权限/产物交接加固（SEC-D1C76）；同步历史按业务 key 的索引与旧库迁移（PRF-80772）；本地与同步导入共用跟进备注校验（MNT-FB59F）；打包脚本与发布 workflow 共用 `cargo metadata --locked` 版本解析器（MNT-2E36B）。不构建安装包、不签名、不发布。
+- 当前版本：实时 [Cargo.toml](../Cargo.toml) 为 `0.8.0`；该文件、[Cargo.lock](../Cargo.lock)、[CHANGELOG.md](../CHANGELOG.md) 和 README 在本交付前已存在 dirty 修改，未被本修复会话覆盖。候选版本为 `0.8.1`（兼容性修复），但未升版。
+- 已完成的静态/脚本证据：目标文件 `git diff --check` 通过；PowerShell parser 对 `packaging/package.ps1` 与 `scripts/get-cargo-package-version.ps1` 通过；resolver 与 `package.ps1 -VersionOnly` 均返回 `0.8.0`；`cargo metadata --locked --offline --no-deps --format-version 1` 退出 0。官方 GitHub API 已核验 workflow 中五个 pinned action 的完整 SHA 与签名状态；未运行 GitHub Actions，`actionlint` 未安装。
+- 测试限制：最终 `cargo test --locked` 实际退出 101，在 `vswhom-sys v0.1.3` build script 阶段找不到 `cl.exe`（`VCINSTALLDIR=None`、`VCToolsVersion=None`），没有进入项目测试用例。`rustfmt --check` 也未通过，但输出包含工作区既有未格式化区域；为避免覆盖用户 dirty 变更，未进行全仓格式化。不能以源码审阅或隔离 SQL 测试替代编译/回归验证。
+- 版本判断：未满足版本规则的编译通过、相关回归和风险闭合条件，保留 `0.8.0`，不写入 `0.8.1` 标题、不同步锁文件版本。待 MSVC 可用后，在最终代码上重跑 `cargo check --locked`、相关 COR/数据库回归与 `cargo test`；通过后由集成者重新评估并按规则一次性升 PATCH。
+- 发布状态：仅源码/脚本修复，未构建或发布 EXE、安装包，未创建提交、标签或上传 Release。既有 dirty 修改和本次新增修复必须由后续集成者按文件范围分别审阅。
+
+### 主编最终独立复核与测试口径
+
+- 独立审阅最终工作树：红包显式 `need_follow` 仅接受 bool、0/1、`"0"`/`"1"`，异常在引擎调用参与接口之前被拒绝；同步表按 key 索引与旧表幂等补齐、共享 Unicode 标量备注校验、固定完整 Action SHA/拆分只读构建与发布权限/制品校验、Cargo metadata 单一版本解析均已落盘。发布三文件最终 SHA-256 与冻结记录一致，`package.ps1` 保留 UTF-8 BOM；未发现阻断性静态缺陷。
+- 主编实际命令：`git diff --check` 退出 0；`cargo metadata --locked --offline --no-deps --format-version 1` 退出 0、返回本包 `0.8.0`。
+- 主编实际运行 `cargo test --locked --offline --bin bili-lottery-desktop policy::tests -- --nocapture --test-threads=1` 与 `cargo check --locked --offline`：均为 **failed，退出码 1**，解阻塞点为 `vswhom-sys v0.1.3` build script 找不到 `cl.exe`（`VCINSTALLDIR=None`、`VCToolsVersion=None`），没有进入项目测试或编译检查。此退出码按本次实测记录；前条历史命令的退出码不作为本次证据，二者均不代表测试用例失败或通过。
+- 未验证边界：受控 GitHub Actions 权限/发布流程、真实 Windows runner 下的 PowerShell 与 `package.cmd` 兼容路径、真实用户数据库/磁盘 WAL 代表性性能、安装包/签名/发布均未运行；结构级与脚本检查不能替代这些验证。
+- 版本结论不变：保持 `0.8.0`，候选兼容修复 `0.8.1`；待可用的 MSVC 环境完成最终编译和相关回归后再按 `VERSIONING.md` 重新评估。未构建安装包、未签名、未提交、未打标签或发布。
+- 主编补做的独立隔离 SQLite 结构验证：使用最终索引列序，在内存库每表放 6,000 行并只删除一个目标 key；无索引时两条 DELETE 的计划均为 `SCAN`，建最终索引后为 `SEARCH ... USING COVERING INDEX sync_variants_by_key (key=?)` 和 `SEARCH ... USING COVERING INDEX sync_conflicts_by_key (key=?)`，两表各余 5,999 行，目标 key 两表余 0 行。原始临时输出在 `C:\Users\minis\AppData\Local\Temp\bili-logi-sqlite-verify.txt`。该证据仅证明最终索引定义的计划与目标删除隔离，不覆盖 Rust `maintenance` 事务、`prune_orphan_choices` 决策因果、真实用户库、20,000 行/上限规模、WAL 或 GUI 性能。
+
+## 2026-12-21：弹幕任务执行列表遗漏（验证部分通过，保持版本）
+
+- 范围：勋章墙任务弹幕预览固定从全部已勾选主播生成候选，不再受当前分类、搜索词或查询/点赞的范围开关限制；保留真实可见索引用于仅标注真正筛选外的主播。移除此前对 UID `1703797642` 的硬编码排除，仍排除已完成、未查询/跨日、无弹幕任务、直播中及未知状态主播。用户说明截图时该 UID 为未开播、已勾选、未完成状态，之后已手动完成。更新 `docs/guides/medals.md`、候选回归和真实弹窗测试预期。
+- 分类：用户可见行为修复，候选版本为 `0.8.1`（PATCH）；因最终用户路径回归未完整通过，当前保持 `0.8.0`，未修改 Cargo、锁文件、CHANGELOG 或 README 版本示例。
+- 已通过：`cargo test --locked medal_selection::tests -- --test-threads=1` 退出 0，13 项通过，覆盖全部已勾选、筛选无结果、仅标注真实筛选外项、未完成/状态过滤以及 UID `1703797642` 作为正常候选且可被本次勾选。
+- 失败历史：第一次 `medal_selection::tests::danmaku_preview` 因新断言错误把计划内 UID 10 排除而失败，修正断言后 4 项通过；第一次隐藏弹窗 GUI 回归在勾选后计数断言失败（原预期 6 未随候选从 7 增至 8 改为 7），失败进程退出 `0xc0000409`。修正计数后重跑：
+  `cargo test --locked hidden_danmaku_candidates_select_scroll_and_cancel -- --ignored --nocapture --test-threads=1` 因“实绘后应有无障碍树”断言失败（进程退出 `0xc0000409`），直接重跑已编译测试程序同样失败。未将 GUI 回归记为通过。
+- 环境阻塞：共享工作区一度因 `src/database_claims.rs::validate_note` 可见性与 `src/tray.rs` 测试夹具缺少 `task_mailbox` 无法编译测试，为解阻塞做了最小修正；日志显示 `vswhere.exe` 不可识别但 MSVC 回退成功；磁盘曾满导致链接 PDB 失败，清理 `target/debug/incremental` 中 24 小时前旧缓存后编译与普通回归完成。以上共享工作区问题和清理不代表本次功能验收。
+- 未验证与剩余条件：真实隐藏 GPUI 弹窗的浅深主题、960×640 字号 18 绘制、点击、滚动、零选择禁用和取消路径在本次最终代码上未通过；未运行完整测试套件、Release/安装包构建或真实账号弹幕发送。待图形环境恢复无障碍树后重跑 ignored GUI 用例，确认最终代码后由集成者统一重评并决定是否将本批升至 `0.8.1`。
+- 发布状态：仅源码与文档补丁，未构建或发布新 EXE、安装包，未提交 Git、创建标签或上传。
+
+## 2026-12-21：后台任务进度通知与通知归属图标（实现与离线回归完成，实机验收受阻，保持版本）
+
+- 范围：新增点赞/自动快捷点赞/任务弹幕的显式批次状态与后台可更新进度通知，包含独立有界 latest-only 邮箱、轻量共享状态读取、稳定 tag/group 与 `NotificationData` 更新、前台/禁用/退出按任务撤回、任务通知点击返回勋章页，以及前台已结束批次不补发；通知归属应用图标增加从既有 `app.ico` 提取的稳定本地 PNG 与 `IconUri` 候选配置。改动集中在 `src/notification.rs`、`src/medal.rs`、`src/medal_panel.rs`、`src/tray.rs`、`src/toast.rs`、`src/ui.rs`、`src/ui_view.rs`、`src/ui_inbox.rs`，并新增 `notification-icon.png`。为共享工作区可编译，对并发改动 `src/database_sync.rs:31` 做了 `Claim::validate_note` 限定的最小编译修复。保留工作区原有与其他会话的未提交修改。
+- 分类：用户可用进度通知属于 MINOR，归属图标修复属于 PATCH，合批候选为 `0.9.0`；因真实 Windows 用户路径、视觉和无障碍验收未完成，**当前保持 `0.8.0`**，未修改 Cargo、锁文件、CHANGELOG 或 README 版本示例。
+- 最终编译与离线回归：`cargo check --locked` 退出 0，日志 `.shared/notification-progress-20261221/final-cargo-check.log`，有 5 项既有未使用警告。测试二进制构建退出 0，日志 `final-test-build.log`。以最终测试二进制执行聚焦回归退出 0，日志 `final-focused-tests3.log`：`notification::tests` 12 项、`ui::tray::` 21 项（另 1 项原生冒烟 ignored）、`ui::tests::` 20 项、`medal::tests::task_progress` 3 项、`medal::tests::readonly_batch` 1 项，共 57 项通过；测试使用离线内存队列、Mock 状态、COM 隔离 XML 和临时文件，不发送真实业务请求或真实系统通知。曾尝试全量串行回归，因无关大数据量数据库测试耗时过长而停止，停止前已运行部分不计入全量通过。并发会话报告其其他范围有失败项，本次未覆盖、未归因于本需求。
+- 实机阻塞：尝试运行受 `#[ignore]` 门控的原生进度 Toast 冒烟，但 DSH 启动的测试子进程写入开始菜单快捷方式返回 `os error 5 / 拒绝访问`，未显示任何真实 Toast；日志 `native-smoke.log`、`native-smoke2.log`。开始菜单快捷方式已临时移开后恢复，恢复文件 SHA-256 与测试前备份一致（`906C35A1…`）；`IconUri` 注册值仍为空，未留下测试通知或测试图标副作用。改用桌面启动工具的尝试被用户拒绝，未绕过。当前无本次实现的真实 Windows 横幅、通知中心、归属图标或进度条截图；一次桌面截图为空白，不作为视觉证据。
+- 未验证与升版缺口：真实 Windows 11 归属图标是否从默认方框变为应用图标；横幅及通知中心的进度数值、暂停/失败文字、更新原位与撤回；任务通知点击后可恢复窗口并进入勋章页；真实前台/失焦/隐藏/最小化切换、系统通知关闭、用户关闭后不重弹；浅色/深色/高对比/缩放和 Narrator 可读性；长时间运行性能与完整应用可执行程序路径均未验证。写值成功或离线 XML 测试不能替代这些证据。待非受限的本机运行环境恢复后，按 `implementation.md`/`icon-proof.md` 原验收清单补齐；通过后由集成者一次性评估升版并同步版本文件。
+- 发布状态：仅源码、图标资源和离线验证，未构建或发布新 EXE、安装包，未提交 Git、打标签或发布。
+
+### 自动接续第1轮：继续隔离真实 Toast 验证，WinRT 身份仍被运行环境阻断
+
+- 为区分文件沙箱与通知平台问题，给 `src/toast.rs` 的 ignored 手动测试新增 `manual_prepare_native_smoke_shortcut`：只在共享目录生成指向当前测试可执行文件的 AUMID 快捷方式；另调整 `manual_native_task_progress_smoke`，预置 COM/notifier 以跳过测试内写快捷方式和注册表。生产路径未改。最终 `cargo check --locked` 仍退出 0（`final-cargo-check2.log`）；Toast 8 项测试通过、2 项手动原生测试 ignored；两条前台终态/撤回测试通过（`final-focused-tests4.log`）。
+- 独立操作：PowerShell 临时将开始菜单快捷方式替换为测试 exe 的 AUMID 快捷方式，预置 `LOCALAPPDATA` 下的本地 PNG 并以 `REG_SZ` 写入 `IconUri`；`Get-StartApps` 可见 `BiliLotteryRust.Desktop`。测试子进程仍调用 `CreateToastNotifierWithId` 时立即返回 `0x80073D54 该进程没有程序包标识符`，未进入 Preparing 阶段，无真实 Toast/截图。证据：`native-smoke4.log`、`native-smoke5.log`、`native-smoke6.log`、`native-prepare` 产物。
+- 已恢复原快捷方式（目标 `D:\BiliLotteryRust\bili-lottery-desktop.exe`，SHA-256 `906C35A18771D9052CE9968623DED0C0C1D497935ED3661523D8EF8F3DC5034E`），删除测试 `IconUri` 与 `LOCALAPPDATA` 图标，注册表恢复为仅 `DisplayName`。该轮未获得视觉/无障碍/点击证据，版本仍为 `0.8.0`；待可在不受限桌面上下文运行最终程序的验证环境继续。
+
+### 自动接续第2轮：补齐进度通知静默语义，实机验证继续受限
+
+- 审查发现普通 Toast 遵循 `notification_sound` 而任务进度 Toast 的 `task_document()` 未写 `<audio>`，首次后台展示会触发系统默认提示音，即使设置关闭了提示音；进度属于非紧急状态，现已在 `task_document()` 明确加入 `<audio silent="true"/>`，并在原生 XML 测试中断言。该修改只影响进度通知首次 `Show`，不改变普通提醒、声音设置或更新语义。
+- 最终 `cargo check --locked` 退出 0，5 项既有警告（`final-cargo-check3.log`）；重建测试二进制成功；最终聚焦回归 `final-focused-tests5.log`：Toast 8 项通过、2 项手动原生 ignored，UI 20 项通过，任务进度 3 项通过，只读批次清理 1 项通过。未重试被拒绝的桌面启动工具，也未再尝试会写开始菜单或 WinRT 身份注册的原生冒烟。
+- 实机视觉、点击导航、浅深/高对比/缩放/Narrator 仍未验证，版本保持 `0.8.0`，候选 `0.9.0` 待不受限桌面上下文验证后再评估。

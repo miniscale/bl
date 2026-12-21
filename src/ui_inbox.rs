@@ -12,6 +12,7 @@ pub(super) fn notice_action_label(target: crate::notification::Target) -> &'stat
         Target::Log(_) => "定位对应日志",
         Target::Settings => "打开通知设置",
         Target::Account => "打开账号与数据",
+        Target::Medals => "查看勋章任务",
     }
 }
 

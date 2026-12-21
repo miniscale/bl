@@ -27,7 +27,10 @@ pub(crate) struct ClaimRow { pub key: Key, pub stage: i64, pub note: String }
 impl ClaimRow {
     fn validate(&self) -> Result<()> {
         self.key.validate_claim()?;
-        ensure!((0..=3).contains(&self.stage) && self.note.chars().count() <= 200 && !self.note.chars().any(|c| c.is_control() || matches!(c, '\u{2028}'|'\u{2029}')), "同步跟进阶段或备注无效"); Ok(())
+        ensure!((0..=3).contains(&self.stage), "同步跟进阶段或备注无效");
+        super::claims::Claim::validate_note(&self.note)
+            .map_err(|_| anyhow::anyhow!("同步跟进阶段或备注无效"))?;
+        Ok(())
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -71,11 +74,26 @@ impl Data {
     }
 }
 const SYNC_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sync_variants(domain TEXT NOT NULL,key TEXT NOT NULL,hash TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(domain,key,hash)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS sync_variants_by_key ON sync_variants(key,domain,hash);
 CREATE TABLE IF NOT EXISTS sync_choices(id TEXT NOT NULL,chosen TEXT NOT NULL,event TEXT PRIMARY KEY,supersedes TEXT NOT NULL) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS sync_choices_id ON sync_choices(id);
-CREATE TABLE IF NOT EXISTS sync_conflicts(id TEXT PRIMARY KEY,domain TEXT NOT NULL,key TEXT NOT NULL,left_hash TEXT NOT NULL,left_payload TEXT NOT NULL,right_hash TEXT NOT NULL,right_payload TEXT NOT NULL,resolved INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;";
+CREATE TABLE IF NOT EXISTS sync_conflicts(id TEXT PRIMARY KEY,domain TEXT NOT NULL,key TEXT NOT NULL,left_hash TEXT NOT NULL,left_payload TEXT NOT NULL,right_hash TEXT NOT NULL,right_payload TEXT NOT NULL,resolved INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS sync_conflicts_by_key ON sync_conflicts(key,domain);";
 pub(super) fn table(db: &Connection, name: &str) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)", [name], |r| r.get(0))?)
+}
+
+/// Add only the key lookup indexes to an existing sync schema.  Unlike
+/// `SYNC_SCHEMA`, this does not create optional sync tables while opening a
+/// database; it is safe to call from retention maintenance on an older v1 DB.
+pub(super) fn ensure_key_indexes(db: &Connection) -> Result<()> {
+    if table(db, "sync_variants")? {
+        db.execute_batch("CREATE INDEX IF NOT EXISTS sync_variants_by_key ON sync_variants(key,domain,hash);")?;
+    }
+    if table(db, "sync_conflicts")? {
+        db.execute_batch("CREATE INDEX IF NOT EXISTS sync_conflicts_by_key ON sync_conflicts(key,domain);")?;
+    }
+    Ok(())
 }
 
 /// Recover decisions written by older versions before `sync_conflicts` became

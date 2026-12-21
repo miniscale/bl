@@ -219,6 +219,7 @@ fn prepare_existing(db:&mut Connection)->Result<()> {
     ensure_follow_tables(db)?;
     ensure_history_suppressions(db)?;
     ensure_stream_times(db)?;
+    sync::ensure_key_indexes(db)?;
     Ok(())
 }
 /// 打开已有主库并完成校验、写入参数及检索/关注表准备；绝不创建新库或初始化标记。
@@ -518,6 +519,11 @@ pub fn working_set(db:&Connection,time:u64)->Result<(Vec<Record>,usize)>{
 /// 仅清理更新时间和已知开奖时间都早于边界的指定状态，保留中奖、待确认及开奖时间未知的记录。
 pub fn maintenance(db:&mut Connection,history_days:u64,log_days:u64,time:u64)->Result<usize> {
     if history_days==0 && log_days==0 {return Ok(0);}
+    // Older databases may already contain sync tables but not the key indexes.
+    // Upgrade those indexes on the maintenance path itself, before acquiring
+    // the delete transaction, so retention does not regress to repeated scans
+    // when no sync import/edit has happened since the upgrade.
+    if history_days>0 { sync::ensure_key_indexes(db)?; }
     let tx=db.transaction()?;
     let cutoff_for=|days:u64|timestamp(time.saturating_sub(days.saturating_mul(86400)));
     if log_days>0 {
@@ -2088,6 +2094,73 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn maintenance_key_indexes_delete_only_pruned_history_and_preserve_live_decisions() -> Result<()> {
+        let dir=Sandbox::new();
+        drop(open(&dir.0)?);
+        let target=row(1,"ended");
+        let survivor=row(2,"win");
+        let mut target_variant=target.clone();target_variant.title="target variant".into();
+        let mut survivor_variant=survivor.clone();survivor_variant.title="survivor variant".into();
+        let target_key=sync::Key::of(&target);
+        let survivor_key=sync::Key::of(&survivor);
+        let data=sync::Data{
+            records:vec![target.clone(),target_variant,survivor.clone(),survivor_variant],
+            claims:vec![
+                sync::ClaimRow{key:target_key.clone(),stage:1,note:"target old".into()},
+                sync::ClaimRow{key:target_key.clone(),stage:2,note:"target new".into()},
+                sync::ClaimRow{key:survivor_key.clone(),stage:1,note:"survivor old".into()},
+                sync::ClaimRow{key:survivor_key.clone(),stage:2,note:"survivor new".into()},
+            ],
+            ..Default::default()
+        };
+        sync::apply_components(&dir.0,Some(&data),None)?;
+        let mut db=open_existing(&dir.0)?;
+        let target_json=serde_json::to_string(&target_key)?;
+        let survivor_json=serde_json::to_string(&survivor_key)?;
+        let variant_plan:String=db.query_row("EXPLAIN QUERY PLAN DELETE FROM sync_variants WHERE key=?",[&target_json],|r|r.get(3))?;
+        let conflict_plan:String=db.query_row("EXPLAIN QUERY PLAN DELETE FROM sync_conflicts WHERE key=?",[&target_json],|r|r.get(3))?;
+        assert!(variant_plan.contains("sync_variants_by_key"),"variant cleanup plan: {variant_plan}");
+        assert!(conflict_plan.contains("sync_conflicts_by_key"),"conflict cleanup plan: {conflict_plan}");
+
+        // Give each synthetic conflict a canonically valid decision so maintenance can prove
+        // that target decisions become orphaned while the survivor mappings remain usable.
+        for key in [&target_json,&survivor_json] {
+            let ids:Vec<(String,String)>={
+                let mut stmt=db.prepare("SELECT id,left_hash FROM sync_conflicts WHERE key=? ORDER BY id")?;
+                let rows=stmt.query_map([key],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            assert!(!ids.is_empty(),"expected synthetic conflicts for {key}");
+            for (id,chosen) in ids {
+                let supersedes:Vec<String>=Vec::new();
+                let event=crate::backup_bundle::hash(&crate::backup_bundle::canonical(&(&id,&chosen,&supersedes))?)?;
+                db.execute("INSERT INTO sync_choices(id,chosen,event,supersedes) VALUES(?,?,?,?)",
+                    params![id,chosen,event,serde_json::to_string(&supersedes)?])?;
+            }
+        }
+        let survivor_variants:i64=db.query_row("SELECT count(*) FROM sync_variants WHERE key=?",[&survivor_json],|r|r.get(0))?;
+        let survivor_conflicts:i64=db.query_row("SELECT count(*) FROM sync_conflicts WHERE key=?",[&survivor_json],|r|r.get(0))?;
+        assert!(survivor_variants>0 && survivor_conflicts>0);
+        assert_eq!(maintenance(&mut db,1,0,2*86400)?,1);
+        assert!(lookup(&db,target.uid,target.room,&target.kind,target.id)?.is_none());
+        assert!(lookup(&db,survivor.uid,survivor.room,&survivor.kind,survivor.id)?.is_some());
+        assert_eq!(db.query_row("SELECT count(*) FROM lottery_claims WHERE uid=? AND room=? AND kind=? AND lot=?",
+            params![target.uid.to_string(),target.room.to_string(),target.kind,target.id.to_string()],|r|r.get::<_,i64>(0))?,0);
+        assert_eq!(db.query_row("SELECT count(*) FROM lottery_claims WHERE uid=? AND room=? AND kind=? AND lot=?",
+            params![survivor.uid.to_string(),survivor.room.to_string(),survivor.kind,survivor.id.to_string()],|r|r.get::<_,i64>(0))?,1);
+        assert_eq!(db.query_row("SELECT count(*) FROM sync_variants WHERE key=?",[&target_json],|r|r.get::<_,i64>(0))?,0);
+        assert_eq!(db.query_row("SELECT count(*) FROM sync_conflicts WHERE key=?",[&target_json],|r|r.get::<_,i64>(0))?,0);
+        assert_eq!(db.query_row("SELECT count(*) FROM sync_choices c JOIN sync_conflicts f ON f.id=c.id WHERE f.key=?",
+            [&survivor_json],|r|r.get::<_,i64>(0))?,survivor_conflicts,
+            "survivor conflict-to-decision mappings must remain intact");
+        assert_eq!(db.query_row("SELECT count(*) FROM sync_choices c WHERE NOT EXISTS(SELECT 1 FROM sync_conflicts f WHERE f.id=c.id)",[],|r|r.get::<_,i64>(0))?,0,
+            "choices for the pruned key must not be orphaned");
+        assert_eq!(db.query_row("SELECT count(*) FROM sync_variants WHERE key=?",[&survivor_json],|r|r.get::<_,i64>(0))?,survivor_variants);
+        assert_eq!(db.query_row("SELECT count(*) FROM sync_conflicts WHERE key=?",[&survivor_json],|r|r.get::<_,i64>(0))?,survivor_conflicts);
+        Ok(())
+    }
+
     #[test]
     fn saved_hosts_batch_preserves_order_duplicates_and_filters_bad_rows() -> Result<()> {
         let dir = Sandbox::new();

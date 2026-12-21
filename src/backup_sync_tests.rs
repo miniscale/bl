@@ -214,9 +214,51 @@ fn backup_sync_local_claim_edit_uses_target_key_indexes_and_export_remains_stric
     let db=crate::database::open_existing(&dir.0).unwrap();
     let key_plan:String=db.query_row("EXPLAIN QUERY PLAN SELECT hash,payload FROM sync_variants WHERE domain='claim' AND key=? ORDER BY hash",[serde_json::to_string(&Key::of(&target)).unwrap()],|r|r.get(3)).unwrap();
     let choice_plan:String=db.query_row("EXPLAIN QUERY PLAN SELECT id,chosen,event,supersedes FROM sync_choices WHERE id=? ORDER BY event",["0".repeat(64)],|r|r.get(3)).unwrap();
-    assert!(key_plan.contains("PRIMARY KEY"),"variant query plan: {key_plan}");
+    assert!(key_plan.contains("PRIMARY KEY") || key_plan.contains("sync_variants_by_key"),"variant query plan: {key_plan}");
     assert!(choice_plan.contains("sync_choices_id"),"choice query plan: {choice_plan}");
     assert!(export(&db).is_err(),"全局导出仍须拒绝其他键的坏历史");
+}
+
+#[test]
+fn backup_sync_key_indexes_migrate_old_schema_and_keep_large_retention_semantics() {
+    // 6000 个过期键加一个新键：在磁盘临时 SQLite 上验证索引迁移、删除计划和保留语义，
+    // 不把内存基准或单纯的 SQL 字符串检查当作端到端证据。
+    let dir=setup();
+    let mut records:(Vec<_>)=(1..=6000).map(|id|row(7,id,"ended")).collect();
+    let mut current=row(7,6001,"ended");current.updated=100_000;current.end=100_001;records.push(current.clone());
+    apply(&dir.0,&Data{records,..Default::default()}).unwrap();
+
+    // 模拟没有新索引的既有同步表；维护入口本身必须无损补齐索引。
+    let mut db=crate::database::open_existing(&dir.0).unwrap();
+    db.execute_batch("DROP INDEX sync_variants_by_key; DROP INDEX sync_conflicts_by_key;").unwrap();
+    assert_eq!(crate::database::maintenance(&mut db,1,0,100_000).unwrap(),6000);
+    for (table,index) in [("sync_variants","sync_variants_by_key"),("sync_conflicts","sync_conflicts_by_key")] {
+        let present:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?)",[index],|r|r.get(0)).unwrap();
+        assert!(present,"{table} must gain {index} during the idempotent schema upgrade");
+    }
+    let stale_key=serde_json::to_string(&Key::of(&row(7,1,"ended"))).unwrap();
+    let variant_plan:String=db.query_row("EXPLAIN QUERY PLAN DELETE FROM sync_variants WHERE key=?",[&stale_key],|r|r.get(3)).unwrap();
+    let conflict_plan:String=db.query_row("EXPLAIN QUERY PLAN DELETE FROM sync_conflicts WHERE key=?",[&stale_key],|r|r.get(3)).unwrap();
+    assert!(variant_plan.contains("sync_variants_by_key"),"variant delete plan: {variant_plan}");
+    assert!(conflict_plan.contains("sync_conflicts_by_key"),"conflict delete plan: {conflict_plan}");
+    assert_eq!(crate::database::lookup(&db,7,42,"red",6001).unwrap().map(|r|r.id),Some(6001));
+    assert_eq!(db.query_row("SELECT count(*) FROM sync_variants",[],|r|r.get::<_,usize>(0)).unwrap(),1);
+    assert_eq!(db.query_row("SELECT count(*) FROM sync_conflicts",[],|r|r.get::<_,usize>(0)).unwrap(),0);
+}
+
+#[test]
+fn backup_sync_claim_note_boundaries_match_local_claim_validation() {
+    let record=row(7,1,"win");
+    let key=Key::of(&record);
+    for note in ["a".repeat(199), "a".repeat(200), "🧪".repeat(200)] {
+        let data=Data{records:vec![record.clone()],claims:vec![ClaimRow{key:key.clone(),stage:2,note}],..Default::default()};
+        assert!(data.validate().is_ok());
+    }
+    for note in ["a".repeat(201),"a\0b".into(),"a\u{001f}b".into(),"a\u{2028}b".into(),"a\u{2029}b".into()] {
+        let data=Data{records:vec![record.clone()],claims:vec![ClaimRow{key:key.clone(),stage:2,note}],..Default::default()};
+        let error=data.validate().unwrap_err();
+        assert_eq!(format!("{error:#}"),"同步跟进阶段或备注无效");
+    }
 }
 
 #[test]

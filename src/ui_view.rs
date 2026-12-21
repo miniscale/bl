@@ -553,6 +553,7 @@ impl LotteryApp {
                 self.settings_scroll.set_offset(point(px(0.), px(0.)));
                 self.navigate(Page::Settings, window, cx);
             }
+            Target::Medals => self.navigate(Page::Medals, window, cx),
             Target::Log(id) => self.locate_notice_log(id, window, cx),
             Target::Record(key) => {
                 // 通知可能比内存中的活动记录保留得更久。按点击时的状态选页，快照里找不到就引导到全部记录。
@@ -2299,14 +2300,26 @@ impl LotteryApp {
             .when(!searching && self.setting_group == "界面", |d| d.child(self.display_presets(p, cx)).child(self.window_presets(p, cx)))
             .children(setting_cards)
             .when(!searching && self.setting_group == "系统通知", |div| {
-                div.child(
-                    Button::new("test-notice")
-                        .icon(IconName::Bell)
-                        .label("发送测试通知")
-                        .tooltip("测试使用已保存的声音和时长，显示受勿扰模式影响。点击通知返回这里。")
-                        .disabled(self.preview || self.exiting)
-                        .on_click(cx.listener(|ui, _, _, cx| ui.test_notice(cx))),
-                )
+                let buttons = row().flex_wrap().gap_2()
+                    .child(
+                        Button::new("test-notice")
+                            .icon(IconName::Bell)
+                            .label("发送测试通知")
+                            .tooltip("测试使用已保存的声音和时长，显示受勿扰模式影响。点击通知返回这里。")
+                            .disabled(self.preview || self.exiting)
+                            .on_click(cx.listener(|ui, _, _, cx| ui.test_notice(cx))),
+                    )
+                    .child(
+                        Button::new("test-notice-image")
+                            .icon(IconName::Image)
+                            .label("发送图片测试通知")
+                            .tooltip("用本地生成的示例图片测试带图通知，点击通知返回这里。")
+                            .disabled(self.preview || self.exiting)
+                            .on_click(cx.listener(|ui, _, _, cx| ui.test_notice_image(cx))),
+                    );
+                #[cfg(test)]
+                let buttons = buttons.on_children_prepainted(|items, _, _| render_tests::NOTICE_BUTTONS.set(items));
+                div.child(buttons)
             })
     }
 
@@ -3055,6 +3068,7 @@ mod notice_navigation_tests {
             (Target::Log(9), "定位对应日志"),
             (Target::Settings, "打开通知设置"),
             (Target::Account, "打开账号与数据"),
+            (Target::Medals, "查看勋章任务"),
         ] {
             assert_eq!(super::inbox::notice_action_label(target), label);
             assert_eq!(feedback_action(Some(target)), label);
