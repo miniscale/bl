@@ -281,7 +281,8 @@ pub fn validate_fields(root:&serde_json::Value)->Result<()> {
         assert!(validate_import(r#"{"include_keywords":5}"#).is_err());
         assert!(validate_import(r#"{"result_check_seconds":9}"#).is_err());
         assert!(validate_import(r#"{"result_check_enabled":0}"#).is_err());
-        assert!(validate_import(r#"{"request_gap_ms":1499}"#).is_err());
+        assert!(validate_import(r#"{"request_gap_ms":99}"#).is_err());
+        assert!(validate_import(r#"{"request_gap_ms":100}"#).is_ok());
         assert!(validate_import(r#"{"request_gap_ms":10001}"#).is_err());
         assert!(validate_import(r#"{"request_gap_ms":"1500"}"#).is_err());
         assert!(validate_import(r#"{"history_display_limit":19}"#).is_err());
@@ -325,12 +326,12 @@ pub fn validate_fields(root:&serde_json::Value)->Result<()> {
     fn medal_request_gap_is_independent_and_backwards_compatible() {
         let mut config = crate::store::import(r#"{"rooms":[],"request_gap_ms":3800}"#).unwrap();
         assert_eq!(config.medal_request_gap_ms, 1500);
-        for gap in [500, 999, 1000, 1499, 1500, 4100, 10000] {
+        for gap in [100, 500, 999, 1000, 1499, 1500, 4100, 10000] {
             set(&mut config, "medal_request_gap_ms", &gap.to_string()).unwrap();
             let saved = crate::store::import(&serde_json::to_string(&config).unwrap()).unwrap();
             assert_eq!((saved.medal_request_gap_ms, saved.request_gap_ms, saved.medal_like_gap_ms), (gap, 3800, 5000));
         }
-        for gap in [499, 10001] {
+        for gap in [99, 10001] {
             assert!(set(&mut config, "medal_request_gap_ms", &gap.to_string()).is_err());
             assert!(validate_import(&serde_json::json!({"medal_request_gap_ms":gap}).to_string()).is_err());
         }
@@ -339,12 +340,12 @@ pub fn validate_fields(root:&serde_json::Value)->Result<()> {
     fn medal_like_gap_is_independent_and_roundtrips() {
         let mut config = crate::store::import(r#"{"rooms":[],"request_gap_ms":3000}"#).unwrap();
         assert_eq!(config.medal_like_gap_ms, 5000);
-        for gap in [1500, 60000, 60001, u64::MAX] {
+        for gap in [100, 1500, 60000, 60001, u64::MAX] {
             set(&mut config, "medal_like_gap_ms", &gap.to_string()).unwrap();
             let saved = crate::store::import(&serde_json::to_string(&config).unwrap()).unwrap();
             assert_eq!((saved.medal_like_gap_ms, saved.request_gap_ms), (gap, 3000));
         }
-        for gap in [0, 1499] {
+        for gap in [99, 0] {
             assert!(set(&mut config, "medal_like_gap_ms", &gap.to_string()).is_err());
             assert!(validate_import(&serde_json::json!({"medal_like_gap_ms":gap}).to_string()).is_err());
         }
@@ -550,12 +551,20 @@ pub fn validate_fields(root:&serde_json::Value)->Result<()> {
         set(&mut c,"request_gap_ms","10000").unwrap();assert_eq!(c.request_gap_ms,10000);assert_eq!(get(&c,"request_gap_ms").unwrap(),"10000");
         set(&mut c,"history_display_limit","20").unwrap();assert_eq!(c.history_display_limit,20);assert_eq!(get(&c,"history_display_limit").unwrap(),"20");
         set(&mut c,"close_to_tray","false").unwrap();assert!(!c.close_to_tray);assert_eq!(get(&c,"close_to_tray").unwrap(),"false");
-        assert!(set(&mut c,"request_gap_ms","1499").is_err());assert!(set(&mut c,"request_gap_ms","10001").is_err());assert_eq!(c.request_gap_ms,10000);
+        set(&mut c,"request_gap_ms","100").unwrap();assert_eq!(c.request_gap_ms,100);
+        assert!(set(&mut c,"request_gap_ms","99").is_err());assert!(set(&mut c,"request_gap_ms","10001").is_err());assert_eq!(c.request_gap_ms,100);
         assert!(set(&mut c,"history_display_limit","19").is_err());assert!(set(&mut c,"history_display_limit","1001").is_err());assert_eq!(c.history_display_limit,20);
         set(&mut c,"log_auto_scroll","false").unwrap();assert!(!c.log_auto_scroll);assert_eq!(get(&c,"log_auto_scroll").unwrap(),"false");
         set(&mut c,"ui_refresh_seconds","10").unwrap();assert_eq!(c.ui_refresh_seconds,10);assert_eq!(get(&c,"ui_refresh_seconds").unwrap(),"10");
         assert!(set(&mut c,"ui_refresh_seconds","0").is_err());set(&mut c,"ui_refresh_seconds","11").unwrap();assert_eq!(c.ui_refresh_seconds,11);
         assert!(set(&mut c,"poll_seconds","9").is_err());assert_eq!(c.poll_seconds,60);
         assert!(set(&mut c,"auto_red","1").is_err());assert!(set(&mut c,"include_keywords",&"字".repeat(501)).is_err());assert!(set(&mut c,"rooms","[]").is_err());
+    }
+    #[test]
+    fn interval_setting_metadata_uses_100_ms_minimums() {
+        for key in ["request_gap_ms", "medal_request_gap_ms", "medal_like_gap_ms"] {
+            let def = SETTINGS.iter().find(|def| def.key == key).unwrap();
+            assert!(matches!(def.kind, SettingKind::Number { min: 100, .. }), "{key}");
+        }
     }
 }

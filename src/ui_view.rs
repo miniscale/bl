@@ -384,33 +384,33 @@ fn show_log_detail(selected: &LogEntry, owner: &Entity<LotteryApp>, window: &mut
         data::live_log(selected, &owner.read(cx).shared).into_owned().into()
     } else { data::log_detail(selected, rows).into() };
     let response = data::log_response(selected, rows).map(|json| SharedString::from(json.to_owned()));
+    let request_template = data::log_request_template(selected, rows).map(SharedString::from);
     let title = if selected.request.is_some() { "请求详情" } else { "运行动态详情" };
-    open_log_dialog(title, detail, response, None, window, cx);
+    open_log_dialog(title, detail, response, request_template, None, window, cx);
 }
 
-fn open_log_dialog(title: &'static str, detail: SharedString, response: Option<SharedString>,
+fn open_log_dialog(title: &'static str, detail: SharedString, response: Option<SharedString>, request_template: Option<SharedString>,
     archived: Option<(crate::log_archive::Archive, i64)>, window: &mut Window, cx: &mut App) {
     // 归档正文异步读取，先预留显示宽度。完整正文用于复制，弹窗只渲染限制长度后的预览。
-    let wide = response.is_some() || archived.is_some();
+    let wide = response.is_some() || request_template.is_some() || archived.is_some();
     let content = Rc::new(RefCell::new((response.map(|json| {
         let preview = SharedString::from(data::response_preview(&json));
         (json, preview)
-    }), archived.as_ref().map(|_| SharedString::from("正在读取已保存的响应…")))));
+    }), archived.as_ref().map(|_| SharedString::from("正在读取已保存的响应…")), request_template)));
     if let Some((archive, seq)) = archived {
         // 只更新发起查询的弹窗，关闭后即使查询返回也不会重新弹出。
         let target = Rc::downgrade(&content);
         let task = cx.background_executor().spawn(async move {
-            archive.response(seq).map(|body| body.map(|json| {
-                let preview = data::response_preview(&json);
-                (json, preview)
-            }))
+            (archive.response(seq), archive.request_template(seq))
         });
         window.spawn(cx, async move |cx| {
             let result = task.await;
             let Some(target) = target.upgrade() else { return };
             let mut state = target.borrow_mut();
-            *state = match result {
-                Ok(Some((json, preview))) => (Some((json.into(), preview.into())), None),
+            let (response_result, template_result) = result;
+            if let Ok(Some(template)) = template_result { state.2 = Some(template.into()); }
+            (state.0, state.1) = match response_result {
+                Ok(Some(json)) => { let preview = data::response_preview(&json); (Some((json.into(), preview.into())), None) },
                 Ok(None) => (None, Some("此请求暂无已保存的正文。请确认已开启「保存响应正文」，并在收到有效 JSON 后重新打开详情。".into())),
                 Err(e) => (None, Some(format!("读取响应正文失败，请重新打开详情。{e:#}").into())),
             };
@@ -421,7 +421,7 @@ fn open_log_dialog(title: &'static str, detail: SharedString, response: Option<S
     let feedback = Rc::new(std::cell::Cell::new(""));
     let scroll = ScrollHandle::new();
     window.open_dialog(cx, move |dialog, window, cx| {
-        let (body, status) = content.borrow().clone();
+        let (body, status, request_template) = content.borrow().clone();
         let (response, preview) = body.unzip();
         #[cfg(test)]
         if LOG_TEST_ACTUAL_VIEWPORT.get() {
@@ -446,8 +446,11 @@ fn open_log_dialog(title: &'static str, detail: SharedString, response: Option<S
             .child(div().flex_1().text_xs().text_color(p.muted).child(if feedback.get().is_empty() { "拖选文字后按 Ctrl+C 复制" } else { feedback.get() }))
             .child(copy_button("copy-log-detail", "复制详情", "已复制详情", detail.clone())
                 .tooltip("复制当前日志详情"))
+            .when_some(request_template.clone(), |actions, request| actions.child(
+                copy_button("copy-log-request", "复制完整请求", "已复制脱敏请求", request).primary()
+                    .tooltip("复制请求行、应用显式请求头和参数字段模板；Cookie、签名与参数值已隐藏")))
             .when_some(response.clone(), |actions, json| actions.child(
-                copy_button("copy-log-response", "复制响应", "已复制响应", json).primary()
+                copy_button("copy-log-response", "复制响应", "已复制响应", json)
                     .tooltip("复制完整响应 JSON；脱敏由采集时设置决定，分享前请检查凭据和个人信息")));
         #[cfg(test)]
         let actions = actions.on_children_prepainted(|cells, _, _| {
@@ -459,6 +462,10 @@ fn open_log_dialog(title: &'static str, detail: SharedString, response: Option<S
                 "log-detail-scroll", &scroll, window.viewport_size().height * 0.55,
                 div().rounded_lg().p_3().bg(p.soft).text_color(p.ink).text_sm()
                     .child(selectable_label("log-detail-body", detail.clone()))
+                    .when_some(request_template.clone(), |area, request| area
+                        .child(div().mt_3().pt_3().mb_2().border_t_1().border_color(p.line)
+                            .font_weight(FontWeight::SEMIBOLD).child(text("完整网络请求（脱敏模板）")))
+                        .child(selectable_label("log-request-template", request).min_w_0()))
                     .when_some(status, |area, msg| area.child(text(msg).mt_3().text_color(p.muted)))
                     .when_some(preview.clone(), |area, json| area
                         .child(div().mt_3().pt_3().mb_2().border_t_1().border_color(p.line)
@@ -582,8 +589,42 @@ impl LotteryApp {
         }
     }
 
+    /// 勋章墙只传身份；在消费时重新核对账号，不发请求、不修改监控配置。
+    pub(super) fn open_medal_room_detail(&mut self, uid: u64, anchor: u64, room: u64,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let result = (|| -> anyhow::Result<_> {
+            anyhow::ensure!(!self.preview && !self.exiting, "当前不能打开勋章直播间详情");
+            anyhow::ensure!(uid > 0 && anchor > 0 && room > 0, "勋章主播或直播间信息无效，请刷新勋章墙");
+            let api = self.account_client.api()?;
+            anyhow::ensure!(!api.expired() && api.local_medal_uid() == Some(uid),
+                "当前登录账号与勋章墙不一致或已过期，请刷新勋章墙后重试");
+            let recent = api.recent_room(anchor, room);
+            anyhow::ensure!(!recent.is_some_and(|read| read.anchor != anchor),
+                "直播间主播身份已变化，请刷新勋章墙后重试");
+            let canonical = recent.map_or(room, |read| read.room);
+            // 快照不含主播 UID，只有近期已核实的主播/规范房间映射才允许复用。
+            let snapshot = recent.and_then(|_| self.rooms.iter().find(|s| s.id == canonical).cloned())
+                .unwrap_or_else(|| crate::model::RoomSnapshot {
+                    source: room, id: canonical, name: format!("主播 UID {anchor}"),
+                    ..Default::default()
+                });
+            Ok(snapshot)
+        })();
+        match result {
+            Ok(snapshot) => {
+                let source = snapshot.source;
+                let connection = room_filter::RoomFilter::default()
+                    .rows(std::slice::from_ref(&snapshot), self.runner.is_some(), "")
+                    .first().map_or(Connection::Pending, |row| row.connection);
+                open_room_detail(snapshot, self.ui_preferences.room_labels.get(&source).cloned(),
+                    self.config.live_notice_rooms.contains(&source), connection, window, cx);
+            }
+            Err(error) => self.report(Err(error), "", cx),
+        }
+    }
+
     /// 切页释放离开页的展示资源并刷新目标页；不销毁设置输入实体或停止后台业务。
-    fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.navigate_with_history(page, None, window, cx);
     }
 

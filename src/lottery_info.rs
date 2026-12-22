@@ -7,7 +7,6 @@ use serde_json::Value;
 const INTIMACY_TITLE: &str = "亲密度红包";
 const BATTERY_TITLE: &str = "电池红包";
 const CAPTAIN_TITLE: &str = "舰长红包";
-const RED_PACKET_ICON: &str = "https://i0.hdslb.com/bfs/live/3ac6dc0ee94f052aa58a502762ab4c8ea77e07f3.png";
 
 fn captain_gift(name: &str) -> bool {
     if matches!(name, "舰长" | CAPTAIN_TITLE | "上舰") {
@@ -297,9 +296,9 @@ impl LotteryInfo {
             info.total_price = price
                 .as_u64()
                 .or_else(|| price.as_str()?.trim().parse().ok());
-            // 亲密度红包不提供奖品图；其他红包通知沿用接口 icon_url 的稳定官方图标。
+            // 亲密度红包不提供奖品图；其他红包只记录响应提供且通过官方 CDN 校验的 icon_url。
             if info.red_title() != Some(INTIMACY_TITLE) {
-                info.prize_image_url = Some(RED_PACKET_ICON.into());
+                info.prize_image_url = crate::medal_avatar::normalize_url(text(&v["icon_url"]).trim());
             }
         } else if kind == "anchor" && num(&v["award_num"]) > 0 {
             info.awards = format!("{} 份", num(&v["award_num"]));
@@ -427,8 +426,8 @@ mod tests {
         assert_eq!(details.sender, "示例发包人");
         assert_eq!(details.requirement, "粉丝团资格已满足（接口确认）");
         let mut missing = LotteryInfo::capture("red", "", &json!({"total_price": -1}));
-        assert_eq!(missing.prize_image_url.as_deref(), Some(RED_PACKET_ICON));
-        assert!(!missing.is_empty());
+        assert_eq!(missing.prize_image_url, None);
+        assert!(missing.is_empty());
         missing.fill_missing(&details);
         assert_eq!(missing, details);
     }
@@ -466,7 +465,16 @@ mod tests {
         assert_eq!(anchor.prize_image_url.as_deref(), Some("https://s1.hdslb.com/bfs/live/gift.png"));
 
         let red = LotteryInfo::capture("red", "", &json!({"rp_type":3,"icon_url":"https://elsewhere.invalid/not-used.png"}));
-        assert_eq!(red.prize_image_url.as_deref(), Some(RED_PACKET_ICON));
+        assert_eq!(red.prize_image_url, None, "不得为开奖响应没有提供的图片编造地址");
+
+        let red_icon = LotteryInfo::capture("red", "", &json!({
+            "rp_type":3,"icon_url":"//i0.hdslb.com/bfs/live/red.png"
+        }));
+        assert_eq!(red_icon.prize_image_url.as_deref(), Some("https://i0.hdslb.com/bfs/live/red.png"));
+        let untrusted_icon = LotteryInfo::capture("red", "", &json!({
+            "rp_type":3,"icon_url":"https://elsewhere.invalid/red.png"
+        }));
+        assert_eq!(untrusted_icon.prize_image_url, None);
 
         let intimacy = LotteryInfo::capture("red", "", &json!({"rp_type":4,"awards":[{"gift_name":"亲密度"}]}));
         assert_eq!(intimacy.red_title(), Some(INTIMACY_TITLE));
@@ -480,7 +488,7 @@ mod tests {
 
         // 旧账本没有图片字段仍可读取；后续确认亲密度红包时清掉早先的通用红包图。
         let mut legacy: LotteryInfo = serde_json::from_str(r#"{"awards":"亲密度×12"}"#).unwrap();
-        legacy.prize_image_url = Some(RED_PACKET_ICON.into());
+        legacy.prize_image_url = Some("https://i0.hdslb.com/bfs/live/legacy.png".into());
         legacy.fill_missing(&intimacy);
         assert_eq!(legacy.prize_image_url, None);
     }

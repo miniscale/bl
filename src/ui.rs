@@ -521,6 +521,8 @@ struct LotteryApp {
     started_at: Option<Instant>,
     timer_label: String,
     pending_live: Vec<Rc<u64>>,
+    pending_medal_room: Option<(u64, u64, u64)>,
+    pending_medal_detail: Option<(u64, u64, u64)>,
     resource_slots: u8,
     stopping: bool,
     exiting: bool,
@@ -536,7 +538,7 @@ struct LotteryApp {
 pub fn run() -> Result<()> {
     let is_preview = std::env::args().any(|argument| argument == "--preview");
     let mut log_worker = None;
-    let (config, shared, initial_feedback) = if is_preview {
+    let (config, shared, mut initial_feedback) = if is_preview {
         preview::sample()
     } else {
         let config = store::load()?;
@@ -552,13 +554,21 @@ pub fn run() -> Result<()> {
         }
         (config, shared, None)
     };
+    // 登录时按已保存开关对计划任务做收敛：关闭时也禁用已归属任务并清理自有旧 Run 项。
+    // Run 项启动管理员程序会触发 UAC；真正登录启动由当前用户的最高权限交互任务执行。
+    if !is_preview {
+        if let Err(error) = crate::startup::apply(config.start_with_windows) {
+            initial_feedback = Some(format!("同步 Windows 登录启动任务失败：{error:#}"));
+        }
+    }
     // 预览默认不创建托盘，只有显式 --preview-tray 才用离线数据验证真实托盘生命周期。
     let tray = if is_preview && !std::env::args().any(|argument| argument == "--preview-tray") {
         None
     } else {
         Some(tray::Tray::new()?)
     };
-    let start_hidden = !is_preview && tray.is_some() && config.start_to_tray;
+    // 初始化/迁移失败时必须让用户看见错误，不可把它藏在托盘。
+    let start_hidden = !is_preview && tray.is_some() && config.start_to_tray && initial_feedback.is_none();
     let startup_error = Rc::new(RefCell::new(None));
     let error_result = startup_error.clone();
     let exit_view = shared.clone();
@@ -921,6 +931,20 @@ impl LotteryApp {
                 ui.preference_write.dirty = true;
             },
         ));
+        subscriptions.push(cx.subscribe(
+            &medal_panel,
+            |ui, _, event: &crate::medal_panel::AddRoomToMonitor, cx| {
+                ui.pending_medal_room = Some((event.uid, event.anchor, event.room));
+                cx.notify();
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &medal_panel,
+            |ui, _, event: &crate::medal_panel::OpenRoomDetail, cx| {
+                ui.pending_medal_detail = Some((event.uid, event.anchor, event.room));
+                cx.notify();
+            },
+        ));
         let log_following = config.log_auto_scroll;
         let mut ui = Self {
             restore: LedgerRestore::new(is_preview, &config),
@@ -1012,6 +1036,8 @@ impl LotteryApp {
             started_at: None,
             timer_label: String::new(),
             pending_live: Vec::new(),
+            pending_medal_room: None,
+            pending_medal_detail: None,
             resource_slots: 0,
             stopping: false,
             exiting: false,
@@ -1428,6 +1454,40 @@ impl LotteryApp {
         self.last_refresh = None;
         self.report(result, "房间已添加", cx);
     }
+    fn add_medal_room_to_monitor(&mut self, uid: u64, anchor: u64, room: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let result = (|| -> Result<(u64, bool)> {
+            ensure!(!self.preview, "示例预览不修改直播列表");
+            ensure!(uid > 0 && anchor > 0 && room > 0, "勋章主播或直播间信息无效，请刷新勋章墙");
+            ensure!(!self.json_dirty, "高级 JSON 有未应用修改，请先应用或重置 JSON");
+            ensure!(!self.stopping && !self.exiting, "正在停止监控，请稍候");
+            let api = self.account_client.api()?;
+            ensure!(api.local_medal_uid() == Some(uid), "当前登录账号与勋章墙不一致，请刷新勋章墙后重试");
+            // 若工作台最近已核实同一主播的规范房间号，优先用它替换墙上可能较旧的链接号。
+            let room = api.recent_room(anchor, room).filter(|read| read.anchor == anchor).map_or(room, |read| read.room);
+            let added = if self.config.rooms.contains(&room) {
+                false
+            } else {
+                let mut next = self.config.clone();
+                next.rooms.push(room);
+                self.persist(next, window, cx)?;
+                self.sync_json(window, cx);
+                true
+            };
+            Ok((room, added))
+        })();
+        match result {
+            Ok((room, added)) => {
+                // 复用工作台现有筛选定位，不自动开启开播提醒；用户仍可在对应行单独决定。
+                self.ui_preferences.room_group = None;
+                self.ui_preferences.room_filter = Default::default();
+                self.room_search.update(cx, |input, cx| input.set_value(room.to_string(), window, cx));
+                self.navigate(Page::Dashboard, window, cx);
+                self.room_filter_changed(cx);
+                self.report(Ok(()), if added { "已加入直播列表；工作台开始监控后会更新状态，开播提醒默认关闭" } else { "该房间已在直播列表，已定位到工作台" }, cx);
+            }
+            Err(error) => self.report(Err(error), "", cx),
+        }
+    }
     fn toggle_live_notice(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let mut next=self.config.clone();
         let enable=!next.live_notice_rooms.contains(&id);
@@ -1804,6 +1864,12 @@ impl LotteryApp {
     }
     /// 固定轻量轮询处理托盘、线程回收及通知；后台挂起时跳过展示快照刷新。
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((uid, anchor, room)) = self.pending_medal_detail.take() {
+            self.open_medal_room_detail(uid, anchor, room, window, cx);
+        }
+        if let Some((uid, anchor, room)) = self.pending_medal_room.take() {
+            self.add_medal_room_to_monitor(uid, anchor, room, window, cx);
+        }
         if self.inbox.expire(Instant::now()) { cx.notify(); }
         if self.removed_room.is_some_and(|(_, _, at)| at.elapsed() >= Duration::from_secs(30)) {
             self.removed_room = None;

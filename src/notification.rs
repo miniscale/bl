@@ -8,8 +8,7 @@ use std::time::{Duration, Instant};
 const QUEUE_LIMIT: usize = 32;
 const MAX_AGE: Duration = Duration::from_secs(300);
 
-/// 用户可见的勋章后台任务快照。`done` 按主播计数；弹幕一次主播可能提交多条，
-/// 具体提交数仍只留在勋章统计中，不能将这里的进度解释为弹幕条数。
+/// 用户可见的勋章后台任务快照。单位由 kind 决定，不替代勋章 Stats 的主播统计。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TaskKind { Like, Danmaku }
 
@@ -21,9 +20,9 @@ pub(crate) struct TaskProgress {
     pub(crate) batch_id: u64,
     pub(crate) kind: TaskKind,
     pub(crate) phase: TaskPhase,
-    /// 已处理主播数，不是点赞次数或弹幕条数。
+    /// Like 为已处理主播数；Danmaku 为已进入 POST 的尝试条数（包括拒绝和结果未知）。
     pub(crate) done: u64,
-    /// 已建立队列时为 Some；准备期为 None。
+    /// Like 为队列主播数；Danmaku 为可确定的计划条数，详情不全时为 None。
     pub(crate) total: Option<u64>,
     pub(crate) title: String,
     pub(crate) status: String,

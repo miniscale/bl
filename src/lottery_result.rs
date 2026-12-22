@@ -156,6 +156,22 @@ fn personal_prize(user: &Value, raw: &Value, info: &LotteryInfo) -> Option<Perso
     })
 }
 
+// 红包奖池可能同时有多种礼物。只按本人的礼物编号补图，不能任取奖池第一项或其他获奖者的图片。
+fn personal_image(user: &Value, raw: &Value) -> Option<String> {
+    use crate::lottery_info::award_image_item;
+    award_image_item(user)
+        .or_else(|| award_image_item(&user["award"]))
+        .or_else(|| {
+            let gift_id = if user.is_array() {
+                integer(&user[3])
+            } else {
+                integer(&user["gift_id"]).or_else(|| integer(&user["giftId"]))
+            }?;
+            let award = raw["awards"].as_object()?.get(&gift_id.to_string())?;
+            award_image_item(award)
+        })
+}
+
 fn lists<'a>(kind: &str, raw: &'a Value) -> impl Iterator<Item = &'a Vec<Value>> + Clone {
     let keys: &'static [&str] = match kind {
         "red" => &["winner_info", "winner_list", "winners"],
@@ -255,6 +271,11 @@ pub fn apply(row: &mut Record, raw: &Value) -> Option<Change> {
                     row.info.prize_image_url = Some(image);
                 }
                 break;
+            }
+            if row.info.red_title() != Some("亲密度红包") {
+                if let Some(image) = personal_image(user, raw) {
+                    row.info.prize_image_url = Some(image);
+                }
             }
             // 同一响应可能有多个兼容名单。红包继续查找更强的本人奖品证据，证据同级时保留第一项。
             if let Some(candidate) = personal_prize(user, raw, &row.info) {
@@ -435,6 +456,55 @@ mod tests {
         }]});
         assert_eq!(apply(&mut untrusted, &raw), Some(Change::Won));
         assert_eq!(untrusted.info.prize_image_url, None);
+    }
+
+    #[test]
+    fn red_win_uses_own_prize_image_instead_of_generic_icon() {
+        let expected = "https://s1.hdslb.com/bfs/live/own-prize.png";
+        for user in [
+            json!({"uid":99,"gift_pic":"//s1.hdslb.com/bfs/live/own-prize.png"}),
+            json!({"uid":99,"award":{"gift_pic":expected}}),
+            json!({"uid":99,"gift_id":12}),
+            json!([99,"",0,12]),
+        ] {
+            let raw = json!({
+                "icon_url":"https://i0.hdslb.com/bfs/live/red-icon.png",
+                "winner_info":[{"uid":98,"gift_pic":"https://i0.hdslb.com/bfs/live/other-user.png"},user],
+                "awards":{
+                    "1":{"gift_pic":"https://i0.hdslb.com/bfs/live/other-prize.png"},
+                    "12":{"gift_name":"本人奖品","gift_pic":expected}
+                }
+            });
+            let mut row = red();
+            assert_eq!(apply(&mut row, &raw), Some(Change::Won));
+            assert_eq!(row.info.prize_image_url.as_deref(), Some(expected));
+            assert_eq!(row.status, "win");
+        }
+    }
+
+    #[test]
+    fn red_win_rejects_untrusted_or_unrelated_images_and_preserves_text_fallback() {
+        for icon in [json!("https://i0.hdslb.com/bfs/live/red-icon.png"), Value::Null] {
+            let raw = json!({
+                "icon_url":icon,
+                "gift_pic":"https://i0.hdslb.com/bfs/live/unrelated-top-level.png",
+                "winner_info":[{"uid":99,"gift_id":12,"gift_pic":"https://evil.example/prize.png",
+                    "award":{"gift_pic":"https://evil.example/nested.png"}}],
+                "awards":{
+                    "1":{"gift_pic":"https://i0.hdslb.com/bfs/live/not-ours.png"},
+                    "12":{"gift_name":"本人奖品","gift_pic":"https://evil.example/pool.png"}
+                }
+            });
+            let mut row = red();
+            assert_eq!(apply(&mut row, &raw), Some(Change::Won));
+            assert_eq!(row.info.prize_image_url.as_deref(), icon.as_str());
+            assert!(row.detail.contains("本人奖品"), "图片无效仍应保留文字中奖信息");
+        }
+        let mut intimacy = red();
+        let raw = json!({"rp_type":4,"icon_url":"https://i0.hdslb.com/bfs/live/red-icon.png",
+            "winner_info":[{"uid":99,"gift_pic":"https://i0.hdslb.com/bfs/live/prize.png"}]});
+        assert_eq!(apply(&mut intimacy, &raw), Some(Change::Won));
+        assert_eq!(intimacy.info.prize_image_url, None);
     }
 
     #[test]

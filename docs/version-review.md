@@ -2,6 +2,15 @@
 
 本记录保存每次交付的版本判断。旧结论保留，补验或后续交付以追加记录说明。版本依据见 [版本管理规则](../VERSIONING.md)。
 
+## 2026-12-22：修复 Windows 开机启动未生效
+
+- 范围：修复「开机启动」开启后 Windows 登录未能可靠启动的问题。发布 EXE 的清单声明 `requireAdministrator`，原实现只写 `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run`；Run 项不能自动提供 UAC 同意，因此登录时可能被 UAC 阻断。当前注册表值曾实际存在且指向有效 `D:\\BiliLotteryRust\\bili-lottery-desktop.exe`，证明旧逻辑保存成功但不能保证启动成功。
+- 实现：改为 `schtasks.exe /Create /SC ONLOGON /RL HIGHEST /IT /F` 创建固定任务 `BiliLotteryRust-AutoStart`，任务动作使用当前 EXE 的引号路径；启用成功后才清理旧 Run 值。关闭先幂等删除旧 Run 值，再删除任务；启动时在已启用配置下重新校准任务，覆盖升级或安装路径变化；卸载脚本清理同名任务。注册失败不删除旧 Run 值，错误反馈到界面。
+- 分类：兼容现有配置和操作的用户可见可靠性修复，PATCH；源码版本由 `0.8.0` 升至 `0.8.1`。
+- 已通过：`cmd /d /c "call msvc-env.cmd && cargo test --locked startup::tests -- --test-threads=1"` 退出 0，9 项通过；覆盖任务参数、引号路径、启用/禁用顺序、旧 Run 清理、迁移失败保留旧项、本地化缺失任务幂等和隔离注册表后端。`cmd /d /c "call msvc-env.cmd && cargo check --locked"` 退出 0。任务计划程序命令参数的隔离回归在测试中不触碰真实任务。
+- 平台验证限制：当前非提权会话执行隔离 `schtasks /Create` 返回 `ERROR: Access is denied.`，随后按 finally 清理也收到“找不到指定文件”；因此未在本会话取得真实任务查询、手动运行或注销/登录证据，也未声称真实重启已验证。需在管理员发布程序中执行开关并用 `schtasks /Query /TN BiliLotteryRust-AutoStart /V /FO LIST`、`schtasks /Run` 和注销/登录完成用户路径验收。
+- 版本同步：Cargo、Cargo.lock 本包版本、CHANGELOG 首标题和 README 当前版本示例均为 `0.8.1`；未升级依赖。未构建 Release/安装包、未提交 Git、未创建标签或发布。
+
 ## 2026-12-16：建立版本规则并评估版本与日志功能
 
 - 当前源码版本：`0.1.0`。
@@ -587,6 +596,15 @@
 - 补验条件：具备实现权限的执行器恢复后完成稳定批次身份、独立有界合并通道、首次 Show 后数据绑定更新、前台/禁用/退出撤回、失败/用户关闭抑制重弹与图标身份配置；随后主代理独立检查并运行相关回归、真实 Windows 显示和交互验收。Windows App SDK 官方快速入门注明 elevated 应用限制，但本项目使用 Windows.UI.Notifications 且此前有管理员发布程序实际显示记录，不能未经针对性验证就把 SDK 限制当作本次图标根因或擅改管理员清单。
 - 发布状态：本轮没有新的 EXE、安装包、部署、提交、标签或发布；现有 `0.8.0` 产物不包含这项尚未实现的需求。
 
+## 2026-12-21：后台任务进度通知与应用归属图标（续接仍缺实机证据）
+
+- 续接范围：核对交接材料与当前仓库，确认源码已包含任务进度状态机、独立任务通知邮箱、WinRT 原位进度更新/撤回、任务点击导航和本地归属图标候选；不重做实现或离线研究。
+- 仓库现状：`Cargo.toml` 当前版本仍为 `0.8.0`；当前 `git status --short --branch` 仅显示 `main...origin/main`，工作区无 dirty 文件。这与交接摘要中“保留其他会话 dirty 修改”不一致，本条以实时仓库为准，未恢复或覆盖任何文件。
+- 已确认：交接所列 `final-cargo-check3.log`、`final-focused-tests5.log` 及 `native-smoke4/5/6.log` 是既有证据；本续接没有把它们重复执行或扩大为新验证。源码 grep 仅证明实现符号存在，不等于用户路径通过。
+- 未满足：当前没有用户提供的不受 DSH 子进程限制的真实 Windows 桌面执行上下文，因此不能运行最终程序或受控 ignored native smoke。横幅、通知中心、归属图标、点击导航、前后台/失焦/隐藏/最小化、系统禁用和用户关闭后不重弹，以及浅深/高对比/缩放、Narrator、长时间性能均未取得本次真实证据。历史 `0x80073D54` 仅说明受限子进程身份阻塞，不能判定生产程序实机失败或通过。
+- 版本结论：任务进度属于 MINOR，图标修复属于 PATCH，合批候选仍为 `0.9.0`；因 `VERSIONING.md` 用户路径和风险闭合条件未满足，保持 `0.8.0`，不修改 Cargo、锁文件、CHANGELOG 或 README 当前版本示例。
+- 发布状态：本续接未运行程序、未构建/部署/发布新产物、未提交 Git、未创建标签；待提供真实桌面上下文并取得四维证据后，再独立复核最终差异、重跑 `cargo check --locked` 与聚焦回归并重新评估升版。
+
 ### 自动接续第1轮补验：仅现有基线编译通过
 
 - 对上一检查点「未执行 cargo check」作时序补充：主代理已使用绝对路径调用 `msvc-env.cmd` 和 `D:\Rust\.cargo\bin\cargo.exe`，运行 `cargo check --locked --manifest-path D:\miniscale\Documents\bili-lottery-desktop\Cargo.toml`，退出0；原始日志 `.shared/notification-progress-20261221/baseline-cargo-check-absolute.log` 第39行记录 dev 检查完成（7.47秒），退出码另存 `baseline-check-absolute-result.txt`。
@@ -674,3 +692,113 @@
 - 审查发现普通 Toast 遵循 `notification_sound` 而任务进度 Toast 的 `task_document()` 未写 `<audio>`，首次后台展示会触发系统默认提示音，即使设置关闭了提示音；进度属于非紧急状态，现已在 `task_document()` 明确加入 `<audio silent="true"/>`，并在原生 XML 测试中断言。该修改只影响进度通知首次 `Show`，不改变普通提醒、声音设置或更新语义。
 - 最终 `cargo check --locked` 退出 0，5 项既有警告（`final-cargo-check3.log`）；重建测试二进制成功；最终聚焦回归 `final-focused-tests5.log`：Toast 8 项通过、2 项手动原生 ignored，UI 20 项通过，任务进度 3 项通过，只读批次清理 1 项通过。未重试被拒绝的桌面启动工具，也未再尝试会写开始菜单或 WinRT 身份注册的原生冒烟。
 - 实机视觉、点击导航、浅深/高对比/缩放/Narrator 仍未验证，版本保持 `0.8.0`，候选 `0.9.0` 待不受限桌面上下文验证后再评估。
+
+### 自动接续第2轮：版本一致性复核，实机条件未改变
+
+- 本轮重新读取 Goal、Timeline、`VERSIONING.md`、`README.md`、`Cargo.lock` 和当前 Git 状态。Goal 仍为 active（round 2/3）；Timeline 中真实桌面证据与无障碍/性能任务仍 blocked，版本后复验仍 pending。
+- 版本一致性核对：`Cargo.toml`、`Cargo.lock` 本包记录、`CHANGELOG.md` 首标题和 README 当前版本示例均为 `0.8.0`；`git diff --check` 退出 0。当前可见工作区改动只有本续接的 `docs/version-review.md`，未发现应用源码或版本文件并发变化。
+- 本轮没有用户提供的不受 DSH 子进程限制的真实 Windows 桌面执行上下文，因此未运行最终程序、桌面控制或 native smoke。横幅、通知中心、归属图标、点击导航、前后台/关闭门控、浅深/高对比/缩放、Narrator 和长时间性能证据仍未取得；本需求保持 `0.8.0`，`0.9.0` 仍仅为候选，不升版。
+
+## 2026-12-21：弹幕任务通知进度条按条数变化（返工待实现）
+
+- 用户新增要求：弹幕任务通知进度条应按本批实际要发的弹幕数及已发送进度变化，不能只按主播数在主播整轮完成后跳变。
+- 只读预审：`Action::Danmaku` 的 `send()` 每次 `medal_danmaku` POST 发送一条，单主播可循环多次；当前 `TaskProgress` 将主播维度 `Stats.done/total` 原样投影到 Toast，所以出现进度不变化。`Stats.sent` 已按实际进入发送阶段的 POST 计数，可作为分子语义参考。详细返工单为 `.shared/notification-progress-20261221/danmaku-progress-rework.md`。
+- 返工要求：新增或等价提供 Danmaku 专用条数级 `done/total`，分母按有效目标的任务缺口计算并受单主播上限/本地已接受下限约束；每个已进入发送阶段的 POST 立即推进一次，明确拒绝和结果未知算已尝试，写前跳过不算；Like 保持主播维度，暂停/停止/冷却/详情收紧/不重发语义不变，并补齐相关回归。
+- 当前状态：本协调/验收会话及继承其角色约束的代理不能直接修改应用源码，尚无实现或测试结果；未改变版本文件。当前版本保持 `0.8.0`，本次修复及原通知图标实机验收均未满足升版门槛。
+
+### 自动接续第3轮：源码未变，返工仍等待实现职责
+
+- 本轮重新核对 Goal、Timeline、返工单和 Git 状态：Goal 仍 active（round 3/4），`git diff --name-only -- src` 为空；`Cargo.toml`、锁文件、更新日志和 README 版本基线仍为 `0.8.0`，`git diff --check` 退出 0。
+- 弹幕通知条数级进度尚未实现或测试；只读预审和返工单不作为功能证据。当前会话及继承其角色约束的代理不能直接修改应用源码，需由具备应用实现职责的执行者按 `.shared/notification-progress-20261221/danmaku-progress-rework.md` 落地。
+- 本轮不升版、不运行真实 B 站请求、Windows Toast 或 native smoke；原有真实通知/图标/无障碍/性能缺口继续保持。
+
+### 自动接续第1轮：版本元数据复核，实机上下文未提供
+
+- 本轮重新读取最新交接与实时工作区；Goal 为 active（round 1/6），Timeline 的实机上下文与四维证据仍 blocked。未发现用户提供的不受 DSH 子进程限制的真实 Windows 桌面执行上下文。
+- 独立核对 `Cargo.toml`、`Cargo.lock` 本包记录、`CHANGELOG.md` 首项、README 当前版本示例及 `cargo metadata --locked --offline --no-deps --format-version 1`，版本均为 `0.8.0`；`git diff --check` 退出 0。此项仅确认版本一致性，不代表重新编译、功能回归或真实桌面验收通过。
+- 横幅/通知中心/归属图标、交互与点击导航、前后台/关闭门控、浅深/高对比/缩放、Narrator 和长时间性能的真实证据仍缺失；保持 `0.8.0`，候选 `0.9.0`，不升版。未运行最终程序、桌面控制、native smoke、`cargo check` 或测试。
+
+### 自动接续第2轮：桌面上下文未提供，保持验收阻塞
+
+- 本轮重新检查 Goal（active，round 2/6）、Timeline、最新状态记录与 Git 状态；未收到可用的不受 DSH 子进程限制的真实 Windows 桌面执行上下文。功能、审美、性能与无障碍实机验收继续 blocked。
+- 实时 `Cargo.toml` 仍为 `0.8.0`；`git diff --check` 退出 0，唯一可见工作区改动仍为本版本评估记录。此轮没有重复版本元数据检查，也没有运行最终程序、桌面控制、native smoke、Cargo 或测试。
+- 真实通知横幅/通知中心/归属图标、点击导航、前后台及关闭门控、浅深/高对比/缩放、Narrator 与长时间性能证据均仍缺；保持 `0.8.0`，`0.9.0` 仍仅为候选，不升版。Goal 保持 active。
+
+### 自动接续第3轮：发现弹幕条数进度返工仍待实现
+
+- 本轮重读 Goal（active，round 3/6）、Timeline、状态文件和实时 Git 状态；仍无用户提供的不受 DSH 子进程限制的真实 Windows 桌面执行上下文。未运行最终程序、桌面控制、native smoke、Cargo 或测试。
+- 当前状态材料另记录了弹幕通知进度条按本批弹幕条数推进的返工要求；现有 `TaskProgress` 仍投影主播级 `Stats.done/total`，返工尚未实现且没有相关测试证据。既有57项聚焦离线测试不覆盖此项。后续执行者应将该返工完成后的最终快照作为最终回归与实机验收对象；本会话不修改应用源码。
+- 因此版本条件除实机上下文外，还缺条数级进度实现与相关回归，以及通知/图标的功能、审美、性能、无障碍证据。保持 `0.8.0`，候选 `0.9.0`，不升版；Goal 继续 active。
+
+### 自动接续第4轮：源码复核确认条数级进度尚未落地
+
+- 本轮重新读取 `src/notification.rs`、`src/medal.rs`、`src/toast.rs` 与弹幕发送路径。`TaskProgress.done/total`、`MedalState::sync_task()` 和 Toast `task_progress_values()` 仍按主播显示；`Worker::count_write()` 只更新 `Stats.sent/accepted/rejected`，未发布新的任务进度快照。由源码可确认，单主播多条 POST 不会逐条推进现有通知进度；该返工仍未实现，且本轮没有运行测试。
+- 实时 Git 状态仍仅显示 `docs/version-review.md` 修改；`Cargo.toml` 当前 `0.8.0`。未收到真实 Windows 桌面上下文，未运行程序、桌面控制、native smoke、Cargo 或测试。此源码核对只确认缺口，不替代回归或用户路径验证。
+- 升版仍不满足：待条数级进度实现及相关失败路径回归、真实通知与图标四维实机证据闭合后，才按 `VERSIONING.md` 重新评估；目前 `0.8.0` 不变，`0.9.0` 仅为候选。
+- 并发差异边界：后续 Git 状态复核新出现 `src/log_archive.rs` 与 `src/log_db.rs` 修改，不属于本通知任务；本会话未读取差异、未修改、未纳入验证。此前“仅版本评估文档修改”只描述先前检查时点，不代表当前工作区；最终集成前需独立复核并发差异。
+- 第4轮收尾复查再发现 `src/medal_panel.rs`、`src/logging.rs` 变为 dirty；本会话未读取或改动这些并发差异。当前可见修改为本文件及 `src/log_archive.rs`、`src/log_db.rs`、`src/logging.rs`、`src/medal_panel.rs`；通知核心源文件未显示 dirty，但无本轮 Cargo 或测试证据。版本继续保持 `0.8.0`。
+
+## 2026-12-21：勋章墙列表行视觉整理（验证未完成）
+
+- 范围：`src/medal_panel.rs::medal_list_row` 将选中行从粗左边线/底部分隔改为圆角细描边与柔和主题衬底，微调行内间距；列表列布局、滚动测高、框选及任务数据逻辑不变。属于兼容现有操作的小范围用户可见界面改善，分类 PATCH，候选 `0.8.1`。
+- 当前版本保持 `0.8.0`：`cargo test --locked hidden_medal_task_details_toggle -- --ignored --nocapture --test-threads=1` 在编译 `vswhom-sys` 时失败，环境没有 `cl.exe`；未运行测试及实际界面路径。`cargo fmt --check` 和对 `src/medal_panel.rs` 的 `rustfmt --check --edition 2021` 均因工作区既有多文件格式差异失败，未运行格式化以免改动无关文件；本文件的 `git diff --check` 通过。
+- 升版条件仍缺：可用 MSVC 环境下的 `cargo check --locked`、勋章墙列表实绘与交互滚动验证，以及最终代码对应的验证证据。未改版本文件、更新日志或 README；未构建/发布程序。工作区同时存在其他会话的 dirty 源码与本记录变化，不将它们纳入本项验收。
+
+## 2026-12-22：三项请求间隔下限调整为100毫秒（验证受并发编译阻塞）
+
+- 范围：监控 HTTP 请求、勋章墙 HTTP 请求和批量点赞的可配置下限统一为 100 毫秒；HTTP 间隔上限仍为 10000 毫秒，批量点赞仍允许到 `u64::MAX`；三个默认值保持监控 1500、勋章墙 1500、批量点赞 5000 毫秒。相关生产与设置边界改动仅计入 `src/model.rs`、`src/settings.rs`，导入边界回归同步修正于 `src/store.rs`；未改 `src/medal.rs`、`src/medal_panel.rs` 或其他设置逻辑。
+- 分类：兼容现有配置和操作的用户可见修复，PATCH 候选 `0.8.1`。当前版本仍保持 `0.8.0`，不修改 `Cargo.toml`、`Cargo.lock`、`CHANGELOG.md` 或 README 当前版本示例。
+- 独立审查：约 2026-12-21 23:07（+08:00）的只读快照覆盖 `src/model.rs`、`src/settings.rs`、`README.md` 及三份设置/勋章说明；未发现范围内问题。审查核对三项常量、`Config.validate` 归一化、99→100/100保留/HTTP上限/点赞无额外上限，以及四处现行文案；该审查未编译，也未进行真实设置 UI 路径验证，仅作为时间点快照证据。
+- 编译环境：`call msvc-env.cmd && where cl.exe/rc.exe/mt.exe/fxc.exe` 退出码 0；MSVC 路径已确认。最终快照上的 `cargo check --locked`、`cargo test --locked model::tests -- --test-threads=1` 和 `cargo test --locked settings::tests -- --test-threads=1` 均退出码 101，未进入目标用例。`cargo check` 被并发 `src/log_db.rs:106` 的 `Row` 缺少 `request_template` 字段阻断；两项测试另被并发 `src/logging_tests.rs:398`、`:404` 调用不存在的 `LogBuffer::push` 阻断。原始日志在 `target/interval-100-final/`。
+- 用户路径与结论：真实设置界面入口、99 被拒绝及 100 被接受的输入路径未执行；源码检查和独立审查不能替代该验证。由于编译、相关回归及用户路径条件未闭合，保留 `0.8.0`，`0.8.1` 仅为候选，待并发编译错误解除后在最终快照重跑检查并补做设置 UI 验证。未构建或发布新程序，未提交 Git、创建标签或上传。
+
+### 追加复测说明
+
+- 上述首轮日志记录了当时的并发阻塞；在默认值和导入边界最小修正完成后，第二轮最终快照复测使用 `target/interval-100-final2/`。`cargo check --locked`、`cargo test --locked model::tests -- --test-threads=1` 和 `cargo test --locked settings::tests -- --test-threads=1` 仍均退出码 101，未进入目标用例。
+- 第二轮当前并发阻塞为 `src/medal.rs:1199` 的 `Action::AutoDanmaku(_)` 非穷举匹配；两项测试构建另受 `src/logging_tests.rs:398`、`:404` 调用不存在的 `LogBuffer::push` 阻断。该会话未修改或修复这些文件，且不把它们归入100毫秒下限范围。版本结论不变：保持 `0.8.0`，`0.8.1` 仍仅为候选。
+
+## 2026-12-22：日志请求模板与归档改动复核（回归受拒绝访问阻断）
+
+- 范围：对共享工作区日志/API改动作独立静态复核与最终编译/聚焦回归；未修改应用源码。当前 HEAD 为 `f02f10fb445d0ce08203c47955c71d1e0907ca7c`，版本仍为 `0.8.0`。工作区另有勋章、设置、模型及文档改动，本次未将其纳入日志/API验收，也未覆盖或重写既有记录。
+- 静态链路核对：`src/api.rs` 构造隐藏参数值与凭据的请求模板；`src/logging.rs` 将模板写入独立字段；`src/log_db.rs` 的分页 decode 不加载模板，详情由单独 getter 懒加载，v2/v3→v4迁移断言存在。未找到请求模板脱敏正向落盘/复制的专用回归；cURL 单引号参数形式未验证 Windows CMD/PowerShell 可直接重放，界面明确提示模板不能直接重放。此为源码抽样结论，不是安全审计或 UI 验收。
+- 编译：首次直接 `cargo check --locked` 因当前 shell 未初始化 MSVC、找不到 `cl.exe` 退出 1；按项目 `msvc-env.cmd` 初始化后重跑 `cargo check --locked` 退出 0。成功输出有 8 项警告，包括日志 `log_response` 死代码及并发勋章/WebDAV未用项；未新增依赖。
+- 聚焦回归：`cargo test --locked logging -- --test-threads=1` 退出 1，18项通过、2项忽略，`log_archive::tests::winner_list_is_searchable_exportable_and_restored_without_network_logging` 因 `拒绝访问。 (os error 5)` 失败；按完整测试名单独复跑仍为同一错误。`cargo test --locked log_db::tests -- --test-threads=1` 退出 1，18项测试全部在初始化阶段因相同 OS error 5 失败、1项基准忽略。没有证据定位拒绝访问的具体文件或根因；不得把这些命令记为通过，也未通过改变临时目录/权限绕过失败。迁移及请求模板正向行为因此没有本轮运行时通过证据。
+- 其他边界：未做真实 UI/复制交互测试、完整测试套件或发布构建；工作树其他并发修改不在本次回归范围。最终 `git diff --check` 退出 0；Cargo 版本保持 `0.8.0`。因相关回归和用户路径条件未闭合，不升版，未构建或发布新程序、未提交 Git 或创建标签。后续应先由负责执行者查明并修复测试环境的拒绝访问原因，再在不改动并发范围的冻结快照上重跑日志/数据库迁移与请求模板回归；UI路径若纳入版本交付，另需独立验证。
+
+## 2026-12-22：最终工作区续验（默认测试通过，用户路径与性能仍未覆盖）
+
+- 范围：不重置共享脏工作树；仅由实现者恢复 `src/logging_tests.rs` 对 0/30/45/76 秒的可控时间序列（经当前 `LogBuffer::push_template`），在 `src/medal_panel.rs` 为 tooltip 闭包克隆 `name` 以保留后续无障碍标签借用，并修正 `src/api.rs`、`src/store.rs` 三处仍期待旧 1500ms 下限的测试断言。没有改产品逻辑来迎合测试；显式 `readRequestGapMs=500` 仍断言导入后保持 500，旧配置默认仍为 1500。
+- 最终快照独立验证：`cmd /c build.cmd --debug` 退出 0；经 `msvc-env.cmd` 初始化后 `cargo check --locked` 退出 0；`cmd /c build.cmd --test` 退出 0，**763 passed、0 failed、26 ignored**。全量结果含恢复后的日志时间边界用例和三个请求间隔用例。首轮测试在断言更新前有三项旧下限预期失败（实现下限 100ms、测试仍期待 1500ms），修正测试后全量重跑通过。`stored_request_gap_roundtrip_and_old_file_defaults` 首次在系统 TEMP 下因 Windows OS error 5 无法创建测试目录，按 `build.cmd` 的 `target\\tmp` TEMP/TMP 隔离后同用例通过；此为测试夹具临时目录访问失败，不是断言失败。
+- `git diff --check` 退出 0；仅有 `src/model.rs`、`src/settings.rs` 的 CRLF→LF 提示。Cargo 版本仍为 `0.8.0`。这只证明当前默认测试套件与编译状态，不把 26 项 ignored GUI/手工检查算作通过；没有执行整项目真实用户路径、CPU/RSS/功耗或延迟 profile，也不声称已量化改善资源性能。
+- 另在该测试二进制上执行两个显式 ignored 的微基准（各 1 passed，仅合成数据）：`compare_refresh_costs` 的 10,000 行×200 次刷新中，全量比较/复制累计 437.3331ms、增量刷新 177.2196ms；1,000 项设置×20 轮中逐项草稿累计 2.1775303s、批量草稿 38.2903ms。`compare_smart_trim_costs` 的满载 10,000 行×100 次单行淘汰中，直接调用批量裁剪累计 246.4112ms、单行裁剪 503.1µs；生产 `trim()` 在每次仅多一行且未超字节预算时会选 `trim_smart_one()`，批量路径对应容量骤缩/字节溢出，不把该基准差异外推为日常热路径回归。以上是单次进程内计时，无前后版本基线、置信区间、CPU/RSS profile 或真实工作负载，不能据此声称整应用性能提升。
+- 版本结论：三项请求间隔断言修正与面板闭包所有权修复不改变用户行为；共享工作区仍有多文件并发 dirty 修改且没有逐项冻结/验收，设置入口真实交互及性能测量尚缺。保留 `0.8.0`，不把其他未验收改动合并升版。若将 100ms 请求间隔下限作为独立用户可见交付，应在冻结源码上补真实设置 UI 输入验证并按 `VERSIONING.md` 重新评估 PATCH 候选 `0.8.1`。
+- 发布边界：未构建 Release、安装包或新分发产物，未提交 Git、创建标签、推送或发布。
+
+## 2026-12-22：共享工作区后续复验（复制路径仍未验收）
+
+- 当前版本复核：`Cargo.toml` 的 `[package].version`、`Cargo.lock` 本包记录、`CHANGELOG.md` 首标题及 README 当前版本示例均为 `0.8.1`。本轮不改版本文件；剪贴板用户路径仍失败，不能以 provider patch 或编译通过代替风险闭合，也不将未验收共享改动合并升版。
+- provider 补丁：`Cargo.toml` 通过 `[patch.crates-io]` 指向本地 `vendor/gpui-pre-windows`。独立核对依赖解析使用本地 provider；写剪贴板路径把 `WindowsPlatform::handle` 作为 HWND 传给 `OpenClipboard`，读路径仍传 `None`。Microsoft 文档说明 `OpenClipboard(NULL)` 后 `EmptyClipboard` 会把 owner 置空并使之后 `SetClipboardData` 失败；此补丁针对该可复核根因。Cargo 锁文件的 gpui-pre-windows registry 来源/checksum 被移除，本包版本仍为 0.8.1；未升级其他依赖。
+- 已通过：实现者报告 `startup::tests` 7 项通过及 `cargo check --locked` 退出 0；主代理独立运行的 `cargo test --locked log_db::request_template_tests -- --test-threads=1` 为 2 项通过。完整串行 `cargo test --locked -- --test-threads=1` 作业 `pwsh-2695d823cc7b4a94` 退出 0，原始输出 [job output](C:/Users/minis/AppData/Local/Temp/dsh-spill-HNbYpB/session-c75b6a232198/3f4da265c72c-job_output.txt) 报 `running 802 tests`；逐项输出计数为 776 `ok`、26 `ignored`、0 `FAILED`。日志末尾没有标准 `test result` 汇总行，故计数以逐项状态为据；26 个 ignored 测试（含隐藏日志中心 GUI）未计作通过。`git diff --check` 退出 0。
+- 未通过的复制用户路径：独立复跑 `hidden_lottery_network_history_search_and_detail_at_minimum_viewport` 仍在 `src/ui_log_center.rs:1370` 断言处失败，panic 于 `:1405`，报告“实际复制详情失败”。因此没有证据区分点击回调未触发与剪贴板访问被系统拒绝，不能宣称日志详情复制已修复或用户路径验收通过。
+- 平台边界：provider 自带原生剪贴板测试在有 HWND 与无 HWND 两种情形均从 `OpenClipboard` 得到 `HRESULT(0x80070005)`（Access denied）。这是本机桌面环境拒绝访问的证据，不是补丁写入成功或失败的产品结论；真实剪贴板写入尚未验证。当前缺少可用的本机剪贴板实机路径，且没有整应用 CPU/RSS/功耗 profile；不把合成微基准外推为整应用性能改善。
+- 结论与下一步：保持 `0.8.1`，暂不写入 `0.8.2`。先取得允许剪贴板访问的 Windows 运行环境，独立复验 provider 的实际写入/读取，再重跑最小视口日志详情复制路径；若路径仍失败，返工单仅针对证实失败项。确认最终共享快照后再按 `VERSIONING.md` 重新评估版本。未构建 Release/安装包、未发布、未提交 Git、未创建标签。
+
+## 2026-12-22：登录自启动归属校验续修（保持 0.8.1）
+
+- 分类：兼容性修复，候选 PATCH `0.8.2`；本轮未达到安装/启动用户路径验证条件，因此保留 `0.8.1`，不将其他共享改动一并视为验收。
+- 修复：嵌入 PowerShell 的旧任务分支不再把 `(if ...)` 作为命令执行；卸载器改用独立 `WScript.Network` COM 对象获取用户名；已有任务启用后清理旧 Run 失败时恢复原路径及启用状态；关闭时尽力获取当前 EXE，使仅存在旧 Run 项的情况能进入归属校验清理。所有同名外来任务/Run 值仍拒绝操作。
+- 最终验证：加载 `msvc-env.cmd` 后串行运行 `cargo test --locked startup::tests -- --test-threads=1`，16 通过、0 失败（`target/startup-followup-tests.log`）；随后 `cargo check --locked` 退出 0（`target/startup-followup-final-check.log`，12 项现有警告）。实际 Windows PowerShell 回归执行生产 `Owned` 函数，使用内存任务定义覆盖旧任务、标记任务、路径、外来参数和用户；在创建 Schedule.Service 之前截断，不读写真实计划任务或注册表。首轮专项 12 通过、2 失败来自回滚步骤的调用断言不一致，已修正同路径多余恢复调用并在最终16项中通过，不隐去该失败。
+- 尚缺：Inno 安装器构建及隔离安装/升级/卸载、登录自启实际路径、图片修复最终专项及通知用户路径；本轮未运行全量回归，未创建或删除真实启动项，未构建 Release/安装包、未发布。静态性能抽样无可证明瓶颈，未测 CPU/RSS/功耗，不宣称性能收益。
+
+## 2026-12-22：登录自启动续验图片专项与安装器可用性
+
+- 图片/通知专项：加载 `msvc-env.cmd` 后串行运行 `lottery_info::tests`（5 passed）、`lottery_result::tests`（16 passed）、`notification::tests`（12 passed）、`prize_image::tests`（7 passed、1 ignored，忽略项需要 Windows 图形环境）、`app_info::tests`（命令退出 0）。五组命令均未修改真实任务、注册表或用户数据。
+- Inno 可用性：当前会话 `ISCC.exe` 不在 PATH，标准 `Program Files`/`Program Files (x86)` Inno Setup 6 路径也未发现；因此未构建安装包，不能进行隔离安装/升级/卸载验证。后续需提供已安装 Inno 或单独构建环境，再以临时安装目录和隔离用户配置完成验证。
+- 版本结论：本次仅补充测试证据和工具可用性检查，不改变源码版本；安装器、登录自启真实路径仍未验收，保持 `0.8.1`，候选 PATCH `0.8.2` 不升版。未构建 Release/安装包、未发布、未提交 Git 或创建标签。
+
+## 2026-12-22：续 1 奖图、弹幕进度、详情入口与日志索引
+
+- 分类：兼容性用户可见修复及有证据的日志查询性能修复，候选 PATCH `0.8.2`；保持 `0.8.1`，因为真实桌面通知/详情路径、剪贴板及安装验收仍缺。
+- 修复：发现通知仅使用记录自身经官方 CDN 校验的奖图，不再要求无来源记录携带旧默认 URL；弹幕任务通知按 `TaskKind` 显示已尝试条数与可确定计划，勋章 `Stats` 仍按主播统计，拒绝/未知结果计尝试且写前跳过不计；勋章墙 `OpenRoomDetail` 事件接入详情桥并校验账号、主播及房间快照；日志模板 partial index 在新建及既有 v4 重开时补建。
+- 验证：`cargo check --locked` 退出 0；奖图专项 1/1；日志专项 21 passed、1 ignored；弹幕匹配专项 31 passed、1 ignored；完整串行测试与实际绘制/通知用户路径仍待运行或受 Windows 图形环境限制。旧程序 schema 白名单拒绝 v4，不能宣称无损降级。
+- 发布状态：未升版、未构建 Release/安装包、未发布、未提交或创建标签。剩余条件是完整串行回归、可执行程序中的详情/通知交互核验及安装/启动验收。

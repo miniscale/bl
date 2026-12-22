@@ -255,8 +255,11 @@ impl Api {
     pub fn result_sent_at(&self) -> Option<u64> {
         self.result_check.as_ref().map(|check| check.sent_at.load(Ordering::Relaxed)).filter(|&t| t != 0)
     }
-    fn diagnostic(&self, request: crate::logging::RequestInfo, event: LogEvent, message: impl FnOnce(&crate::model::Config) -> String) {
-        if let Some(view) = &self.logs { view.lock().unwrap().event_with_request(event, Some(request), message); }
+    fn diagnostic(&self, request: crate::logging::RequestInfo, event: LogEvent, template: Option<&str>, message: impl FnOnce(&crate::model::Config) -> String) {
+        if let Some(view) = &self.logs {
+            let template = template.map(Arc::<str>::from);
+            view.lock().unwrap().event_with_request_template(event, Some(request), template, message);
+        }
     }
     fn cookie_header(&self, base: &str) -> String {
         let cookie = self.cookie.as_ref();
@@ -478,7 +481,7 @@ impl Api {
         let admission = self.admit(path, kind).await;
         let wait = queued.elapsed().as_millis();
         if wait > 0 {
-            self.diagnostic(request, LogEvent::Queue(kind), |_| format!("{action} · 排队 {wait} 毫秒 · {}", if admission.is_ok() { "已放行" } else { "已取消" }));
+            self.diagnostic(request, LogEvent::Queue(kind), None, |_| format!("{action} · 排队 {wait} 毫秒 · {}", if admission.is_ok() { "已放行" } else { "已取消" }));
         }
         admission?;
         let mut p: Vec<(String, String)> = params.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
@@ -492,6 +495,14 @@ impl Api {
         let url = format!("{base}{path}");
         #[cfg(test)]
         let url = self.test_endpoint.as_ref().map(|base|format!("{base}{path}")).unwrap_or(url);
+        // 按目标页面选择静态 Referer。点赞 POST 需要浏览器请求中的基础跨源头；其余接口不添加 Origin。
+        let referer = if matches!(path, MEDAL_LIKE | "/xlive/rdata-interface/v1/heartbeat/webHeartBeat"
+            | "/xlive/app-ucenter/v1/fansMedal/GetActivatedMedalInfo" | "/xlive/web-ucenter/user/MedalWall") {
+            "https://t.bilibili.com/"
+        } else {
+            "https://live.bilibili.com/"
+        };
+        let template = safe_request_template(base, path, encoding, &p, referer);
         let req = match encoding {
             Encoding::Query => self.client.get(&url).query(&p),
             Encoding::Form => self.client.post(&url).form(&p),
@@ -501,13 +512,6 @@ impl Api {
                 let req = self.client.post(&url).multipart(form);
                 if path == "/msg/send" { req.query(&[("web_location", "0.0")]) } else { req }
             }
-        };
-        // 按目标页面选择静态 Referer。点赞 POST 需要浏览器请求中的基础跨源头；其余接口不添加 Origin。
-        let referer = if matches!(path, MEDAL_LIKE | "/xlive/rdata-interface/v1/heartbeat/webHeartBeat"
-            | "/xlive/app-ucenter/v1/fansMedal/GetActivatedMedalInfo" | "/xlive/web-ucenter/user/MedalWall") {
-            "https://t.bilibili.com/"
-        } else {
-            "https://live.bilibili.com/"
         };
         let req = req.header("Cookie", self.cookie_header(base))
             .header("Referer", referer)
@@ -522,7 +526,7 @@ impl Api {
         } else {
             req
         };
-        self.diagnostic(request, LogEvent::Start(kind), |_| format!("{} {action} · 准备请求", if post { "POST" } else { "GET" }));
+        self.diagnostic(request, LogEvent::Start(kind), Some(&template), |_| format!("{} {action} · 准备请求", if post { "POST" } else { "GET" }));
         // 准备日志也可能等锁。写完再读一遍实时开关和截止时间，避免用排队前的判断放行。
         if post { self.check_write()?; } else { self.guard()?; }
         let started_at = std::time::Instant::now();
@@ -542,7 +546,7 @@ impl Api {
         }
         let response_failure = response.as_ref().err().map(TransportClass::classify);
         // 此处只知道传输错误或 HTTP 状态。正文可能仍在传输，业务码和正文摘要稍后才记录。
-        self.diagnostic(request, LogEvent::End(kind), |_| {
+        self.diagnostic(request, LogEvent::End(kind), Some(&template), |_| {
             let status = match (&response, response_failure) {
                 (Ok(res), _) => format!("HTTP {}", res.status().as_u16()),
                 (Err(_), Some(class)) => format!("未收到响应 · {}", class.label()),
@@ -558,7 +562,7 @@ impl Api {
         ensure!(res.status().is_success(), "HTTP {}", res.status().as_u16());
         // 按实际收到的分块累计限制为 2 MiB。中断、超限和无效 JSON 都没有可靠的业务结果。
         let body_failure = |received: usize, reason: &str, class: Option<TransportClass>| {
-            self.diagnostic(request, LogEvent::Response(kind), |_| {
+                self.diagnostic(request, LogEvent::Response(kind), Some(&template), |_| {
                 let class = class.map_or_else(String::new, |class| format!(" · {}", class.label()));
                 format!("{action} · {received} 字节 · {reason}{class}，未保留正文")
             });
@@ -607,7 +611,7 @@ impl Api {
             let redaction = view.lock().unwrap().response_redaction(kind);
             // SPI 原始正文包含设备标识，即使用户关闭一般响应脱敏也不能把其写入日志。
             let response = redaction.map(|redact| crate::logging::ResponseBody::with_redaction(&body, redact || path == BUVID3));
-            view.lock().unwrap().log_response(request, response, |brief| {
+            view.lock().unwrap().log_response_with_template(request, response, Some(template.clone().into()), |brief| {
                 let shape = response_shape(&body["data"], brief);
                 let status = code.map_or_else(|| "业务码缺失或无效".into(), |c| format!("业务码 {c}"));
                 format!("{action} · {status} · {} 字节 · {shape}", bytes.len())
@@ -841,6 +845,128 @@ impl Api {
         self.request(Encoding::SignedForm(&query), LIVE, ANCHOR_JOIN, &params).await
     }
 }
+
+/// Request templates are independent of summaries and capped independently of the log buffer.
+const REQUEST_TEMPLATE_MAX_BYTES: usize = 8 * 1024;
+const REQUEST_TEMPLATE_OMITTED: &str = "请求模板已省略（超过安全大小上限）";
+const REDACTED_VALUE: &str = "[已隐藏]";
+const REDACTED_FIELD: &str = "[字段名已隐藏]";
+
+fn diagnostic_base(base: &str) -> Option<&'static str> {
+    match base { LIVE => Some(LIVE), MAIN => Some(MAIN), TRACE => Some(TRACE), _ => None }
+}
+
+/// A parameter name is public only when both its endpoint and name are known locally.
+/// The value is intentionally never inspected by this function.
+fn diagnostic_parameter(path: &str, name: &str) -> bool {
+    let fields: &[&str] = match path {
+        NAV | BUVID3 => &[],
+        "/x/relation" => &["fid"],
+        "/x/relation/modify" => &["fid", "act", "re_src", "csrf", "csrf_token", "visit_id"],
+        "/room/v1/Room/room_init" => &["id"],
+        "/room/v1/Room/getRoomInfoOld" => &["mid", "id"],
+        "/xlive/web-room/v1/index/getRoomBaseInfo" => &["room_ids", "req_biz"],
+        "/xlive/web-room/v1/index/getDanmuInfo" => &["id", "type"],
+        "/xlive/web-ucenter/user/MedalWall" => &["target_id"],
+        "/xlive/app-ucenter/v1/fansMedal/GetActivatedMedalInfo" => &["csrf", "platform", "target_id", "scene", "web_location"],
+        MEDAL_LIKE => &["csrf", "click_time", "room_id", "anchor_id", "uid"],
+        "/xlive/rdata-interface/v1/heartbeat/webHeartBeat" => &["hb", "pf"],
+        "/xlive/lottery-interface/v1/Anchor/Check" => &["roomid", "_"],
+        ANCHOR_JOIN => &["id", "room_id", "platform", "spm_id", "jump_from_str", "session_id", "live_statistics", "follow", "csrf", "csrf_token", "visit_id"],
+        AWARD_RECORD => &["page"],
+        "/xlive/lottery-interface/v1/popularityRedPocket/RedPocketGetWinners" => &["lot_id", "write_off_only"],
+        "/xlive/lottery-interface/v1/popularityRedPocket/RedPocketActiveList" => &["room_id"],
+        "/xlive/lottery-interface/v1/popularityRedPocket/RedPocketGetInfo" => &["room_id", "lot_id"],
+        RED_DRAW => &["uid", "ruid", "room_id", "lot_id", "spm_id", "jump_from", "session_id", "statistics", "csrf", "csrf_token", "visit_id"],
+        FOLLOW_SENDER => &["uid", "target_uid", "room_id", "spm_id", "jump_from", "session_id", "csrf", "csrf_token", "visit_id"],
+        "/msg/send" => &["bubble", "msg", "color", "mode", "room_type", "jumpfrom", "reply_mid", "reply_attr", "replay_dmid", "statistics", "reply_type", "reply_uname", "data_extend", "fontsize", "rnd", "roomid", "csrf", "csrf_token"],
+        _ => &[],
+    };
+    fields.contains(&name)
+}
+
+fn diagnostic_signed_query_name(path: &str, name: &str) -> bool {
+    path == ANCHOR_JOIN && matches!(name, "wts" | "w_rid")
+}
+
+fn template_query(query: &str, path: &str) -> String {
+    if query.is_empty() { return String::new(); }
+    if query.len() > REQUEST_TEMPLATE_MAX_BYTES { return String::new(); }
+    let mut out = String::new();
+    for (index, (name, _)) in url::form_urlencoded::parse(query.as_bytes()).enumerate() {
+        if index == 0 { out.push('?'); } else { out.push('&'); }
+        if diagnostic_signed_query_name(path, &name) { out.push_str(&name); }
+        else { out.push_str(REDACTED_FIELD); }
+        out.push('=');
+        out.push_str(REDACTED_VALUE);
+        if out.len() > REQUEST_TEMPLATE_MAX_BYTES { return String::new(); }
+    }
+    out
+}
+
+// Windows command lines use double quotes; escape embedded quotes for curl.exe's argv parser.
+fn push_curl_arg(out: &mut String, value: &str) {
+    out.push_str(" \"");
+    out.push_str(&value.replace('"', "\\\""));
+    out.push('"');
+}
+
+/// Build a non-replayable template using only static endpoint/parameter allowlists.
+/// No parameter values, cookies, CSRF tokens, signature values or dynamic names are copied.
+fn safe_request_template(base: &str, path: &str, encoding: Encoding<'_>, params: &[(String, String)], referer: &str) -> String {
+    let Some(base) = diagnostic_base(base) else { return REQUEST_TEMPLATE_OMITTED.into() };
+    let method = if encoding == Encoding::Query { "GET" } else { "POST" };
+    let Some(endpoint) = diagnostic_endpoint(path) else { return REQUEST_TEMPLATE_OMITTED.into() };
+    let query = match encoding {
+        Encoding::SignedForm(query) => template_query(query, path),
+        Encoding::Multipart if path == "/msg/send" => "?web_location=[已隐藏]".into(),
+        _ => String::new(),
+    };
+    if matches!(encoding, Encoding::SignedForm(_)) && query.is_empty() { return REQUEST_TEMPLATE_OMITTED.into(); }
+    let referer = if referer == "https://t.bilibili.com/" { "https://t.bilibili.com/" } else { "https://live.bilibili.com/" };
+    let user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/99.0.4844.84 Safari/537.36 HBPC/12.1.4.300";
+    let mut out = format!("{method} {base}{endpoint}{query}\n请求头（应用设置/客户端默认）:\nUser-Agent: {user_agent}\nAccept: */*（客户端默认）\nCookie: [已隐藏]\nReferer: {referer}\nDNT: 1\nsec-ch-ua: \" Not A;Brand\";v=\"99\", \"Chromium\";v=\"99\"\nsec-ch-ua-mobile: ?0\nsec-ch-ua-platform: \"Windows\"");
+    match encoding {
+        Encoding::Form | Encoding::SignedForm(_) => out.push_str("\nContent-Type: application/x-www-form-urlencoded"),
+        Encoding::Multipart => out.push_str("\nContent-Type: multipart/form-data; boundary=[自动生成，已隐藏]"),
+        Encoding::Query => {}
+    }
+    if path == MEDAL_LIKE && method == "POST" {
+        out.push_str("\nOrigin: https://t.bilibili.com\nAccept: application/json, text/plain, */*\nAccept-Language: [已隐藏]");
+    }
+    out.push_str("\n\ncURL（字段值与凭据已隐藏，不能直接重放）:\ncurl.exe --request ");
+    out.push_str(method);
+    push_curl_arg(&mut out, &format!("{base}{endpoint}{query}"));
+    if method == "GET" { out.push_str(" --get"); }
+    let headers = [
+        ("User-Agent", user_agent), ("Referer", referer), ("DNT", "1"),
+        ("sec-ch-ua", r#"" Not A;Brand";v="99", "Chromium";v="99""#),
+        ("sec-ch-ua-mobile", "?0"), ("sec-ch-ua-platform", r#""Windows""#),
+    ];
+    for (name, value) in headers {
+        out.push_str(" --header");
+        push_curl_arg(&mut out, &format!("{name}: {value}"));
+    }
+    out.push_str(" --header");
+    push_curl_arg(&mut out, "Cookie: [已隐藏]");
+    if path == MEDAL_LIKE && method == "POST" {
+        for (name, value) in [("Origin", "https://t.bilibili.com"), ("Accept", "application/json, text/plain, */*"), ("Accept-Language", REDACTED_VALUE)] {
+            out.push_str(" --header");
+            push_curl_arg(&mut out, &format!("{name}: {value}"));
+        }
+    }
+    for (key, _) in params {
+        let safe_key = if diagnostic_parameter(path, key) { key.as_str() } else { REDACTED_FIELD };
+        match encoding {
+            Encoding::Multipart => { out.push_str(" --form"); push_curl_arg(&mut out, &format!("{safe_key}={REDACTED_VALUE}")); }
+            _ => { out.push_str(" --data-urlencode"); push_curl_arg(&mut out, &format!("{safe_key}={REDACTED_VALUE}")); }
+        }
+        if out.len() > REQUEST_TEMPLATE_MAX_BYTES { return REQUEST_TEMPLATE_OMITTED.into(); }
+    }
+    out.push_str("\n参数值、Cookie、CSRF 与签名均未采集；复制内容适合排查/分享，不包含可重放凭据。传输层自动生成的头（如 Host、Content-Length、multipart boundary）未保存。\n");
+    if out.len() > REQUEST_TEMPLATE_MAX_BYTES { REQUEST_TEMPLATE_OMITTED.into() } else { out }
+}
+
 // 只返回已知的静态路径。动态路径、参数和签名不能进入请求摘要。
 pub(crate) fn diagnostic_endpoint(path: &str) -> Option<&'static str> {
     const PATHS: &[&str] = &[
@@ -948,6 +1074,78 @@ mod diagnostic_lookup_tests {
         assert_eq!(diagnostic_lookup("/xlive/lottery-interface/v1/popularityRedPocket/RedPocketGetInfo",
             &[("room_id", "41682".into()), ("lot_id", u64::MAX.to_string())]),
             RequestLookup { room_id: Some(41682), lottery_id: Some(u64::MAX) });
+    }
+}
+
+#[cfg(test)]
+mod request_template_tests {
+    use super::*;
+
+    #[test]
+    fn template_keeps_only_allowlisted_names_and_never_values_or_credentials() {
+        let params = vec![
+            ("fid".into(), "sentinel-user-value".into()),
+            ("csrf".into(), "sentinel-csrf-value".into()),
+            ("Cookie".into(), "sentinel-cookie-value".into()),
+            ("dynamic_field_name".into(), "sentinel-dynamic-value".into()),
+        ];
+        let template = safe_request_template(MAIN, "/x/relation/modify", Encoding::Form, &params, "https://live.bilibili.com/");
+        for sentinel in ["sentinel-user-value", "sentinel-csrf-value", "sentinel-cookie-value", "sentinel-dynamic-value"] {
+            assert!(!template.contains(sentinel));
+        }
+        assert!(template.contains("fid=[已隐藏]"));
+        assert!(template.contains("csrf=[已隐藏]"));
+        assert!(template.contains("[字段名已隐藏]=[已隐藏]"));
+        assert!(template.contains("Cookie: [已隐藏]"));
+        assert!(template.len() <= REQUEST_TEMPLATE_MAX_BYTES);
+        let curl = template.lines().find(|line| line.starts_with("curl.exe ")).unwrap();
+        assert!(!curl.contains('\r') && !curl.contains('\n'));
+        assert!(diagnostic_parameter(RED_DRAW, "room_id"));
+        assert!(!diagnostic_parameter("/x/relation", "room_id"));
+        assert!(!diagnostic_parameter("/untrusted", "fid"));
+        let get = safe_request_template(LIVE, "/xlive/web-ucenter/user/MedalWall", Encoding::Query,
+            &[("target_id".into(), "sentinel-uid".into())], "https://live.bilibili.com/");
+        assert!(get.lines().any(|line| line.starts_with("curl.exe --request GET ") && line.contains(" --get ")));
+        assert!(get.contains("target_id=[已隐藏]") && !get.contains("sentinel-uid"));
+    }
+
+    #[test]
+    fn signed_query_names_and_send_web_location_are_visible_but_values_are_hidden() {
+        let signed = safe_request_template(LIVE, ANCHOR_JOIN, Encoding::SignedForm("wts=sentinel-time&w_rid=sentinel-signature&dynamic_name=sentinel-query"), &[
+            ("id".into(), "sentinel-lottery".into()), ("room_id".into(), "sentinel-room".into()),
+            ("unknown_dynamic".into(), "sentinel-form".into()),
+        ], "https://live.bilibili.com/");
+        assert!(signed.contains("?wts=[已隐藏]&w_rid=[已隐藏]&[字段名已隐藏]=[已隐藏]"));
+        assert!(signed.contains("--request POST"));
+        assert!(!signed.contains("--get"));
+        for sentinel in ["sentinel-time", "sentinel-signature", "sentinel-query", "sentinel-lottery", "sentinel-room", "sentinel-form"] {
+            assert!(!signed.contains(sentinel));
+        }
+
+        let send = safe_request_template(LIVE, "/msg/send", Encoding::Multipart, &[("msg".into(), "sentinel-message".into())], "https://live.bilibili.com/");
+        assert!(send.contains("/msg/send?web_location=[已隐藏]"));
+        assert!(send.contains("--form \"msg=[已隐藏]\""));
+        assert!(!send.contains("sentinel-message"));
+    }
+
+    #[test]
+    fn template_allowlists_endpoints_and_enforces_a_strict_utf8_byte_limit() {
+        assert_eq!(diagnostic_endpoint("/x/relation"), Some("/x/relation"));
+        assert_eq!(diagnostic_endpoint("/x/relation?fid=123"), None);
+        assert!(diagnostic_endpoint("/private/path").is_none());
+        let huge = vec![("fid".into(), "never-read".into()); REQUEST_TEMPLATE_MAX_BYTES];
+        let template = safe_request_template(MAIN, "/x/relation/modify", Encoding::Form, &huge, "https://live.bilibili.com/");
+        assert_eq!(template, REQUEST_TEMPLATE_OMITTED);
+        assert!(template.len() <= REQUEST_TEMPLATE_MAX_BYTES);
+        assert!(!template.contains("never-read"));
+        assert_eq!(safe_request_template("https://untrusted.invalid", "/x/relation", Encoding::Query, &[], "https://live.bilibili.com/"), REQUEST_TEMPLATE_OMITTED);
+    }
+
+    #[test]
+    fn medal_like_language_header_uses_a_generic_hidden_placeholder() {
+        let template = safe_request_template(LIVE, MEDAL_LIKE, Encoding::Form, &[], "https://t.bilibili.com/");
+        assert!(template.contains("Accept-Language: [已隐藏]"));
+        assert!(!template.contains("zh-CN") && !template.contains("en-US"));
     }
 }
 
@@ -1324,7 +1522,7 @@ pub fn sign_query(params: &[(&str, String)], mix: &str, ts: u64) -> String {
         rt.block_on(async {
             let api=Api::new(String::new(),Arc::new(AtomicBool::new(false))).unwrap();
             let clone=api.clone();
-            api.set_request_gap_ms(0);assert_eq!(clone.request_gap_ms.load(Ordering::Relaxed),1500);
+            api.set_request_gap_ms(0);assert_eq!(clone.request_gap_ms.load(Ordering::Relaxed),100);
             clone.set_request_gap_ms(u64::MAX);assert_eq!(api.request_gap_ms.load(Ordering::Relaxed),10000);
             api.pace().await.unwrap();
             let first=api.gate.lock().await.last.unwrap();

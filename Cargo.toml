@@ -1,6 +1,6 @@
 [package]
 name = "bili-lottery-desktop"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 license = "MIT"
 
@@ -45,3 +45,6 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
+
+[patch.crates-io]
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }

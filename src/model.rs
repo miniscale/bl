@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex};
 /// 跨线程共享视图。持锁期间只更新或复制内存数据，不在锁内等待网络请求。
 pub type Shared = Arc<Mutex<View>>;
 
-pub const MIN_REQUEST_GAP_MS: u64 = 1_500;
-pub const MIN_MEDAL_REQUEST_GAP_MS: u64 = 500;
+pub const MIN_REQUEST_GAP_MS: u64 = 100;
+pub const MIN_MEDAL_REQUEST_GAP_MS: u64 = 100;
 pub const DEFAULT_MEDAL_REQUEST_GAP_MS: u64 = 1_500;
 pub const MAX_REQUEST_GAP_MS: u64 = 10_000;
-pub const MIN_LIKE_GAP_MS: u64 = 1_500;
+pub const MIN_LIKE_GAP_MS: u64 = 100;
 pub const DEFAULT_LIKE_GAP_MS: u64 = 5_000;
 pub fn request_gap_ms(value: u64) -> u64 {
     value.clamp(MIN_REQUEST_GAP_MS, MAX_REQUEST_GAP_MS)
@@ -60,11 +60,11 @@ pub struct Config {
     pub result_backoff: bool,
     /// 已开播房间的轮询间隔，单位为秒，并非所有房间完成一轮的时间保证。
     pub poll_seconds: u64,
-    /// 监控队列中相邻 HTTP 请求的最小启动间隔，范围为 1500–10000 毫秒。
+    /// 监控队列中相邻 HTTP 请求的最小启动间隔，范围为 100–10000 毫秒。
     pub request_gap_ms: u64,
-    /// 勋章队列独立计时，允许 500–10000 毫秒。旧配置缺少此项时默认 1500 毫秒。
+    /// 勋章队列独立计时，允许 100–10000 毫秒。旧配置缺少此项时默认 1500 毫秒。
     pub medal_request_gap_ms: u64,
-    /// 同批点赞从上一笔返回到下一笔提交至少等待 1500 毫秒。此项不受 HTTP 间隔上限约束。
+    /// 同批点赞从上一笔返回到下一笔提交至少等待 100 毫秒。此项不受 HTTP 间隔上限约束。
     pub medal_like_gap_ms: u64,
     /// 历史页每页显示 20–1000 条，调整条数不影响账本工作集或防重依据。
     pub history_display_limit: u64,
@@ -169,7 +169,7 @@ pub struct Config {
     pub ignore_level: bool,
 }
 impl Default for Config {
-    fn default() -> Self { Self { rooms: vec![], poll_seconds: 60, request_gap_ms: MIN_REQUEST_GAP_MS, history_display_limit: 300, history_retention_days: 0, close_to_tray: true, notifications_enabled: true, notify_win: true, notify_discovery: false, notify_stopped: true, notification_sound: true, notification_background_only: false, auto_anchor: false, auto_red: false, auto_follow: false,
+    fn default() -> Self { Self { rooms: vec![], poll_seconds: 60, request_gap_ms: 1500, history_display_limit: 300, history_retention_days: 0, close_to_tray: true, notifications_enabled: true, notify_win: true, notify_discovery: false, notify_stopped: true, notification_sound: true, notification_background_only: false, auto_anchor: false, auto_red: false, auto_follow: false,
         auto_start_monitor: true,
         auto_unfollow: false,
         medal_request_gap_ms: DEFAULT_MEDAL_REQUEST_GAP_MS,
@@ -374,8 +374,9 @@ pub fn room_id(text: &str) -> Option<u64> {
     #[test] fn advanced_config_bounds() {
         let mut c=Config{websocket_limit:100,offline_poll_seconds:0,min_remaining_seconds:u64::MAX,log_limit:1,..Default::default()};
         c.validate().unwrap();assert_eq!(c.websocket_limit,16);assert_eq!(c.offline_poll_seconds,30);assert_eq!(c.min_remaining_seconds,u64::MAX);assert_eq!(c.log_limit,20);
-        c.request_gap_ms=0;c.history_display_limit=0;c.validate().unwrap();assert_eq!(c.request_gap_ms,1500);assert_eq!(c.history_display_limit,20);
-        c.request_gap_ms=u64::MAX;c.history_display_limit=u64::MAX;c.validate().unwrap();assert_eq!(c.request_gap_ms,10000);assert_eq!(c.history_display_limit,1000);
+        c.request_gap_ms=99;c.medal_request_gap_ms=99;c.medal_like_gap_ms=99;c.history_display_limit=0;c.validate().unwrap();assert_eq!((c.request_gap_ms,c.medal_request_gap_ms,c.medal_like_gap_ms),(100,100,100));assert_eq!(c.history_display_limit,20);
+        c.request_gap_ms=100;c.medal_request_gap_ms=100;c.medal_like_gap_ms=100;c.validate().unwrap();assert_eq!((c.request_gap_ms,c.medal_request_gap_ms,c.medal_like_gap_ms),(100,100,100));
+        c.request_gap_ms=u64::MAX;c.medal_request_gap_ms=u64::MAX;c.medal_like_gap_ms=u64::MAX;c.history_display_limit=u64::MAX;c.validate().unwrap();assert_eq!((c.request_gap_ms,c.medal_request_gap_ms),(10000,10000));assert_eq!(c.medal_like_gap_ms,u64::MAX);assert_eq!(c.history_display_limit,1000);
         c.request_gap_ms=4200;c.history_display_limit=450;c.validate().unwrap();assert_eq!(c.request_gap_ms,4200);assert_eq!(c.history_display_limit,450);
         c.ui_refresh_seconds=0;c.validate().unwrap();assert_eq!(c.ui_refresh_seconds,1);
         c.ui_refresh_seconds=u64::MAX;c.validate().unwrap();assert_eq!(c.ui_refresh_seconds,u64::MAX);
@@ -383,6 +384,17 @@ pub fn room_id(text: &str) -> Option<u64> {
         c.result_check_seconds=u64::MAX;c.validate().unwrap();assert_eq!(c.result_check_seconds,u64::MAX);
         c.include_keywords="字".repeat(501);assert!(c.validate().is_err());c.include_keywords.clear();
         c.exclude_keywords="字".repeat(501);assert!(c.validate().is_err());
+    }
+    #[test] fn request_gap_helpers_keep_100_ms_floor_and_existing_ceiling() {
+        for normalize in [request_gap_ms, medal_request_gap_ms] {
+            assert_eq!(normalize(99), 100);
+            assert_eq!(normalize(100), 100);
+            assert_eq!(normalize(10_001), 10_000);
+        }
+    }
+    #[test] fn interval_defaults_are_unchanged() {
+        let config = Config::default();
+        assert_eq!((config.request_gap_ms, config.medal_request_gap_ms, config.medal_like_gap_ms), (1500, 1500, 5000));
     }
     #[test] fn local_log_has_calendar_time_and_stays_bounded() {
         let mut v=View::default();v.configure_logs(Arc::new(Config{log_limit:20,..Default::default()}));for _ in 0..25{v.log("test");}

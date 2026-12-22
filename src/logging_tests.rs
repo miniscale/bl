@@ -390,21 +390,45 @@ fn event_switches_and_request_stages_are_independent() {
 }
 
 #[test]
-fn merge_preserves_anchor_and_counts_only_consecutive_diagnostics_in_window() {
+fn merge_preserves_anchor_and_counts_consecutive_diagnostics_in_window() {
     let mut logs = LogBuffer::default();
     let now = Instant::now();
     // 第二条恰好命中 30 秒边界。第三条距第一条已超时，但距第二条只有 15 秒。第四条才另起一行。
     for (id, at) in [(1, 0), (2, 30), (3, 45), (4, 76)] {
-        logs.push(Start(Poll), "A] B", id, now + Duration::from_secs(at), None, None);
+        logs.push_template(
+            Start(Poll),
+            "A] B",
+            id,
+            now + Duration::from_secs(at),
+            None,
+            None,
+            None,
+        );
     }
     assert_eq!(logs.len(), 2);
     assert_eq!(logs[0].id, 1);
     assert!(logs[0].ends_with("A] B  ×3"));
-    for (id, event) in [(5, Start(Result)), (6, Always), (7, Always), (8, Start(Poll))] {
-        logs.push(event, "A] B", id, now + Duration::from_secs(77), None, None);
+    for (id, event) in [
+        (5, Start(Result)),
+        (6, Always),
+        (7, Always),
+        (8, Start(Poll)),
+    ] {
+        logs.push_template(
+            event,
+            "A] B",
+            id,
+            now + Duration::from_secs(77),
+            None,
+            None,
+            None,
+        );
     }
     assert_eq!(logs.len(), 6);
-    assert_eq!(logs.bytes, logs.iter().map(|e| e.len()).sum::<usize>());
+    assert_eq!(
+        logs.bytes,
+        logs.iter().map(|entry| entry.bytes()).sum::<usize>()
+    );
 }
 
 // 缩小容量后先淘汰网络诊断，重要行也受总额度约束；切回普通保留后恢复队首淘汰。

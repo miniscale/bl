@@ -1835,7 +1835,11 @@ mod live_time_tests;
         let mut red_info=crate::lottery_info::LotteryInfo::capture("red","",&json!({"rp_type":3}));
         red_info.host="主播 星河".into();
         let red = Record { kind: "red".into(), info:red_info, ..anchor.clone() };
-        let other_red = Record { id: 78, ..red.clone() };
+        // 发现时没有 icon_url 就不编造默认奖图；有官方来源时仍须随正确的记录身份传递。
+        let mut other_red = Record { id: 78, ..red.clone() };
+        other_red.info = crate::lottery_info::LotteryInfo::capture("red", "主播 星河", &json!({
+            "rp_type":3,"icon_url":"//i0.hdslb.com/bfs/live/red.png"
+        }));
         for row in [&anchor, &red, &other_red] { notify_discovery(row, &cfg, &view); }
         let state = view.lock().unwrap();
         let anchor_key = crate::notification::RecordId::new(&anchor);
@@ -1853,8 +1857,8 @@ mod live_time_tests;
             assert_eq!(notice.title,"发现新抽奖");
             assert_eq!(notice.body,format!("主播 星河 · {label} · test"));
             assert_eq!(notice.kind, kind);
-            assert_eq!(notice.image_url.as_deref(),matches!(kind,crate::notification::Kind::RedDiscovery(_))
-                .then_some("https://i0.hdslb.com/bfs/live/3ac6dc0ee94f052aa58a502762ab4c8ea77e07f3.png"));
+            assert_eq!(notice.image_url.as_deref(),(kind == crate::notification::Kind::RedDiscovery(other_key))
+                .then_some("https://i0.hdslb.com/bfs/live/red.png"));
             assert_eq!(notice.kind.target(), crate::notification::Target::Record(match kind {
                 crate::notification::Kind::Discovery(key) | crate::notification::Kind::RedDiscovery(key) => key,
                 _ => unreachable!(),

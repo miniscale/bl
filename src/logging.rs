@@ -173,6 +173,8 @@ pub struct LogEntry {
     room: Option<u64>,
     pub request: Option<RequestInfo>,
     pub response: Option<ResponseBody>,
+    /// Safe request shape; parameter values, cookies and signatures are never retained.
+    pub request_template: Option<Arc<str>>,
     archived_body: bool,
     line: Arc<str>,
     last: Instant,
@@ -202,7 +204,9 @@ impl LogEntry {
     }
 
     fn bytes(&self) -> usize {
-        self.line.len() + self.response.as_ref().map_or(0, |body| body.json().len())
+        self.line.len()
+            .saturating_add(self.response.as_ref().map_or(0, |body| body.json().len()))
+            .saturating_add(self.request_template.as_ref().map_or(0, |template| template.len()))
     }
 }
 
@@ -336,11 +340,11 @@ impl LogBuffer {
         }
     }
 
-    fn push(&mut self, event: LogEvent, message: &str, id: u64, now: Instant, request: Option<RequestInfo>, response: Option<ResponseBody>) {
-        self.push_entry(event, message, id, now, request, response, None);
+    fn push_template(&mut self, event: LogEvent, message: &str, id: u64, now: Instant, request: Option<RequestInfo>, response: Option<ResponseBody>, request_template: Option<Arc<str>>) {
+        self.push_entry(event, message, id, now, request, response, request_template, None);
     }
 
-    fn push_entry(&mut self, event: LogEvent, message: &str, id: u64, now: Instant, request: Option<RequestInfo>, response: Option<ResponseBody>, room: Option<u64>) {
+    fn push_entry(&mut self, event: LogEvent, message: &str, id: u64, now: Instant, request: Option<RequestInfo>, response: Option<ResponseBody>, request_template: Option<Arc<str>>, room: Option<u64>) {
         let cfg = &self.config;
         let mut body = message;
         let mut marker = "";
@@ -386,14 +390,15 @@ impl LogBuffer {
             self.pending_warning = Some(LogWarning { id: Some(row_id), line: line.clone() });
         }
         let archived_body = persist_body && response.is_some();
-        let entry = LogEntry { id: row_id, event, timestamp, restored: false, room, request, response, line, last: now, repeats, body_len, archived_body };
+        let entry = LogEntry { id: row_id, event, timestamp, restored: false, room, request, response, request_template: request_template.clone(), line, last: now, repeats, body_len, archived_body };
         if let Some(archive) = &self.archive {
             // 网络摘要与响应正文分别受额外保存开关控制；正文遵循采集时的脱敏设置，摘要入库前还会二次脱敏。
             if cfg.log_persist && (event.priority() != 0 || cfg.log_network_persist) {
                 archive.append(Row { id: row_id, timestamp,
                     category: event.category().into(), line: entry.searchable_line(), request_id: request.map(|r| r.id),
                     request,
-                    response: entry.response.clone().filter(|_| persist_body), ..Default::default() });
+                    response: entry.response.clone().filter(|_| persist_body),
+                    request_template: request_template.as_ref().map(|template| template.to_string()), ..Default::default() });
             }
         }
         self.bytes += entry.bytes();
@@ -418,13 +423,15 @@ impl View {
         self.logs.layout_revision += 1;
         let limit = self.logs.config.log_limit.min(MAX_LOG_LIMIT);
         for (index, row) in rows.into_iter().take(limit).enumerate() {
-            if self.logs.entries.len() >= limit || self.logs.bytes + row.line.len() > BYTE_BUDGET { break; }
+            let row_bytes = row.line.len().saturating_add(row.request_template.as_ref().map_or(0, String::len));
+            if self.logs.entries.len() >= limit || self.logs.bytes.saturating_add(row_bytes) > BYTE_BUDGET { break; }
             let event = crate::log_archive::restore_event(&row.category);
-            self.logs.bytes += row.line.len();
+            self.logs.bytes += row_bytes;
             // 不走事件入口，避免重写历史、重发旧警告或和本次请求合并。
             self.logs.entries.push_front(LogEntry { id: (MAX_LOG_LIMIT-index) as u64, event,
                 timestamp: row.timestamp, restored: true, room: None,
-                request: None, response: None, line: row.line.into(), last: Instant::now(), repeats: 1, body_len: 0, archived_body: false });
+                request: None, response: None, request_template: row.request_template.map(Into::into),
+                line: row.line.into(), last: Instant::now(), repeats: 1, body_len: 0, archived_body: false });
         }
         self.revision += 1;
     }
@@ -469,7 +476,7 @@ impl View {
     pub fn room_event(&mut self, event: LogEvent, room: u64, message: &str) {
         if !event.enabled(&self.logs.config) { return; }
         self.revision += 1;
-        self.logs.push_entry(event, message, self.revision, Instant::now(), None, None, Some(room));
+        self.logs.push_entry(event, message, self.revision, Instant::now(), None, None, None, Some(room));
     }
 
     pub(crate) fn winner_log_limit(&self) -> Option<usize> {
@@ -497,10 +504,14 @@ impl View {
     }
 
     pub fn event_with_request<S: AsRef<str>>(&mut self, event: LogEvent, request: Option<RequestInfo>, message: impl FnOnce(&Config) -> S) {
+        self.event_with_request_template(event, request, None, message);
+    }
+
+    pub fn event_with_request_template<S: AsRef<str>>(&mut self, event: LogEvent, request: Option<RequestInfo>, request_template: Option<Arc<str>>, message: impl FnOnce(&Config) -> S) {
         if !event.enabled(&self.logs.config) { return; }
         let text = message(&self.logs.config);
         self.revision += 1;
-        self.logs.push(event, text.as_ref(), self.revision, Instant::now(), request, None);
+        self.logs.push_template(event, text.as_ref(), self.revision, Instant::now(), request, None, request_template);
     }
 
     pub fn wants_response_body(&self, kind: RequestKind) -> bool {
@@ -513,12 +524,74 @@ impl View {
     }
 
     pub fn log_response(&mut self, request: RequestInfo, response: Option<ResponseBody>, summary: impl FnOnce(bool) -> String) {
+        self.log_response_with_template(request, response, None, summary);
+    }
+
+    pub fn log_response_with_template(&mut self, request: RequestInfo, response: Option<ResponseBody>, request_template: Option<Arc<str>>, summary: impl FnOnce(bool) -> String) {
         let event = LogEvent::Response(request.kind);
         if !event.enabled(&self.logs.config) { return; }
         // 生成正文期间可能已切回摘要模式，写入时再次读取配置并丢弃不再需要的正文引用。
         let brief = self.logs.config.log_response_summary;
         self.revision += 1;
-        self.logs.push(event, &summary(brief), self.revision, Instant::now(), Some(request), response.filter(|_| !brief));
+        self.logs.push_template(event, &summary(brief), self.revision, Instant::now(), Some(request), response.filter(|_| !brief), request_template);
+    }
+}
+
+#[cfg(test)]
+mod request_template_restore_budget_tests {
+    use super::BYTE_BUDGET;
+    use crate::{log_archive::Row, logging::LogEvent, model::{Config, View}};
+    use std::sync::Arc;
+
+    #[test]
+    fn restored_template_bytes_share_the_line_budget_and_accept_exact_boundary() {
+        let config = Arc::new(Config { log_restore: true, ..Default::default() });
+        let mut exact = View::default();
+        exact.configure_logs(config.clone());
+        exact.restore_logs(vec![Row {
+            line: "x".repeat(BYTE_BUDGET - 3),
+            request_template: Some("abc".into()),
+            ..Default::default()
+        }]);
+        assert_eq!(exact.logs.len(), 1);
+        assert_eq!(exact.logs.bytes, BYTE_BUDGET);
+
+        let mut over = View::default();
+        over.configure_logs(config);
+        over.restore_logs(vec![Row {
+            line: "x".repeat(BYTE_BUDGET - 2),
+            request_template: Some("abc".into()),
+            ..Default::default()
+        }]);
+        assert!(over.logs.is_empty());
+        assert_eq!(over.logs.bytes, 0);
+    }
+
+    #[test]
+    fn restore_skips_over_budget_template_but_keeps_plain_history_and_new_logs() {
+        let config = Arc::new(Config { log_restore: true, ..Default::default() });
+
+        let mut plain = View::default();
+        plain.configure_logs(config.clone());
+        plain.restore_logs(vec![Row { line: "old history".into(), ..Default::default() }]);
+        assert_eq!(plain.logs.len(), 1);
+        assert!(plain.logs[0].restored);
+        assert_eq!(plain.logs[0].request_template, None);
+
+        let mut live = View::default();
+        live.configure_logs(config);
+        live.event(LogEvent::Always, "new log has priority");
+        let live_line = live.logs[0].line.clone();
+        let live_bytes = live.logs.bytes;
+        live.restore_logs(vec![Row {
+            line: "x".repeat(BYTE_BUDGET - 1),
+            request_template: Some("t".into()),
+            ..Default::default()
+        }]);
+        assert_eq!(live.logs.len(), 1);
+        assert_eq!(live.logs[0].line, live_line);
+        assert!(!live.logs[0].restored);
+        assert_eq!(live.logs.bytes, live_bytes);
     }
 }
 

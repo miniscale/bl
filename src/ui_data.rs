@@ -139,6 +139,41 @@ pub fn log_response<'a>(line: &crate::logging::LogEntry, rows: &'a [crate::loggi
         .find_map(|row| row.response.as_ref().map(|body| body.json()))
 }
 
+/// 请求模板随任一同次网络阶段保存；不能依赖相邻行或被筛选后的显示顺序关联。
+pub fn log_request_template<'a>(line: &crate::logging::LogEntry, rows: &'a [crate::logging::LogEntry]) -> Option<&'a str> {
+    let request = line.request?;
+    rows.iter().filter(|row| row.request == Some(request))
+        .find_map(|row| row.request_template.as_deref())
+}
+
+#[cfg(test)]
+mod request_template_lookup_tests {
+    use super::log_request_template;
+    use crate::{logging::{LogEvent, RequestInfo, RequestKind}, model::{Config, View}};
+    use std::sync::Arc;
+
+    #[test]
+    fn template_is_associated_only_with_the_same_request_info() {
+        let mut view = View::default();
+        view.configure_logs(Arc::new(Config {
+            log_level: "all".into(), log_requests: true, log_request_start: true,
+            log_request_end: true, ..Default::default()
+        }));
+        let first = RequestInfo {
+            id: 100, encoding: "POST · 表单", endpoint: Some("/x/relation/modify"),
+            kind: RequestKind::Write, fields: 3, lookup: Default::default(),
+        };
+        let other = RequestInfo { id: 101, ..first };
+        view.event_with_request(LogEvent::Start(RequestKind::Write), Some(first), |_| "first start");
+        view.event_with_request_template(LogEvent::End(RequestKind::Write), Some(first), Some(Arc::from("safe request template")), |_| "first end");
+        view.event_with_request(LogEvent::Start(RequestKind::Write), Some(other), |_| "other start");
+        let rows = view.logs.iter().cloned().collect::<Vec<_>>();
+        assert_eq!(log_request_template(&rows[0], &rows), Some("safe request template"));
+        assert_eq!(log_request_template(&rows[2], &rows), None);
+        assert_eq!(log_request_template(&rows[2], &rows[..2]), None);
+    }
+}
+
 /// 只有打开弹窗时才排版。限制缩进展开后的大小，剪贴板直接使用完整的脱敏 JSON。
 pub fn response_preview(json: &str) -> String {
     const LIMIT: usize = 64 * 1024;
@@ -294,6 +329,27 @@ mod tests {
         assert_eq!(log_response(&rows[1], &rows).unwrap(), small.to_string());
         assert!(response_preview(log_response(&rows[2], &rows).unwrap()).contains("\n  \"code\""));
         assert_eq!(log_response(&rows[0], &rows[..3]), None);
+    }
+
+    #[test]
+    fn request_template_copy_matches_interleaved_stages_by_request_identity() {
+        use crate::{logging::{LogEvent::*, RequestInfo, RequestKind::Poll}, model::{Config, View}};
+        use std::sync::Arc;
+
+        let mut view = View::default();
+        view.configure_logs(Config { log_requests: true, ..Default::default() }.into());
+        let first = RequestInfo { id: 31, kind: Poll, encoding: "GET", fields: 1, endpoint: Some("/test"), lookup: Default::default() };
+        let interleaved = RequestInfo { id: 32, ..first };
+        view.event_with_request_template(Start(Poll), Some(first), None, |_| "first start");
+        view.event_with_request_template(Start(Poll), Some(interleaved), Some(Arc::<str>::from("wrong request template")), |_| "interleaved");
+        view.event_with_request_template(End(Poll), Some(first), Some(Arc::<str>::from("safe first template")), |_| "first end");
+
+        let rows = view.logs.iter().cloned().collect::<Vec<_>>();
+        assert_eq!(log_request_template(&rows[0], &rows).unwrap(), "safe first template");
+        assert_eq!(log_request_template(&rows[2], &rows).unwrap(), "safe first template");
+        assert_eq!(log_request_template(&rows[1], &rows).unwrap(), "wrong request template");
+        assert_eq!(log_request_template(&rows[1], &rows[..1]), None);
+        assert_eq!(log_request_template(&rows[1], &[]), None);
     }
 
     #[test]

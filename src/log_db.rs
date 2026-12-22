@@ -57,6 +57,25 @@ CREATE TRIGGER logs_fts_update AFTER UPDATE OF line,seq ON logs BEGIN
     INSERT INTO logs_fts(rowid,folded) VALUES(new.seq,logs_fold(new.line));
 END;
 PRAGMA user_version=3;";
+// Safe request templates contain only an allowlisted endpoint/header set and redacted field placeholders.
+// Old history remains readable; request templates are absent for records written by earlier versions.
+const REQUEST_TEMPLATE_SCHEMA: &str = "
+ALTER TABLE logs ADD COLUMN request_template TEXT;
+PRAGMA user_version=4;";
+// Also installed on existing v4 databases, without changing their schema version.
+const REQUEST_TEMPLATE_INDEX: &str = "
+CREATE INDEX IF NOT EXISTS logs_template ON logs(run,request_id,seq)
+WHERE request_template IS NOT NULL AND request_template<>'';";
+const REQUEST_TEMPLATE_QUERY: &str = "SELECT CASE
+    WHEN selected.request_id IS NULL THEN NULLIF(selected.request_template,'')
+    ELSE (
+        SELECT associated.request_template FROM logs AS associated
+        WHERE associated.run=selected.run AND associated.request_id=selected.request_id
+          AND associated.request_template IS NOT NULL AND associated.request_template<>''
+        ORDER BY associated.seq ASC LIMIT 1
+    )
+END
+FROM logs AS selected WHERE selected.seq=?";
 const ORDER: &str = "ORDER BY at DESC, seq DESC";
 
 // 每次打开分配新的 run，并固定 previous 为打开时最后一个有日志的运行；空启动不会遮住旧历史。
@@ -66,6 +85,143 @@ pub struct LogDb {
     run: i64,
     previous: i64,
     last_page: Option<PageCursor>,
+}
+
+#[cfg(test)]
+mod request_template_tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Result<Self> {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "bili-log-template-{}-{}-{}",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    fn request_row(id: u64, timestamp: i64, request_id: Option<u64>, template: Option<&str>) -> Row {
+        Row {
+            id,
+            timestamp,
+            category: "网络".into(),
+            line: format!("phase-{id}"),
+            request_id,
+            request_template: template.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn template_reads_across_same_request_stages_but_not_runs_or_unlinked_rows() -> Result<()> {
+        let dir = TempDir::new()?;
+        let mut first = LogDb::open(&dir.0)?;
+        first.write(&[
+            request_row(1, 1, Some(77), None),
+            request_row(2, 2, Some(77), Some("safe template for request 77")),
+            request_row(3, 3, Some(88), None),
+            request_row(4, 4, None, Some("standalone template")),
+            request_row(5, 5, None, None),
+        ])?;
+        let page = first.query(&Filter::default(), 0, 10)?;
+        let phase_one = page.rows.iter().find(|row| row.id == 1).unwrap().seq;
+        let unrelated = page.rows.iter().find(|row| row.id == 3).unwrap().seq;
+        let standalone = page.rows.iter().find(|row| row.id == 4).unwrap().seq;
+        let unlinked_empty = page.rows.iter().find(|row| row.id == 5).unwrap().seq;
+        assert_eq!(first.request_template(phase_one)?.as_deref(), Some("safe template for request 77"));
+        assert_eq!(first.request_template(unrelated)?, None);
+        assert_eq!(first.request_template(standalone)?.as_deref(), Some("standalone template"));
+        assert_eq!(first.request_template(unlinked_empty)?, None);
+        drop(first);
+
+        let mut second = LogDb::open(&dir.0)?;
+        second.write(&[request_row(1, 6, Some(77), None)])?;
+        let current = second.query(&Filter::default(), 0, 10)?;
+        let current_phase = current.rows.iter().find(|row| row.id == 1).unwrap().seq;
+        assert_eq!(second.request_template(current_phase)?, None);
+        assert_eq!(second.request_template(phase_one)?.as_deref(), Some("safe template for request 77"));
+        Ok(())
+    }
+
+    // EXPLAIN uses the production query and this project's bundled rusqlite, not system SQLite.
+    fn assert_template_plan(db: &LogDb) -> Result<()> {
+        let mut stmt = db.db.prepare(&format!("EXPLAIN QUERY PLAN {REQUEST_TEMPLATE_QUERY}"))?;
+        let plan = stmt.query_map([1_i64], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(plan.iter().any(|line| line.contains("SEARCH associated USING INDEX logs_template")), "{plan:?}");
+        assert!(!plan.iter().any(|line| line.contains("TEMP B-TREE")), "{plan:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn template_index_is_used_and_backfilled_on_existing_v4_reopen() -> Result<()> {
+        let dir = TempDir::new()?;
+        let mut db = LogDb::open(&dir.0)?;
+        assert_template_plan(&db)?;
+        db.write(&[
+            request_row(1, 1, Some(77), None),
+            request_row(2, 2, Some(77), Some("")),
+            request_row(3, 3, Some(77), Some("earliest")),
+            request_row(4, 4, Some(77), Some("later")),
+            request_row(5, 5, None, Some("")),
+        ])?;
+        let seq: i64 = db.db.query_row("SELECT seq FROM logs WHERE id=1", [], |r| r.get(0))?;
+        assert_eq!(db.request_template(seq)?.as_deref(), Some("earliest"));
+        // Reproduce an existing v4 database created before the index was introduced.
+        db.db.execute_batch("DROP INDEX logs_template;")?;
+        assert_eq!(schema_version(&db.db)?, 4);
+        drop(db);
+        for _ in 0..2 {
+            let reopened = LogDb::open(&dir.0)?;
+            assert_eq!(schema_version(&reopened.db)?, 4);
+            assert_template_plan(&reopened)?;
+            assert_eq!(reopened.request_template(seq)?.as_deref(), Some("earliest"));
+            assert_eq!(reopened.db.query_row("SELECT count(*) FROM logs", [], |r| r.get::<_, i64>(0))?, 5);
+        }
+        let mut db = LogDb::open(&dir.0)?;
+        // Deletion and replacement must update partial-index membership and earliest-seq selection.
+        db.db.execute("DELETE FROM logs WHERE id=3", [])?;
+        assert_eq!(db.request_template(seq)?.as_deref(), Some("later"));
+        db.run = db.db.query_row("SELECT run FROM logs WHERE seq=?", [seq], |r| r.get(0))?;
+        db.write(&[request_row(4, 6, Some(77), Some(""))])?;
+        assert_eq!(db.request_template(seq)?, None);
+        let empty: i64 = db.db.query_row("SELECT seq FROM logs WHERE id=5", [], |r| r.get(0))?;
+        assert_eq!(db.request_template(empty)?, None);
+        db.db.execute("DELETE FROM logs WHERE seq=?", [seq])?;
+        assert_eq!(db.request_template(seq)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_v2_to_v4_migration_rolls_back_intermediate_v3_objects() -> Result<()> {
+        let dir = TempDir::new()?;
+        let old = Connection::open(dir.0.join("logs.db"))?;
+        old.execute_batch(SCHEMA)?;
+        old.execute_batch("UPDATE log_state SET run=8;")?;
+        old.execute_batch(RESPONSE_SCHEMA)?;
+        // Simulate a damaged v2 database: the column exists but the schema marker did not advance.
+        // v2→v3 succeeds in the open transaction; v3→v4 then fails on the duplicate column.
+        old.execute_batch("ALTER TABLE logs ADD COLUMN request_template TEXT; INSERT INTO logs(run,id,at,category,line) VALUES(8,1,10,'网络','preserve');")?;
+        drop(old);
+        assert!(LogDb::open(&dir.0).is_err());
+        let check = Connection::open(dir.0.join("logs.db"))?;
+        assert_eq!(schema_version(&check)?, 2);
+        assert_eq!(check.query_row("SELECT run FROM log_state", [], |row| row.get::<_, i64>(0))?, 8);
+        assert_eq!(check.query_row("SELECT count(*) FROM logs", [], |row| row.get::<_, usize>(0))?, 1);
+        assert!(check.prepare("SELECT * FROM logs_fts").is_err());
+        assert!(check.prepare("SELECT * FROM log_stats").is_err());
+        Ok(())
+    }
 }
 
 // 只缓存最近一页的统计与首尾排序键。相同筛选、序号上限和 data_version 下，相邻页才可改用游标定位。
@@ -93,7 +249,7 @@ fn schema_version(db: &Connection) -> Result<i64> {
         ensure!(empty, "日志库包含未知表结构");
         return Ok(0);
     }
-    ensure!(app == 0x424c4f47 && matches!(version, 1 | 2 | 3), "日志库来源或版本不匹配");
+    ensure!(app == 0x424c4f47 && matches!(version, 1 | 2 | 3 | 4), "日志库来源或版本不匹配");
     Ok(version)
 }
 
@@ -108,6 +264,8 @@ fn decode(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         request_id: r.get::<_, Option<i64>>(5)?.map(|id| id as u64),
         request: None,
         response: None,
+        // 分页不加载详情模板；历史详情按选中 seq 通过 Archive.request_template 懒加载。
+        request_template: None,
     })
 }
 
@@ -160,6 +318,10 @@ impl LogDb {
         if version < 3 {
             tx.execute_batch(SEARCH_SCHEMA)?;
         }
+        if version < 4 {
+            tx.execute_batch(REQUEST_TEMPLATE_SCHEMA)?;
+        }
+        tx.execute_batch(REQUEST_TEMPLATE_INDEX)?;
         // 空会话不计入历史。固定运行号，删除上次日志后也不会误选更早的会话。
         let previous = tx.query_row("SELECT coalesce(max(run),0) FROM logs", [], |r| r.get(0))?;
         let run = tx.query_row("UPDATE log_state SET run=run+1 RETURNING run", [], |r| {
@@ -184,7 +346,7 @@ impl LogDb {
         {
             // 合并后也分配新序号，已确认的范围不能删除同秒内新写入的内容。
             let mut insert = tx.prepare_cached(
-                "INSERT OR REPLACE INTO logs(run,id,at,category,line,request_id,response) VALUES(?,?,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO logs(run,id,at,category,line,request_id,response,request_template) VALUES(?,?,?,?,?,?,?,?)",
             )?;
             for row in rows {
                 insert.execute(params![
@@ -194,7 +356,8 @@ impl LogDb {
                     row.category,
                     row.line,
                     row.request_id.map(|id| id as i64),
-                    row.response.as_ref().map(|body| body.json())
+                    row.response.as_ref().map(|body| body.json()),
+                    row.request_template.as_deref()
                 ])?;
             }
         }
@@ -212,6 +375,14 @@ impl LogDb {
              WHERE selected.seq=? AND body.response IS NOT NULL LIMIT 1",
             [seq], |r| r.get(0),
         ).optional()?)
+    }
+
+    pub fn request_template(&self, seq: i64) -> Result<Option<String>> {
+        self.db.query_row(
+            REQUEST_TEMPLATE_QUERY,
+            [seq], |row| row.get(0),
+        )
+            .optional().map(Option::flatten).context("读取脱敏请求模板失败")
     }
 
     /// 从上次有记录的运行中由新到旧读取摘要。同时限制条数和累计字节，恢复时不加载响应正文。
@@ -458,13 +629,15 @@ impl LogDb {
             let mut n = 0;
             {
                 let mut stmt = tx.prepare_cached(
-                    "SELECT octet_length(line),coalesce(octet_length(response),0) FROM logs ORDER BY at,seq LIMIT 65536",
+                    "SELECT octet_length(line),coalesce(octet_length(response),0),coalesce(octet_length(request_template),0)
+                     FROM logs ORDER BY at,seq LIMIT 65536",
                 )?;
                 let mut rows = stmt.query([])?;
                 while let Some(r) = rows.next()? {
                     n += 1;
                     let freed = r.get::<_, u64>(0)?.saturating_mul(12)
                         .saturating_add(r.get::<_, u64>(1)?)
+                        .saturating_add(r.get::<_, u64>(2)?)
                         .saturating_add(160);
                     excess = excess.saturating_sub(freed);
                     if excess == 0 {
@@ -602,7 +775,8 @@ mod tests {
         assert_eq!(previous[0].line, "旧请求 #10");
         assert_eq!(previous[0].request_id, None);
         assert_eq!(db.response(previous[0].seq)?, None);
-        assert_eq!(schema_version(&db.db)?, 3);
+        assert_eq!(schema_version(&db.db)?, 4);
+        assert_eq!(db.request_template(previous[0].seq)?, None);
         assert!(db.db.prepare("SELECT lookup_room,lookup_lottery FROM logs").is_err());
         Ok(())
     }
@@ -1072,7 +1246,7 @@ mod tests {
         Ok(())
     }
 
-    // 从真实二版结构回填三版索引与计数；多次重新打开不能重复回填，也不能改变已有正文关联。
+    // 从真实二版结构升级到四版：回填搜索索引和 nullable 模板列，重开不重复迁移且保留正文。
     #[test]
     fn version_two_upgrade_backfills_search_once_and_keeps_data() -> Result<()> {
         let dir = Temp::new()?;
@@ -1088,8 +1262,10 @@ mod tests {
         )?;
         drop(old);
         let mut db = LogDb::open(&dir.0)?;
-        assert_eq!(schema_version(&db.db)?, 3);
+        assert_eq!(schema_version(&db.db)?, 4);
+        assert!(db.db.prepare("SELECT request_template FROM logs").is_ok());
         assert_eq!(db.response(2)?.as_deref(), Some("{}"));
+        assert_eq!(db.request_template(2)?, None);
         assert_eq!(db.query(&Filter::default(), 0, 10)?.count, 3);
         assert_eq!(db.query(&Filter { previous: true, ..Default::default() }, 0, 10)?.total, 3);
         let needle = Filter { keyword: "needle".into(), ..Default::default() };
@@ -1101,7 +1277,8 @@ mod tests {
 
         for _ in 0..2 {
             let mut reopened = LogDb::open(&dir.0)?;
-            assert_eq!(schema_version(&reopened.db)?, 3);
+            assert_eq!(schema_version(&reopened.db)?, 4);
+            assert_eq!(reopened.request_template(2)?, None);
             let all = reopened.query(&Filter::default(), 0, 10)?;
             assert_eq!(all.count, 3);
             let again = reopened.query(&needle, 0, 10)?;
@@ -1269,7 +1446,7 @@ mod tests {
 
     // 直接打开已经发布的三版库：fixture 不复用本模块的 schema 常量，验证旧数据的检索、正文隔离、导出和删除。
     #[test]
-    fn existing_schema_three_fixture_reopens_without_migration_and_keeps_operations_scoped() -> Result<()> {
+    fn existing_schema_three_fixture_migrates_to_v4_and_keeps_operations_scoped() -> Result<()> {
         let dir = Temp::new()?;
         let path = dir.0.join("logs.db");
         let old = Connection::open(&path)?;
@@ -1357,16 +1534,24 @@ mod tests {
         let before = schema_snapshot(&old)?;
         assert_eq!(before.0, 1112297287);
         assert_eq!(before.1, 3);
+        assert!(!before.2.iter().any(|column| column.starts_with("request_template:")));
         drop(old);
 
         let mut db = LogDb::open(&dir.0)?;
-        assert_eq!(schema_snapshot(&db.db)?, before);
+        let after = schema_snapshot(&db.db)?;
+        assert_eq!(after.0, before.0);
+        assert_eq!(after.1, 4);
+        assert_eq!(&after.2[..before.2.len()], before.2.as_slice());
+        assert_eq!(after.2.last().map(String::as_str), Some("request_template:TEXT:0"));
+        let objects_without_logs_table = |objects: &[String]| objects.iter().filter(|object| !object.starts_with("table:logs:") && !object.starts_with("index:logs_template:")).cloned().collect::<Vec<_>>();
+        assert_eq!(objects_without_logs_table(&after.3), objects_without_logs_table(&before.3));
         assert_index_synced(&db)?;
 
         let all = db.query(&Filter::default(), 0, 20)?;
         assert_eq!(all.count, 4);
         let unrelated = all.rows.iter().find(|row| row.line == "unrelated row").unwrap();
         assert_eq!(db.response(unrelated.seq)?.as_deref(), Some("{\"body\":\"fixture-unrelated\"}"));
+        assert_eq!(db.request_template(unrelated.seq)?, None);
 
         let needle = Filter { keyword: "needle".into(), ..Default::default() };
         let hits = db.query(&needle, 0, 20)?;
@@ -1391,11 +1576,13 @@ mod tests {
         assert_eq!(db.query(&needle, 0, 20)?.total, 0);
         assert_eq!(db.response(run4.seq)?, None);
         assert_eq!(db.response(run5.seq)?, None);
-        assert_eq!(schema_snapshot(&db.db)?, before);
+        assert_eq!(schema_snapshot(&db.db)?.1, 4);
         drop(db);
 
         let mut reopened = LogDb::open(&dir.0)?;
-        assert_eq!(schema_snapshot(&reopened.db)?, before);
+        let reopened_schema = schema_snapshot(&reopened.db)?;
+        assert_eq!(reopened_schema.1, 4);
+        assert_eq!(reopened_schema.2.iter().filter(|column| column.starts_with("request_template:")).count(), 1);
         assert_index_synced(&reopened)?;
         let remaining = reopened.query(&Filter::default(), 0, 20)?;
         assert_eq!(remaining.count, 2);

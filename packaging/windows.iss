@@ -60,8 +60,10 @@ Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app
 // LOCALAPPDATA 下的账号、配置、数据库和备份不会被卸载器删除。
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  RunValue, ExePath, LinkPath: String;
-  Shell, Link: Variant;
+  RunValue, ExePath, LinkPath, UserId, UserDomain, Description, ActionPath,
+    ActionName, ActionArgs, WorkingDirectory: String;
+  Shell, Link, Network, Service, Folder, Task, Definition, Action, Trigger: Variant;
+  TaskOwned: Boolean;
 begin
   if CurUninstallStep <> usUninstall then Exit;
   ExePath := ExpandConstant('{app}\{#AppExe}');
@@ -71,6 +73,49 @@ begin
     if (CompareText(RunValue, '"' + ExePath + '"') = 0) or
        (CompareText(RunValue, ExePath) = 0) then
       RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#AppName}');
+  end;
+  // Validate the exact action, current user, logon trigger and elevation before deleting.
+  // The Task Scheduler API has no compare-and-swap delete; a narrow race remains after this check.
+  TaskOwned := False;
+  try
+    Network := CreateOleObject('WScript.Network');
+    UserId := Network.UserName;
+    UserDomain := Network.UserDomain;
+    if UserDomain <> '' then UserId := UserDomain + '\' + UserId;
+    Service := CreateOleObject('Schedule.Service');
+    Service.Connect();
+    Folder := Service.GetFolder('\');
+    Task := Folder.GetTask('BiliLotteryRust-AutoStart');
+    Definition := Task.Definition;
+    if (Definition.Actions.Count = 1) and (Definition.Triggers.Count = 1) then
+    begin
+      Action := Definition.Actions.Item(1);
+      Trigger := Definition.Triggers.Item(1);
+      ActionPath := Action.Path;
+      ActionName := ExtractFileName(ActionPath);
+      ActionArgs := Action.Arguments;
+      WorkingDirectory := Action.WorkingDirectory;
+      Description := Definition.RegistrationInfo.Description;
+      TaskOwned := (CompareText(Definition.Principal.UserId, UserId) = 0) and
+        (CompareText(Trigger.UserId, UserId) = 0) and
+        (Definition.Principal.LogonType = 3) and
+        (Definition.Principal.RunLevel = 1) and (Trigger.Type = 9) and
+        (ActionArgs = '') and
+        (((CompareText(Description, 'BiliLotteryRust login task v2') = 0) and
+          (CompareText(ActionName, '{#AppExe}') = 0)) or
+         ((Description = '') and (CompareText(ActionPath, ExePath) = 0))) and
+        ((WorkingDirectory = '') or (CompareText(WorkingDirectory, ExtractFileDir(ActionPath)) = 0));
+    end;
+    if TaskOwned then
+    begin
+      Folder.DeleteTask('BiliLotteryRust-AutoStart', 0);
+      Log('Deleted verified BiliLotteryRust login task.');
+    end
+    else
+      Log('Preserved scheduled task because ownership or definition validation failed.');
+  except
+    // A missing task is harmless. Any inspection/deletion error is fail-closed.
+    Log('Preserved scheduled task because ownership could not be verified or task inspection failed.');
   end;
   LinkPath := ExpandConstant('{userprograms}\{#AppName}.lnk');
   if FileExists(LinkPath) then

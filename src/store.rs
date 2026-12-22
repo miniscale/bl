@@ -290,7 +290,7 @@ pub fn import_settings(text:&str,monitoring:bool)->Result<(Config,Option<&'stati
         assert!(read.notify_discovery&&read.notification_background_only);
         fs::write(&path,br#"{"rooms":[123]}"#).unwrap();
         let old=load_from(path.clone()).unwrap();assert_eq!(old.request_gap_ms,1500);assert_eq!(old.history_display_limit,300);assert!(old.close_to_tray);
-        for (gap,expected) in [(0,1500),(u64::MAX,10000)] {
+        for (gap,expected) in [(0,100),(u64::MAX,10000)] {
             let c=Config{request_gap_ms:gap,..Default::default()};save_to(&c,directory.clone()).unwrap();
             assert_eq!(load_from(path.clone()).unwrap().request_gap_ms,expected);
         }
@@ -299,11 +299,11 @@ pub fn import_settings(text:&str,monitoring:bool)->Result<(Config,Option<&'stati
     #[test]fn imported_request_gap_defaults_and_bounds(){
         let old=import(r#"{"rooms":[123]}"#).unwrap();
         assert_eq!(old.request_gap_ms,1500);assert_eq!(old.history_display_limit,300);assert!(old.close_to_tray);
-        for gap in [1500,4200,10000] {
+        for gap in [100,1499,1500,4200,10000] {
             let text=serde_json::json!({"rooms":[123],"request_gap_ms":gap}).to_string();
             assert_eq!(import(&text).unwrap().request_gap_ms,gap);
         }
-        for gap in [0,1499,10001,u64::MAX] {
+        for gap in [0,99,10001,u64::MAX] {
             let text=serde_json::json!({"rooms":[123],"request_gap_ms":gap}).to_string();
             assert!(import(&text).is_err());
         }
@@ -376,7 +376,7 @@ pub fn import_settings(text:&str,monitoring:bool)->Result<(Config,Option<&'stati
         let cfg=import(r#"{"schema":"bili-lottery-config","version":1,"config":{"rooms":[{"roomId":"22","notifyLive":true},{"roomId":12,"enabled":false,"notifyLive":true}],"autoJoinAnchor":true,"autoJoinRedPocket":true,"autoFollow":false,"skipAwardResult":true,"ignoreGuard":true,"pollInterval":10,"redPollSeconds":45,"readRequestGapMs":500,"logMinLevel":2}}"#).unwrap();
         assert!(cfg.auto_anchor&&cfg.auto_red&&!cfg.auto_follow&&!cfg.result_check_enabled&&cfg.ignore_guard&&cfg.offline_red);
         assert_eq!(cfg.rooms,[22]);assert_eq!(cfg.live_notice_rooms,[22]);assert_eq!(cfg.log_level,"important");
-        assert_eq!((cfg.poll_seconds,cfg.red_poll_seconds,cfg.request_gap_ms),(10,45,1500));
+        assert_eq!((cfg.poll_seconds,cfg.red_poll_seconds,cfg.request_gap_ms),(10,45,500));
         let val=serde_json::to_value(&cfg).unwrap();assert_eq!(serde_json::to_value(import(&val.to_string()).unwrap()).unwrap(),val);
         assert!(import(r#"{"rooms":[{"roomId":22}],"autoFollow":"true"}"#).is_err());
         assert!(import(r#"{"schema":"bili-lottery-config","version":2,"config":{"rooms":[]}}"#).is_err());

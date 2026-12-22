@@ -344,12 +344,22 @@ static NEXT_TASK_BATCH_ID: AtomicU64 = AtomicU64::new(1);
 fn task_kind(action: &Action) -> Option<TaskKind> {
     match action {
         Action::Like | Action::LikeSaved => Some(TaskKind::Like),
-        Action::Danmaku(_) => Some(TaskKind::Danmaku),
+        Action::Danmaku(_) | Action::AutoDanmaku(_) => Some(TaskKind::Danmaku),
         _ => None,
     }
 }
 
 fn task_title(action: &Action) -> String { action.title().to_owned() }
+// 不预读网络；本地接受过写入的展示值不能作为新的官方计划证据。
+fn danmaku_plan(queue: &[Medal], day: u64) -> Option<u64> {
+    queue.iter().try_fold(0u64, |sum, row| {
+        if row.room == 0 || row.local_danmaku_day == Some(day) { return None; }
+        let tasks = row.daily_tasks(day)?;
+        let missing = tasks.danmaku.as_ref().map_or(0, |p| if p.done { 0 } else { p.target.saturating_sub(p.current) });
+        if missing > MAX_DANMAKU_PER_HOST { return None; }
+        sum.checked_add(missing)
+    })
+}
 fn task_finish_phase(outcome_ok: bool, stopped: bool, remaining_cooldown: u64, done: usize, total: usize) -> TaskPhase {
     if stopped { TaskPhase::Stopped }
     else if !outcome_ok { TaskPhase::Failed }
@@ -379,6 +389,14 @@ pub struct MedalState {
     pub saved_selection: Option<Arc<BTreeSet<u64>>>, pub last_message: String, pub refreshed_at: u64,
     // cached_at 标记当前展示的是本地墙。只有本次运行收到在线墙才设置 refreshed_at，空墙也算成功。
     pub cached_at: Option<u64>, pub sync_details: bool, pub auto_like: bool,
+    /// Per-account automatic danmaku policy. Disabled in legacy caches by serde defaults.
+    pub auto_danmaku_enabled: bool,
+    pub auto_danmaku_offline_seconds: u64,
+    /// At-most-once automatic attempts per Beijing day, persisted before each POST.
+    pub auto_danmaku_attempt_day: u64,
+    pub auto_danmaku_attempted: BTreeSet<u64>,
+    pub(crate) auto_danmaku_checked_day: u64,
+    pub(crate) auto_like_pending: BTreeSet<u64>,
     // 线上墙可用不代表本地偏好已读出。旧快照也要保留此标记，禁止延迟写回默认值。
     pub(crate) cache_read_failed: bool,
     // 缓存或在线墙就绪时唤醒页面。多次通知可以合并，界面按版本号读取最新快照。
@@ -396,6 +414,9 @@ pub struct MedalState {
 impl Default for MedalState {
     fn default() -> Self { Self { uid: 0, account: String::new(), medals: vec![], selected: BTreeSet::new(),
         saved_selection: None, last_message: String::new(), refreshed_at: 0, cached_at: None, sync_details: false, auto_like: false,
+        auto_danmaku_enabled: false, auto_danmaku_offline_seconds: 3600, auto_danmaku_attempt_day: 0,
+        auto_danmaku_attempted: BTreeSet::new(),
+        auto_danmaku_checked_day: 0, auto_like_pending: BTreeSet::new(),
         cache_read_failed: false, wall_ready: Default::default(),
         status: "请先在“账号与数据”保存账号".into(), running: false, paused: false,
         stats: Stats::default(), batch_timer: BatchTimer::default(), revision: 0, rows_revision: 0, durable_revision: 0,
@@ -422,8 +443,12 @@ impl MedalState {
     fn sync_task(&mut self, phase: Option<TaskPhase>) {
         let Some(task) = &mut self.task else { return; };
         if let Some(phase) = phase { task.phase = phase; }
-        task.done = self.stats.done as u64;
-        task.total = (!self.stats.write_kind.is_empty()).then_some(self.stats.total as u64);
+        if task.kind == TaskKind::Danmaku {
+            task.done = self.stats.sent as u64;
+        } else {
+            task.done = self.stats.done as u64;
+            task.total = (!self.stats.write_kind.is_empty()).then_some(self.stats.total as u64);
+        }
         task.status = self.status.chars().take(240).collect();
     }
 
@@ -452,6 +477,45 @@ impl MedalState {
         self.auto_like && !saved.is_empty() && self.medals.iter().filter(|medal| {
             Action::LikeSaved.completed(medal, day) && saved.contains(&medal.anchor)
         }).count() < saved.len()
+    }
+
+    /// Return saved anchors that crossed from a non-live state to live in the
+    /// newest monitor snapshot. The caller must pass the snapshot immediately
+    /// before `merge_monitor`; an already-live cache therefore cannot invent a
+    /// first-session edge.
+    pub(crate) fn auto_like_edge_candidates(&self, previous: &Self, day: u64) -> BTreeSet<u64> {
+        let Some(saved) = self.saved_selection.as_deref() else { return BTreeSet::new(); };
+        if !self.auto_like || saved.is_empty() || self.uid == 0 || self.uid != previous.uid { return BTreeSet::new(); }
+        self.medals.iter().filter_map(|row| {
+            let old = previous.medals.iter().find(|m| m.anchor == row.anchor)?;
+            (saved.contains(&row.anchor) && old.live != Some(1) && row.live == Some(1)
+                && row.room > 0 && !Action::LikeSaved.completed(row, day)).then_some(row.anchor)
+        }).collect()
+    }
+
+    /// Claim automatic danmaku work once per Beijing day. The claim is made
+    /// before the caller starts the worker, so repeated ticks cannot enqueue a
+    /// second batch while the first one is still running. A future/unknown
+    /// offline observation never satisfies the age threshold.
+    pub(crate) fn claim_auto_danmaku(&mut self, day: u64, now: u64) -> Option<(String, BTreeSet<u64>)> {
+        if !self.auto_danmaku_enabled || self.uid == 0 || validate_message(&self.last_message).is_err() { return None; }
+        if self.auto_danmaku_attempt_day != day {
+            self.auto_danmaku_attempt_day = day;
+            self.auto_danmaku_attempted.clear();
+        }
+        let saved = self.saved_selection.as_deref()?;
+        let threshold = self.auto_danmaku_offline_seconds.max(60);
+        let candidates: BTreeSet<u64> = self.medals.iter().filter_map(|row| {
+            let age = now.checked_sub(row.stream_times.last_offline?)?;
+            (saved.contains(&row.anchor) && !self.auto_danmaku_attempted.contains(&row.anchor)
+                && row.live != Some(1) && row.task_day == day
+                && row.confirmed_danmaku(day).is_some_and(|task| !task.done && task.current < task.target)
+                && age >= threshold).then_some(row.anchor)
+        }).collect();
+        if candidates.is_empty() { return None; }
+        self.auto_danmaku_attempted.extend(candidates.iter().copied());
+        self.durable_revision += 1;
+        Some((self.last_message.clone(), candidates))
     }
     /// 短时间内切页复用已成功获取的墙。跨北京时间零点或系统时钟回拨后重新核对。
     pub fn needs_refresh(&self, time: u64) -> bool {
@@ -508,6 +572,12 @@ impl MedalState {
         self.saved_selection = None;
         self.sync_details = false;
         self.auto_like = false;
+        self.auto_danmaku_enabled = false;
+        self.auto_danmaku_offline_seconds = 3600;
+        self.auto_danmaku_attempt_day = 0;
+        self.auto_danmaku_attempted.clear();
+        self.auto_danmaku_checked_day = 0;
+        self.auto_like_pending.clear();
         self.last_message.clear();
         self.refreshed_at = 0;
         self.cached_at = None;
@@ -522,8 +592,13 @@ struct Cache {
     uid: u64, medals: Vec<Medal>, selected: BTreeSet<u64>, selection_saved: bool, last_message: String,
     #[serde(default)] sync_details: bool,
     #[serde(default)] auto_like: bool,
+    #[serde(default)] auto_danmaku_enabled: bool,
+    #[serde(default = "default_auto_danmaku_offline_seconds")] auto_danmaku_offline_seconds: u64,
+    #[serde(default)] auto_danmaku_attempt_day: u64,
+    #[serde(default)] auto_danmaku_attempted: BTreeSet<u64>,
     #[serde(default)] refreshed_at: u64,
 }
+fn default_auto_danmaku_offline_seconds() -> u64 { 3600 }
 fn cache_path(dir: &Path, uid: u64) -> PathBuf { dir.join(format!("medals-{uid}.json")) }
 #[derive(Debug)]
 struct CorruptLegacyJson;
@@ -570,11 +645,14 @@ fn save_batch(state:&MedalState,dir:&Path,action:Option<&str>)->Result<()> {
     ensure!(!state.cache_read_failed, "本地勋章设置读取失败，请刷新勋章墙后重试");
     // 工作线程持锁复制快照，释放锁后再进入这里。序列化借用快照及已保存名单，避免再次复制整墙或带入勾选草稿。
     #[derive(Serialize)]
-    struct CacheRef<'a> { uid:u64, medals:&'a [Medal], selected:&'a BTreeSet<u64>, selection_saved:bool, last_message:&'a str, refreshed_at:u64, sync_details:bool, auto_like:bool }
+    struct CacheRef<'a> { uid:u64, medals:&'a [Medal], selected:&'a BTreeSet<u64>, selection_saved:bool, last_message:&'a str, refreshed_at:u64, sync_details:bool, auto_like:bool,
+        auto_danmaku_enabled:bool, auto_danmaku_offline_seconds:u64, auto_danmaku_attempt_day:u64, auto_danmaku_attempted:&'a BTreeSet<u64> }
     let empty = BTreeSet::new();
     let cache = CacheRef { uid: state.uid, medals: &state.medals, sync_details: state.sync_details, auto_like: state.auto_like_enabled(),
         selected: state.saved_selection.as_deref().unwrap_or(&empty),
-        selection_saved: state.saved_selection.is_some(), last_message: &state.last_message, refreshed_at: state.refreshed_at };
+        selection_saved: state.saved_selection.is_some(), last_message: &state.last_message, refreshed_at: state.refreshed_at,
+        auto_danmaku_enabled:state.auto_danmaku_enabled, auto_danmaku_offline_seconds:state.auto_danmaku_offline_seconds,
+        auto_danmaku_attempt_day:state.auto_danmaku_attempt_day, auto_danmaku_attempted:&state.auto_danmaku_attempted };
     let data = serde_json::to_vec(&cache)?;
     ensure!(data.len() <= 8 * 1024 * 1024, "勋章缓存超过8MiB限制");
     let batch=if let Some(action)=action {Some((action,serde_json::to_string(&state.stats)?))}else{None};
@@ -608,7 +686,7 @@ impl TaskTargets {
 
 /// 每次启动只执行一轮。进页可按偏好转为快捷点赞，手动刷新始终只读。
 #[derive(Clone)]
-pub enum Action { Enter, Refresh, Progress, Like, LikeSaved, Danmaku(String) }
+pub enum Action { Enter, Refresh, Progress, Like, LikeSaved, Danmaku(String), AutoDanmaku(String) }
 impl Action {
     fn is_like(&self) -> bool { matches!(self, Self::Like | Self::LikeSaved) }
     fn completed(&self, row: &Medal, day: u64) -> bool {
@@ -616,14 +694,14 @@ impl Action {
         if row.task_day != day { return false; }
         match self {
             Self::Like | Self::LikeSaved => row.tasks.like.as_ref(),
-            Self::Danmaku(_) => row.confirmed_danmaku(day),
+            Self::Danmaku(_) | Self::AutoDanmaku(_) => row.confirmed_danmaku(day),
             _ => None,
         }.is_some_and(|task| task.done)
     }
     pub fn is_refresh(&self) -> bool { matches!(self, Self::Refresh | Self::Enter) }
     pub fn title(&self) -> &'static str { match self {
         Self::Enter => "打开勋章墙", Self::Refresh => "刷新勋章墙", Self::Progress => "获取任务进度",
-        Self::Like => "批量点赞", Self::LikeSaved => "快捷点赞", Self::Danmaku(_) => "发送任务弹幕",
+        Self::Like => "批量点赞", Self::LikeSaved => "快捷点赞", Self::Danmaku(_) | Self::AutoDanmaku(_) => "发送任务弹幕",
     } }
 }
 pub fn validate_message(message: &str) -> Result<()> {
@@ -643,14 +721,14 @@ impl MedalRunner {
     }
     #[cfg(test)]
     fn start_in(api: Api, state: SharedMedals, logs: Shared, action: Action, cache_dir: PathBuf) -> Result<Self> {
-        let targets = matches!(action, Action::Progress | Action::Like).then(|| {
+        let targets = matches!(action, Action::Progress | Action::Like | Action::AutoDanmaku(_)).then(|| {
             let view = state.lock().unwrap();
             TaskTargets::new(&view, beijing_day(now()), view.selected.clone())
         });
         Self::start_batch(api, state, logs, action, targets, cache_dir)
     }
     fn start_batch(api: Api, state: SharedMedals, logs: Shared, action: Action, targets: Option<TaskTargets>, cache_dir: PathBuf) -> Result<Self> {
-        if let Action::Danmaku(message) = &action { validate_message(message)?; }
+        if let Action::Danmaku(message) | Action::AutoDanmaku(message) = &action { validate_message(message)?; }
         let stop = Arc::new(AtomicBool::new(false)); let paused = Arc::new(AtomicBool::new(false));
         let pause_epoch = Arc::new(AtomicU64::new(0));
         let write_pause = paused.clone();
@@ -675,7 +753,7 @@ impl MedalRunner {
             ensure!(!state.running, "已有勋章任务正在执行");
             let selected = match (&action, targets) {
                 (Action::Enter | Action::Refresh | Action::LikeSaved, None) => BTreeSet::new(),
-                (Action::Progress | Action::Like | Action::Danmaku(_), Some(targets)) => {
+                (Action::Progress | Action::Like | Action::Danmaku(_) | Action::AutoDanmaku(_), Some(targets)) => {
                     targets.check(&state, batch_day)?;
                     targets.anchors
                 }
@@ -1062,8 +1140,8 @@ impl Worker {
                 let reason = match (&action, row.live) {
                     (Action::Progress, _) => None,
                     (_, None) => Some("直播状态未知"),
-                    (Action::Danmaku(_), Some(1)) => Some("正在直播"),
-                    (Action::Danmaku(_), _) => None,
+                    (Action::Danmaku(_) | Action::AutoDanmaku(_), Some(1)) => Some("正在直播"),
+                    (Action::Danmaku(_) | Action::AutoDanmaku(_), _) => None,
                     (_, Some(1)) if row.room == 0 => { missing_room += 1; Some("最新勋章墙缺少房间号") },
                     (_, Some(1)) => None,
                     _ => Some("未开播或轮播"),
@@ -1077,7 +1155,13 @@ impl Worker {
             state.stats.skipped = local_done.len();
             state.stats.already_done = local_done.len();
             state.stats.missing_room = missing_room;
-            state.stats.write_kind = if action.is_like() { "点赞" } else if matches!(action, Action::Danmaku(_)) { "弹幕" } else { "" };
+            state.stats.write_kind = if action.is_like() { "点赞" } else if matches!(action, Action::Danmaku(_) | Action::AutoDanmaku(_)) { "弹幕" } else { "" };
+            // 仅复用发送本来就可使用的详情，不为通知额外预读网络。
+            // 任一主播未知时不拿主播总数冒充条数；计划只描述入队快照。
+            if matches!(action, Action::Danmaku(_) | Action::AutoDanmaku(_)) {
+                let planned = danmaku_plan(&queue, self.day);
+                if let Some(task) = &mut state.task { task.total = planned; }
+            }
             queue
         };
         // 未入队数量与跳过数量不同：状态不符、缺房间或墙中已不存在的选择不会变成一次执行失败。
@@ -1086,7 +1170,7 @@ impl Worker {
         if !local_done.is_empty() { selection.push_str(&format!("，本地跳过已完成任务 {} 位", local_done.len())); }
         self.progress_log(format!("{} · {selection}", action.title()));
         { let mut state = self.state.lock().unwrap();
-            if let Action::Danmaku(message) = &action {
+            if let Action::Danmaku(message) | Action::AutoDanmaku(message) = &action {
                 state.last_message = message.clone();
                 state.durable_revision += 1;
             }
@@ -1144,7 +1228,7 @@ impl Worker {
                     like_before = submitted;
                     like_before.is_some()
                 }),
-                Action::Danmaku(message) => self.send(medal, message, index + 1 == total).await,
+                Action::Danmaku(message) | Action::AutoDanmaku(message) => self.send(medal, message, index + 1 == total).await,
                 Action::Refresh | Action::Enter => unreachable!(),
             };
             // 提交前的进度仍供界面显示，只有复查成功才能据此判断完成或进度未变。
@@ -1152,7 +1236,7 @@ impl Worker {
                 let state = self.state.lock().unwrap();
                 let after = state.medals.iter().find(|m| m.anchor == medal.anchor && m.task_day == self.day && m.detail_verified)
                     .and_then(|m| if action.is_like() { m.tasks.like.as_ref() } else { m.confirmed_danmaku(self.day) });
-                let locally_full = matches!(action, Action::Danmaku(_)) && state.medals.iter().any(|m|
+                let locally_full = matches!(action, Action::Danmaku(_) | Action::AutoDanmaku(_)) && state.medals.iter().any(|m|
                     m.anchor == medal.anchor && m.local_danmaku_day == Some(self.day)
                         && m.tasks.danmaku.as_ref().is_some_and(|p| p.done));
                 (after.map(|p| p.done), like_before.as_ref().is_some_and(|before| Some(before) == after), locally_full)
@@ -1206,7 +1290,7 @@ impl Worker {
         let refresh_rewards = {
             let state = self.state.lock().unwrap();
             action.is_like() && state.stats.sent > refreshed_after
-                || matches!(action, Action::Danmaku(_)) && state.stats.accepted > 0
+                || matches!(action, Action::Danmaku(_) | Action::AutoDanmaku(_)) && state.stats.accepted > 0
         };
         if refresh_rewards && self.api.cooldown_seconds() == 0 {
             self.ready().await?;
@@ -1352,6 +1436,7 @@ impl Worker {
             Err(error) if error.is::<crate::api::MedalRejected>() => state.stats.rejected += 1,
             Err(_) => {}
         }
+        if danmaku { state.sync_task(None); }
         state.rows_changed();
     }
     async fn send(&self, medal: &Medal, message: &str, last_host: bool) -> Result<bool> {
@@ -1475,6 +1560,89 @@ pub fn preview_state() -> MedalState {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn danmaku_plan_requires_complete_official_queue_evidence() {
+        let row = |missing| Medal { room: 8, task_day: 7, detail_verified: true,
+            tasks: Tasks { danmaku: Some(Progress { current: 0, target: missing, done: false }), ..Default::default() }, ..Default::default() };
+        assert_eq!(danmaku_plan(&[row(2), row(3)], 7), Some(5));
+        assert_eq!(danmaku_plan(&[], 7), Some(0));
+        assert_eq!(danmaku_plan(&[row(2), Medal::default()], 7), None);
+        assert_eq!(danmaku_plan(&[row(21)], 7), None);
+        assert_eq!(danmaku_plan(&[row(2)], 8), None);
+        assert_eq!(danmaku_plan(&[Medal { room: 0, ..row(2) }], 7), None);
+        assert_eq!(danmaku_plan(&[Medal { local_danmaku_day: Some(7), ..row(2) }], 7), None);
+    }
+
+    #[test]
+    fn danmaku_notification_counts_attempts_without_changing_host_stats() {
+        let mut state = MedalState::default();
+        state.begin_task(&Action::Danmaku("测试".into()));
+        state.stats.write_kind = "弹幕";
+        state.stats.total = 2;
+        state.stats.done = 1;
+        state.task.as_mut().unwrap().total = Some(5);
+        for sent in 0..=5 {
+            state.stats.sent = sent;
+            state.sync_task(None);
+            let task = state.task_progress().unwrap();
+            assert_eq!((task.done, task.total), (sent as u64, Some(5)));
+            assert_eq!((state.stats.done, state.stats.total), (1, 2));
+        }
+        state.task.as_mut().unwrap().total = None;
+        state.sync_task(Some(TaskPhase::Stopped));
+        assert_eq!(state.task_progress().unwrap().total, None);
+    }
+
+    #[tokio::test]
+    async fn danmaku_write_outcomes_publish_attempts_and_prewrite_skip_does_not() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let start = Instant::now();
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(error) => panic!("mock accept: {error}"),
+                }
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let request = crate::test_http::request(&mut stream).unwrap();
+            assert!(request.starts_with("POST /msg/send "));
+            let body = r#"{"code":-400,"message":"rejected","data":{}}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = Worker {
+            api: Api::new("DedeUserID=7; bili_jct=fixture; buvid3=fixture; buvid4=fixture".into(), stop.clone()).unwrap().with_test_endpoint(endpoint),
+            state: Arc::new(Mutex::new(MedalState::default())), logs: Arc::new(Mutex::new(Default::default())),
+            stop, paused: Default::default(), wake: Default::default(), pause_epoch: Default::default(),
+            day: beijing_day(now()), cache_dir: std::env::temp_dir(), fast_steps: false,
+        };
+        {
+            let mut state = worker.state.lock().unwrap();
+            state.begin_task(&Action::Danmaku("测试".into()));
+            state.stats.total = 2;
+            state.task.as_mut().unwrap().total = Some(5);
+        }
+        assert!(!worker.send(&Medal { live: Some(1), ..Default::default() }, "测试", true).await.unwrap());
+        assert_eq!(worker.state.lock().unwrap().task_progress().unwrap().done, 0);
+        let rejected = worker.api.medal_danmaku(8, "测试").await;
+        server.join().unwrap();
+        assert!(rejected.as_ref().unwrap_err().is::<crate::api::MedalRejected>());
+        worker.count_write(9, &rejected, true);
+        assert_eq!(worker.state.lock().unwrap().task_progress().unwrap().done, 1);
+        worker.count_write(9, &Err(anyhow::anyhow!("response unknown")), true);
+        assert_eq!(worker.state.lock().unwrap().task_progress().unwrap().done, 2);
+        worker.count_write(9, &Ok(()), true);
+        let state = worker.state.lock().unwrap();
+        assert_eq!((state.stats.sent, state.stats.accepted, state.stats.rejected), (3, 1, 1));
+        assert_eq!((state.stats.done, state.stats.total), (0, 2));
+        let task = state.task_progress().unwrap();
+        assert_eq!((task.done, task.total), (3, Some(5)));
+    }
     #[test]
     fn task_progress_is_explicit_for_like_and_danmaku_and_none_for_readonly() {
         let mut state = MedalState::default();

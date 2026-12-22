@@ -252,12 +252,16 @@ fn task_phase_default_status(phase: crate::notification::TaskPhase) -> &'static 
 }
 
 fn task_progress_values(progress: &crate::notification::TaskProgress) -> [(&'static str, String); 4] {
+    let danmaku = progress.kind == crate::notification::TaskKind::Danmaku;
     let (value, value_text) = match progress.total {
         Some(total) if total > 0 => {
             let done = progress.done.min(total);
-            (format!("{:.4}", done as f64 / total as f64), format!("{done}/{total} 位主播"))
+            let text = if danmaku { format!("已尝试 {} / 计划 {total} 条", progress.done) } else { format!("{done}/{total} 位主播") };
+            (format!("{:.4}", done as f64 / total as f64), text)
         }
+        Some(0) if danmaku => ("indeterminate".into(), format!("已尝试 {} / 计划 0 条", progress.done)),
         Some(0) if progress.phase == crate::notification::TaskPhase::Completed => ("1".into(), "0/0 位主播".into()),
+        _ if danmaku => ("indeterminate".into(), format!("已尝试 {} 条 · 计划总数待确认", progress.done)),
         _ => ("indeterminate".into(), "正在准备".into()),
     };
     let title = clean_task_text(&progress.title, 120);
@@ -565,6 +569,21 @@ mod tests {
         assert_eq!(tracker.clear(), Some(8));
         assert_eq!(tracker.clear(), None);
         assert!(matches!(task_activation_event(), Event::Activate(crate::notification::Target::Medals)));
+    }
+
+    #[test]
+    fn danmaku_progress_uses_attempted_lines_and_never_host_fallback() {
+        let mut task = task_progress(3, 2, Some(5));
+        task.kind = crate::notification::TaskKind::Danmaku;
+        assert_eq!(task_progress_values(&task)[2].1, "0.4000");
+        assert_eq!(task_progress_values(&task)[3].1, "已尝试 2 / 计划 5 条");
+        task.total = None;
+        task.phase = crate::notification::TaskPhase::Completed;
+        assert_eq!(task_progress_values(&task)[2].1, "indeterminate");
+        assert!(task_progress_values(&task)[3].1.contains("计划总数待确认"));
+        task.total = Some(0);
+        task.done = 0;
+        assert!(task_progress_values(&task)[3].1.contains("计划 0 条"));
     }
 
     #[test]

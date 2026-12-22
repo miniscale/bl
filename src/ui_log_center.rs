@@ -40,7 +40,7 @@ fn show_archive_detail(entry: &crate::log_archive::Row, archive: Option<Archive>
     if entry.category == NETWORK_CATEGORY && lookup.is_none() {
         detail.push_str("\n\n此条日志未保存响应正文。开启「保存响应正文」后可查看后续请求的脱敏 JSON。");
     }
-    open_log_dialog("历史日志详情", detail.into(), None, lookup, window, cx);
+    open_log_dialog("历史日志详情", detail.into(), None, None, lookup, window, cx);
 }
 
 /// 输入使用和工作台相同的系统本地时间。日期和分钟精度的结束值覆盖该日或该分钟。
@@ -1240,15 +1240,19 @@ mod tests {
             endpoint: Some("/xlive/lottery-interface/v1/popularityRedPocket/RedPocketDraw"),
             lookup: RequestLookup { room_id: Some(41682), lottery_id: Some(29212676) },
         };
+        let request_template = "POST https://api.live.bilibili.com/xlive/lottery-interface/v1/popularityRedPocket/RedPocketDraw\nCookie: [已隐藏]\n--data-urlencode 'room_id=[已隐藏]'";
         let sample = serde_json::json!({"code":0,"data":{"list":vec!["异步读取的红包回执"; 500],"token":"never-gui"}});
         let body = ResponseBody::sanitized(&sample);
         {
             let mut view = shared.lock().unwrap();
-            view.event_with_request(LogEvent::Start(request.kind), Some(request), |_| "POST 红包参与 · 准备请求");
+            view.event_with_request_template(LogEvent::Start(request.kind), Some(request), Some(request_template.into()), |_| "POST 红包参与 · 准备请求");
             view.event_with_request(LogEvent::End(request.kind), Some(request), |_| "红包参与 · HTTP 200");
             view.log_response(request, Some(body.clone()), |_| "红包参与 · 业务码 0".into());
         }
         assert_eq!(archive.query(Filter { keyword: "29212676".into(), ..Default::default() }, 0, 50).unwrap().total, 3);
+        let archived = archive.query(Filter { keyword: "29212676".into(), ..Default::default() }, 0, 50).unwrap();
+        let status_seq = archived.rows.iter().find(|row| row.line.contains("HTTP 200")).unwrap().seq;
+        assert_eq!(archive.request_template(status_seq).unwrap().as_deref(), Some(request_template));
         let completed = Rc::new(Cell::new(0));
         let checked = completed.clone();
         let finished = Rc::new(Cell::new(false));
@@ -1356,7 +1360,7 @@ mod tests {
                             anyhow::ensure!(detail.contains("29212676") && detail.contains("41682") && detail.contains("参数 8 项")
                                 && detail.contains("RedPocketDraw"), "历史详情缺少请求元信息");
                             let buttons = LOG_TEST_ACTIONS.take();
-                            anyhow::ensure!(buttons.len() == 3, "应有复制详情与复制响应按钮：{buttons:?}");
+                            anyhow::ensure!(buttons.len() == 4, "应有复制详情、脱敏请求和响应按钮：{buttons:?}");
                             for button in &buttons[1..] {
                                 anyhow::ensure!(button.size.width > px(0.) && button.left() >= px(0.) && button.top() >= px(0.)
                                     && button.right() <= window.viewport_size().width && button.bottom() <= window.viewport_size().height,
@@ -1365,6 +1369,8 @@ mod tests {
                             click(window, cx, buttons[1].center());
                             anyhow::ensure!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref() == Some(detail.as_str()), "实际复制详情失败");
                             click(window, cx, buttons[2].center());
+                            anyhow::ensure!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref() == Some(request_template), "实际复制历史脱敏请求模板失败");
+                            click(window, cx, buttons[3].center());
                             anyhow::ensure!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref() == Some(body.json()), "实际复制响应失败");
                             let scroll = crate::ui_scroll::DIALOG_SCROLL.take().ok_or_else(|| anyhow::anyhow!("未取得实际详情滚动区"))?;
                             let bounds = scroll.bounds();

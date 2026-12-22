@@ -138,14 +138,18 @@ pub struct Row {
     pub request: Option<crate::logging::RequestInfo>,
     // 仅写入队列携带正文，分页和启动恢复不加载它。
     pub response: Option<crate::logging::ResponseBody>,
+    /// A safe request template: endpoint and app-supplied headers only; all payload values and cookies are redacted.
+    pub request_template: Option<String>,
     pub timestamp: i64,
     pub category: String,
     pub line: String,
 }
 impl Row {
     fn bytes(&self) -> usize {
-        self.line.len() + self.response.as_ref().map_or(0, |body| body.json().len())
-            + self.request.map_or(0, |request| request.search_suffix().len())
+        self.line.len()
+            .saturating_add(self.response.as_ref().map_or(0, |body| body.json().len()))
+            .saturating_add(self.request_template.as_ref().map_or(0, String::len))
+            .saturating_add(self.request.map_or(0, |request| request.search_suffix().len()))
     }
 }
 #[derive(Clone, Debug, Default)]
@@ -389,6 +393,9 @@ impl Archive {
     }
     pub fn response(&self, seq: i64) -> Result<Option<String>> {
         self.request(move |db| db.map_or(Ok(None), |db| db.response(seq)))
+    }
+    pub fn request_template(&self, seq: i64) -> Result<Option<String>> {
+        self.request(move |db| db.map_or(Ok(None), |db| db.request_template(seq)))
     }
     pub fn delete(&self, filter: Filter) -> Result<Deleted> {
         // 服务入口要求调用方沿用已查询的序号上限；数据库层仍支持内部维护使用的无上限条件。
@@ -875,6 +882,24 @@ pub(crate) mod tests {
         assert_eq!(row.bytes(), QUEUE_BYTES);
         archive.append(row);
         archive.append(Row { request: Some(request), ..Default::default() });
+        assert_eq!(archive.state.bytes.load(Ordering::Relaxed), QUEUE_BYTES);
+        assert_eq!(archive.state.health.lock().unwrap().dropped, 1);
+        assert!(matches!(receiver.try_recv().unwrap(), Command::Append(_)));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn pending_request_template_is_charged_before_queue_admission() {
+        let (sender, receiver) = mpsc::sync_channel(2);
+        let archive = Archive { sender, state: Arc::new(State::default()) };
+        let row = Row {
+            line: "xx".into(),
+            request_template: Some("t".repeat(QUEUE_BYTES - 2)),
+            ..Default::default()
+        };
+        assert_eq!(row.bytes(), QUEUE_BYTES);
+        archive.append(row);
+        archive.append(Row { line: "x".into(), ..Default::default() });
         assert_eq!(archive.state.bytes.load(Ordering::Relaxed), QUEUE_BYTES);
         assert_eq!(archive.state.health.lock().unwrap().dropped, 1);
         assert!(matches!(receiver.try_recv().unwrap(), Command::Append(_)));
