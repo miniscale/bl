@@ -465,6 +465,12 @@ impl MedalPanel {
     pub fn set_room_opener(&mut self, opener: crate::room_open::RoomOpener) {
         self.room_opener = opener;
     }
+    /// 消费详情事件时重新核对当前账号与主播，不复用可能过期的可见墙快照。
+    pub(crate) fn room_detail_medal(&self, uid: u64, anchor: u64, room: u64) -> Option<Medal> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.uid != uid { return None; }
+        state.medals.iter().find(|medal| medal.anchor == anchor && medal.link_room() == room).cloned()
+    }
     pub fn quick_like(&mut self, cx: &mut Context<Self>) {
         if self.preview || self.closing || self.busy() { return; }
         self.start(Action::LikeSaved, None, cx);

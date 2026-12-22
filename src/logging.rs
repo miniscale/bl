@@ -523,6 +523,12 @@ impl View {
         self.wants_response_body(kind).then_some(self.logs.config.log_response_redact)
     }
 
+    /// Return the request-template redaction preference. Credential-like headers and
+    /// fields remain hidden even when this preference is disabled.
+    pub fn request_template_redaction(&self) -> bool {
+        self.logs.config.log_request_redact
+    }
+
     pub fn log_response(&mut self, request: RequestInfo, response: Option<ResponseBody>, summary: impl FnOnce(bool) -> String) {
         self.log_response_with_template(request, response, None, summary);
     }

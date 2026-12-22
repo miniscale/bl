@@ -184,7 +184,7 @@ impl LotteryApp {
     }
 
     // 弹窗输入和置顶开关都是局部草稿，取消无需回滚主状态；保存错误留在弹窗内供修改重试。
-    fn edit_room_label(&self, room: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn edit_room_label(&self, room: u64, window: &mut Window, cx: &mut Context<Self>) {
         let owner = cx.weak_entity();
         let label = self
             .ui_preferences

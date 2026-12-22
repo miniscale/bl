@@ -38,7 +38,7 @@ fn show_archive_detail(entry: &crate::log_archive::Row, archive: Option<Archive>
     let mut detail = format!("{time} · {}\n\n{message}", category_label(&entry.category));
     let lookup = archive.filter(|_| entry.request_id.is_some()).map(|archive| (archive, entry.seq));
     if entry.category == NETWORK_CATEGORY && lookup.is_none() {
-        detail.push_str("\n\n此条日志未保存响应正文。开启「保存响应正文」后可查看后续请求的脱敏 JSON。");
+        detail.push_str("\n\n此条日志未保存响应正文。开启「保存响应正文」后可查看后续采集的响应 JSON；是否脱敏取决于采集时的设置。");
     }
     open_log_dialog("历史日志详情", detail.into(), None, None, lookup, window, cx);
 }

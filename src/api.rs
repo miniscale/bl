@@ -502,7 +502,10 @@ impl Api {
         } else {
             "https://live.bilibili.com/"
         };
-        let template = safe_request_template(base, path, encoding, &p, referer);
+        let redact_request = self.logs.as_ref().is_none_or(|view| {
+            view.lock().unwrap().request_template_redaction()
+        });
+        let template = safe_request_template_with_redaction(base, path, encoding, &p, referer, redact_request);
         let req = match encoding {
             Encoding::Query => self.client.get(&url).query(&p),
             Encoding::Form => self.client.post(&url).form(&p),
@@ -912,8 +915,13 @@ fn push_curl_arg(out: &mut String, value: &str) {
 }
 
 /// Build a non-replayable template using only static endpoint/parameter allowlists.
-/// No parameter values, cookies, CSRF tokens, signature values or dynamic names are copied.
+/// The default wrapper hides all parameter values; the opt-out only exposes values
+/// that pass the public-field and sensitive-marker checks below.
 fn safe_request_template(base: &str, path: &str, encoding: Encoding<'_>, params: &[(String, String)], referer: &str) -> String {
+    safe_request_template_with_redaction(base, path, encoding, params, referer, true)
+}
+
+fn safe_request_template_with_redaction(base: &str, path: &str, encoding: Encoding<'_>, params: &[(String, String)], referer: &str, redact_values: bool) -> String {
     let Some(base) = diagnostic_base(base) else { return REQUEST_TEMPLATE_OMITTED.into() };
     let method = if encoding == Encoding::Query { "GET" } else { "POST" };
     let Some(endpoint) = diagnostic_endpoint(path) else { return REQUEST_TEMPLATE_OMITTED.into() };
@@ -955,15 +963,24 @@ fn safe_request_template(base: &str, path: &str, encoding: Encoding<'_>, params:
             push_curl_arg(&mut out, &format!("{name}: {value}"));
         }
     }
-    for (key, _) in params {
+    for (key, value) in params {
         let safe_key = if diagnostic_parameter(path, key) { key.as_str() } else { REDACTED_FIELD };
+        let visible = !redact_values && diagnostic_parameter(path, key)
+            && !crate::redaction::is_sensitive_field(key)
+            && !crate::redaction::contains_sensitive_marker(value)
+            && value.len() <= 512;
+        let rendered = if visible { value.as_str() } else { REDACTED_VALUE };
         match encoding {
-            Encoding::Multipart => { out.push_str(" --form"); push_curl_arg(&mut out, &format!("{safe_key}={REDACTED_VALUE}")); }
-            _ => { out.push_str(" --data-urlencode"); push_curl_arg(&mut out, &format!("{safe_key}={REDACTED_VALUE}")); }
+            Encoding::Multipart => { out.push_str(" --form"); push_curl_arg(&mut out, &format!("{safe_key}={rendered}")); }
+            _ => { out.push_str(" --data-urlencode"); push_curl_arg(&mut out, &format!("{safe_key}={rendered}")); }
         }
         if out.len() > REQUEST_TEMPLATE_MAX_BYTES { return REQUEST_TEMPLATE_OMITTED.into(); }
     }
-    out.push_str("\n参数值、Cookie、CSRF 与签名均未采集；复制内容适合排查/分享，不包含可重放凭据。传输层自动生成的头（如 Host、Content-Length、multipart boundary）未保存。\n");
+    if redact_values {
+        out.push_str("\n参数值、Cookie、CSRF 与签名均未采集；复制内容适合排查/分享，不包含可重放凭据。传输层自动生成的头（如 Host、Content-Length、multipart boundary）未保存。\n");
+    } else {
+        out.push_str("\n已显示非敏感参数值；Cookie、CSRF、签名、敏感字段和敏感 URL 仍强制隐藏，不包含可重放凭据。传输层自动生成的头（如 Host、Content-Length、multipart boundary）未保存。\n");
+    }
     if out.len() > REQUEST_TEMPLATE_MAX_BYTES { REQUEST_TEMPLATE_OMITTED.into() } else { out }
 }
 
@@ -1139,6 +1156,21 @@ mod request_template_tests {
         assert!(template.len() <= REQUEST_TEMPLATE_MAX_BYTES);
         assert!(!template.contains("never-read"));
         assert_eq!(safe_request_template("https://untrusted.invalid", "/x/relation", Encoding::Query, &[], "https://live.bilibili.com/"), REQUEST_TEMPLATE_OMITTED);
+    }
+
+    #[test]
+    fn request_detail_can_show_public_values_but_never_credentials() {
+        let template = safe_request_template_with_redaction(MAIN, "/x/relation/modify", Encoding::Form, &[
+            ("fid".into(), "12345".into()),
+            ("csrf".into(), "secret-csrf".into()),
+            ("dynamic_field".into(), "private-value".into()),
+        ], "https://live.bilibili.com/", false);
+        assert!(template.contains("fid=12345"));
+        assert!(template.contains("csrf=[已隐藏]"));
+        assert!(template.contains("[字段名已隐藏]=[已隐藏]"));
+        assert!(!template.contains("secret-csrf"));
+        assert!(!template.contains("private-value"));
+        assert!(template.contains("非敏感参数值"));
     }
 
     #[test]

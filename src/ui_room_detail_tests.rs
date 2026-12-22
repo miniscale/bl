@@ -7,6 +7,7 @@ thread_local! {
     pub(super) static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static INFO: RefCell<Vec<(u64, Bounds<Pixels>)>> = const { RefCell::new(Vec::new()) };
     pub(super) static DETAIL_LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    pub(super) static DETAIL_ACTIONS: RefCell<Vec<(String, Bounds<Pixels>)>> = const { RefCell::new(Vec::new()) };
     pub(super) static INFO_KEY_EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     pub(super) static NOTICE: std::cell::Cell<Option<Bounds<Pixels>>> = const { std::cell::Cell::new(None) };
     pub(super) static CLOSE: std::cell::Cell<Option<Bounds<Pixels>>> = const { std::cell::Cell::new(None) };
@@ -118,15 +119,22 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                             let tree: serde_json::Value = serde_json::from_str(&raw).expect("detail accessibility tree should be valid JSON");
                             let values = tree["nodes"].as_object().into_iter().flat_map(|nodes| nodes.values())
                                 .filter_map(|node| node["aria"]["value"].as_str()).collect::<Vec<_>>();
-                            for required in ["10001", "20001", "离线验证主播", "短标题", "常看分组", "本地备注信息用于展示", "已开启"] {
+                            for required in ["20001", "离线验证主播", "短标题", "常看分组", "本地备注信息用于展示", "已开启"] {
                                 assert!(values.contains(&required), "detail accessibility tree should expose {required:?}; values={values:?}");
                             }
                         }
                         None => eprintln!("ROOM_DETAIL_A11Y_UNAVAILABLE debug_a11y_tree_json returned None; accessibility-tree validation not executed"),
                     }
                     let lines = DETAIL_LINES.with_borrow(Clone::clone);
-                    for required in ["原始房间号=10001", "规范房间号=20001", "主播=离线验证主播", "直播状态=直播中", "连接状态=监听中", "服务端开播时间=2024-01-01 08:00:00", "分组=常看分组", "备注=本地备注信息用于展示", "开播提醒=已开启"] {
+                    for required in ["房间号=20001", "主播=离线验证主播", "直播状态=直播中", "连接状态=监听中", "服务端开播时间=2024-01-01 08:00:00", "分组=常看分组", "备注=本地备注信息用于展示", "开播提醒=已开启"] {
                         assert!(lines.iter().any(|line| line == required), "detail should paint {required:?}; lines={lines:?}");
+                    }
+                    assert!(!lines.iter().any(|line| line.starts_with("原始房间号=") || line.starts_with("规范房间号=")),
+                        "details expose exactly one canonical room number, not the configuration alias: {lines:?}");
+                    let actions = DETAIL_ACTIONS.with_borrow(Clone::clone);
+                    for required in ["开播提醒", "编辑分组、备注和置顶"] {
+                        assert!(actions.iter().any(|(label, _)| label == required),
+                            "details must expose the shared setting action {required:?}: {actions:?}");
                     }
                     assert!(lines.iter().any(|line| line.starts_with("开播时长=") && line != "开播时长=未知"),
                         "a live room with a valid past server start time should paint its duration: {lines:?}");
@@ -198,6 +206,29 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                         draw(window, cx);
                         assert!(!window.has_active_dialog(cx), "Escape closes keyboard-opened details");
                     }
+                    // The detail settings entry must open the existing label editor, not merely
+                    // advertise an inert button. Cancel with Escape so the preview never persists.
+                    app.update(cx, |ui, cx| ui.refresh(window, cx));
+                    draw(window, cx);
+                    let info = INFO.with_borrow(|items| items.last().filter(|(room, _)| *room == 10001).map(|(_, bounds)| *bounds)).unwrap();
+                    DETAIL_ACTIONS.with_borrow_mut(Vec::clear);
+                    click(info, window, cx);
+                    let edit = DETAIL_ACTIONS.with_borrow(|items| items.iter().rev()
+                        .find(|(label, _)| label == "编辑分组、备注和置顶").map(|(_, bounds)| *bounds))
+                        .expect("detail label-editor entry must be painted");
+                    click(edit, window, cx);
+                    assert!(window.has_active_dialog(cx), "detail settings entry opens the shared label editor");
+                    if let Some(raw) = window.debug_a11y_tree_json() {
+                        for required in ["房间分组", "房间备注", "在直播间列表中置顶"] {
+                            assert!(raw.contains(required), "shared editor must expose {required:?}: {raw}");
+                        }
+                    } else {
+                        eprintln!("ROOM_DETAIL_EDITOR_A11Y_UNAVAILABLE editor field validation not executed");
+                    }
+                    window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: Keystroke::parse("escape").unwrap(), is_held: false, prefer_character_input: false,
+                    }), cx);
+                    draw(window, cx);
                     window.remove_window();
                 })?;
                 Ok(())
@@ -218,6 +249,7 @@ mod struct_reset {
             super::ACTIVE.set(false);
             super::INFO.with_borrow_mut(Vec::clear);
             super::DETAIL_LINES.with_borrow_mut(Vec::clear);
+            super::DETAIL_ACTIONS.with_borrow_mut(Vec::clear);
             super::INFO_KEY_EVENTS.with_borrow_mut(Vec::clear);
             super::NOTICE.set(None);
             super::CLOSE.set(None);

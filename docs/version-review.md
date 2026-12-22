@@ -2,6 +2,13 @@
 
 本记录保存每次交付的版本判断。旧结论保留，补验或后续交付以追加记录说明。版本依据见 [版本管理规则](../VERSIONING.md)。
 
+## 2026-12-23：弹幕任务确认弹窗信息补充
+
+- 范围：确认发送任务弹幕弹窗改为显示当前账号昵称；候选主播行增加最近一次本机观测到的下播时间，无记录时显示“暂无记录”。UID 仍保留在候选行的身份与无障碍标识中，用于去重和后台校验，不改变发送目标或数据格式。
+- 分类：新增用户可见显示信息，按规则归类 MINOR；当前源码由 `0.8.3` 升至 `0.9.0`。
+- 已通过：`cargo check --locked` 退出 0；`cargo test --locked medal_selection::tests -- --test-threads=1` 退出 0，13 项通过、0 失败；`cargo metadata --no-deps --format-version 1 --locked` 退出 0 并返回版本 `0.9.0`；`git diff --check` 退出 0。
+- 未执行与发布边界：真实窗口视觉/交互路径未执行，未构建 Release EXE/安装包，未提交 Git、创建标签或发布；不能将源码修改表述为已完成发布。编译输出仅有仓库既有未使用项警告。
+
 ## 2026-12-22：修复 Windows 开机启动未生效
 
 - 范围：修复「开机启动」开启后 Windows 登录未能可靠启动的问题。发布 EXE 的清单声明 `requireAdministrator`，原实现只写 `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run`；Run 项不能自动提供 UAC 同意，因此登录时可能被 UAC 阻断。当前注册表值曾实际存在且指向有效 `D:\\BiliLotteryRust\\bili-lottery-desktop.exe`，证明旧逻辑保存成功但不能保证启动成功。
@@ -816,3 +823,27 @@
 
 - CI 日志 137984219448：Release 构建及清单检查完成，Inno Setup 6.7.1 在 `windows.iss:102:58` 报 `Identifier expected`。改用 `IDispatchInvoke` 读取保留字 `Type`，保留登录触发器类型 9 和任务归属校验。属于同批次构建语法修正，未改变预期安装或卸载行为，维持 `0.8.2`。
 - 本地 `packaging/package.ps1 -VersionOnly` 返回 `0.8.2`；`-SkipBuild -PortableOnly` 因旧 EXE 为 `0.8.0.0` 被拒绝（退出 1）。未找到 ISCC，未重新构建或发布。待在有 Inno Setup 的环境执行完整 `package.cmd`，并隔离验证卸载时仅清理归属匹配的登录任务。
+
+## 2026-12-22：数据库恢复失败的权限对照补证（保持 0.8.2）
+
+- 失败证据：在隔离临时根 `target/tmp/restore-investigation` 下，串行执行两个定向用例的受限运行（命令为 `call msvc-env.cmd && cargo test --locked --offline --bin bili-lottery-desktop -- database::backups::tests::restore_apply_revalidates_preview_and_keeps_rollback_snapshot database::sync::tests::backup_sync_cross_file_second_commit_failure_and_startup_recovery_restore_every_component --test-threads=1 --nocapture`）退出 101，结果为 `0 passed; 2 failed`。日志 [restore-investigation-repro.log](../target/restore-investigation-repro.log) 第 75–97 行显示：备份恢复在 Windows 原子替换处返回 `os error 5`；跨文件同步的整包回滚随后在同一原子替换处失败，保留了原始错误链。
+- 对照证据：切换完全权限后，使用同一个已构建测试程序、同一 `TEMP/TMP` 根目录和同样的两个测试名串行复测，退出 0，`2 passed; 0 failed`；日志 [restore-investigation-control.log](../target/restore-investigation-control.log) 第 2–6 行。该对照支持受限运行环境触发拒绝访问，但当前证据不足以区分 ACL、目录权限、文件属性或外部句柄，不能据此修改生产恢复原子替换逻辑或把全量回归标为通过。
+- 代码与版本边界：当前 HEAD `806aa61` 已仅增强 `src/backup_sync_tests.rs` 的失败错误链、保留原回滚断言，并修正 Windows 测试连接的阻塞模式；未改生产恢复逻辑、不放宽断言。上述权限对照是在原交接快照上的两项定向结果，不代表当时完整回归通过。
+- 当前 HEAD 定向复验：在 `target/tmp/restore-current-head` 隔离 `TEMP/TMP` 下运行 `call msvc-env.cmd && cargo test --locked --offline --bin bili-lottery-desktop -- database::backups::tests::restore_apply_revalidates_preview_and_keeps_rollback_snapshot database::sync::tests::backup_sync_cross_file_second_commit_failure_and_startup_recovery_restore_every_component --test-threads=1 --nocapture`，外层退出 0；两项均通过（2 passed、0 failed、814 filtered out）。完整日志为 [restore-current-head.log](../target/restore-current-head.log)。本次结果表明两个定向用例在当前运行环境/HEAD通过，但不单独确定此前 `os error 5` 的具体权限机制。
+- 版本与验收边界：版本保持 `0.8.2`，测试夹具/诊断改动不触发升版。此处仅验证两项数据库定向用例，不代表完整测试套件、GUI、安装或发布验收通过；发布待验仍按本记录前述条目执行。本段追加结果，不覆盖先前失败记录。
+
+## 2026-12-23：澄清请求模板与响应正文脱敏（0.8.3 → 0.9.0）
+
+- 分类：MINOR（与本批其他用户可见功能合并升版）。兼容旧配置：新增 `log_request_redact` 默认开启；响应正文脱敏开关仅影响后续采集，不改写历史。关闭请求详情开关后可显示已知接口的非敏感参数值，但 Cookie、CSRF、签名、敏感字段和敏感 URL 仍强制隐藏。
+- 回归：首次定向编译因测试引用了错误的模块路径失败（E0433）；改为检查实际日志条目后，`call msvc-env.cmd && cargo test --locked --offline --bin bili-lottery-desktop -- response_redaction_changes_only_future_bodies_not_request_templates request_template lottery_api_archive_respects_stage_capture_and_persistence_switches --test-threads=1` 通过（14 passed、0 failed、803 filtered out）。新用例覆盖开启→关闭→开启，确认工作台和归档正文保留采集时的状态，请求模板保持相同且不含测试凭据或参数值。
+- 源码版本：Cargo.toml、Cargo.lock 本包记录、CHANGELOG 首个版本标题、README 当前版本示例均同步到 `0.8.3`，未更新依赖；`cargo metadata --locked --offline --no-deps --format-version 1` 返回 `0.8.3`。
+- `cargo fmt --all -- --check` 返回 1，包含仓库既有的格式差异（例如未修改的 build.rs）；未全量重排。未运行完整测试套件、真实 Windows 界面及剪贴板手验，也未构建 Release 或安装包；未提交、打标签或发布。正式发布前仍需完成对应验收。
+
+## 2026-12-23：主播详情与房间记录完善（0.9.0 → 0.10.0）
+
+- 范围：主播详情只显示规范房间号；详情增加最近开播/下播时间（仅本机观测，未知显示“未知”）、观测说明、开播提醒开关（按当前配置实时读取）、来自勋章墙的加入直播列表入口及编辑分组/备注/置顶入口（复用既有标签编辑器）；详情异步读取并展示该房间本机抽奖记录摘要（全部账号、中奖数、电池所得，旧记录收入明确标注为估计值），提供按房间号精确查询全部记录的入口；修复详情弹窗覆盖页面时滚动内容节点无障碍 ID 冲突（内容节点 ID 改为随视口区分）。属于新增用户可见功能，按规则归类 MINOR，与本工作区已有的 0.9.0 改动（勋章墙弹窗、网络诊断脱敏）分开作为本批交付升版；旧配置与既有数据格式保持兼容。
+- 本批验证：`call msvc-env.cmd && cargo test --locked live_duration -- --nocapture` 退出 0，`2 passed; 0 failed`（`live_duration_requires_streaming_valid_local_time_and_non_future_instant`、`live_duration_rejects_dst_gap_and_overlap_instead_of_guessing`）；首次按 `ui_room_history` 过滤运行了 0 项测试（`820 filtered out`，不作为通过），改用实际模块路径 `room_history::tests` 重跑后退出 0，`2 passed; 0 failed`（`summary_uses_shared_battery_units`、`legacy_income_is_explicitly_an_estimate`）。日志分别保存为 [room-detail-live-duration.log](../target/room-detail-live-duration.log)、[room-history-summary-tests.log](../target/room-history-summary-tests.log)。
+- 编译与差异检查：`cmd /d /c "call msvc-env.cmd && cargo check --locked"` 退出 0，保存于 [room-detail-cargo-check.log](../target/room-detail-cargo-check.log)；`git diff --check` 退出 0（仅输出仓库既有 `src/model.rs`、`src/settings.rs` 的 CRLF 提示），保存于 [room-detail-diff-check.log](../target/room-detail-diff-check.log)。编译输出仅有仓库既有未使用项警告。
+- 隐藏 GUI 回归证据：修复前 [room-detail-hidden-rerun.log](../target/room-detail-hidden-rerun.log) 与 [room-detail-hidden-content-id-fix.log](../target/room-detail-hidden-content-id-fix.log) 均显示 `Duplicate a11y node id` 触发 panic，测试进程以 `0xc0000409`（`STATUS_STACK_BUFFER_OVERRUN`）退出；修复滚动内容节点 ID 后 [room-detail-a11y-provenance.log](../target/room-detail-a11y-provenance.log) 显示 `1 passed; 0 failed; 0 ignored`，且日志保留 `ROOM_DETAIL_A11Y_UNAVAILABLE debug_a11y_tree_json returned None; accessibility-tree validation not executed` 与 `ROOM_DETAIL_EDITOR_A11Y_UNAVAILABLE editor field validation not executed`，因此无障碍树字段断言和编辑器字段校验未实际执行，不能表述为已通过；本会话未重跑该隐藏 GUI 用例，仅引用并保留上述真实日志。
+- 版本同步：升版前重读工作区版本文件，`Cargo.toml`、`Cargo.lock` 本包段、`CHANGELOG.md` 首项和 README 当前示例均为 `0.9.0`，`Cargo.lock` 相对 HEAD 仅本包版本一行变化，无依赖升级；确认本批可归属后同步为 `0.10.0`，并保留其他会话既有改动（网络日志、脱敏、api/model/settings、勋章墙等）。升版后 `cargo metadata --locked --no-deps --format-version 1` 退出 0 且返回 `0.10.0`（[room-detail-version-meta.log](../target/room-detail-version-meta.log)），再次运行 `cargo check --locked` 退出 0（[room-detail-cargo-check-post-version.log](../target/room-detail-cargo-check-post-version.log)）。
+- 未执行与发布边界：未运行完整测试套件、真实 Windows 界面手验及无障碍树断言；未构建 Release EXE 或安装包，未提交 Git、创建标签或发布。源码升版不代表已发布，正式发布前仍需完成完整测试、界面验收、构建与安装包验证。

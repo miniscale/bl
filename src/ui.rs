@@ -732,7 +732,7 @@ impl LotteryApp {
     }
 
     // 所有真实读库入口在修改 Loading/草稿前同步准入；展示 busy 清除不影响已发任务的租约。
-    fn begin_data_read(&self, cx: &App, additionally_blocked: bool) -> Option<data_reads::Lease> {
+    pub(super) fn begin_data_read(&self, cx: &App, additionally_blocked: bool) -> Option<data_reads::Lease> {
         let gate = self.data_directory_gate(cx);
         self.data_reads.try_acquire(self.preview || self.exiting || gate.restore_pending_or_busy() || additionally_blocked)
     }

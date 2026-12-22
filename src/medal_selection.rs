@@ -48,6 +48,7 @@ struct Recipient {
     hidden: bool,
     live: u64,
     progress: (u64, u64),
+    offline_at: Option<u64>,
 }
 
 // 派生等值比较供确认按钮复核整个预览：文字、手动范围、候选身份和快照版本任一变化都要求重新预览。
@@ -109,6 +110,7 @@ impl DanmakuPreview {
                     hidden: visible.binary_search(&index).is_err(),
                     live: status,
                     progress: (progress.current, progress.target),
+                    offline_at: row.stream_times.last_offline,
                 }),
                 Some(1) => live += 1,
                 _ => unknown += 1,
@@ -188,9 +190,9 @@ impl MedalPanel {
             Ok(plan) => Rc::new(plan),
             Err(error) => return self.feedback(Err(error), "", cx),
         };
-        let uid = self.view.uid;
         let count = plan.recipients.len();
         let hidden = plan.recipients.iter().filter(|row| row.hidden).count();
+        let account_name = self.view.account.trim().to_owned();
         let owner = cx.weak_entity();
         let rows = RefCell::new(crate::ui_scroll::LazyRows::<()>::default());
         let chosen = Rc::new(RefCell::new(plan.initial_selection()));
@@ -207,7 +209,8 @@ impl MedalPanel {
             DANMAKU_TEST_COUNT.set(chosen_count);
             let dialog = dialog.title("确认发送任务弹幕？")
                 .width((font * 35.).min(window.viewport_size().width * 0.9))
-                .child(label(format!("账号 UID {uid} · {} · 候选 {count} 位 · 本次选择 {chosen_count} 位", plan.scope.label())).text_sm())
+                .child(label(format!("账号 {} · {} · 候选 {count} 位 · 本次选择 {chosen_count} 位",
+                    if account_name.is_empty() { "未知账号" } else { &account_name }, plan.scope.label())).text_sm())
                 .child(div().p_3().bg(c.soft).rounded_lg().text_color(c.ink).child(label(plan.message.clone())))
                 .child(label(format!("已排除任务完成 {} 位、直播中 {} 位、状态未知 {} 位", plan.completed, plan.live, plan.unknown)).text_xs().text_color(c.muted))
                 .child(label(format!("任务待查 {} 位、无弹幕任务 {} 位", plan.unqueried, plan.missing_task)).text_xs().text_color(c.muted))
@@ -236,6 +239,7 @@ impl MedalPanel {
                         _ => "未知",
                     };
                     let (current, target) = row.progress;
+                    let offline_at = crate::model::local_timestamp(row.offline_at);
                     let checkbox = Checkbox::new(("medal-danmaku-recipient", anchor)).checked(checked)
                         .flex_shrink_0()
                         .accessibility_label(format!("本次选择主播 · {} · UID {anchor} · {live} · 弹幕进度 {current}/{target}", row.name))
@@ -258,7 +262,8 @@ impl MedalPanel {
                         .child(col().flex_1().min_w_0().gap_1()
                             .child(div().truncate().text_color(if row.hidden { c.amber } else { c.ink })
                                 .child(label(format!("{}{} · UID {anchor}", if row.hidden { "[筛选外] " } else { "" }, row.name))))
-                            .child(div().text_xs().text_color(c.muted).child(label(format!("{live} · 弹幕任务 {current}/{target} · 未完成")))));
+                            .child(div().text_xs().text_color(c.muted).child(label(format!("{live} · 下播时间：{} · 弹幕任务 {current}/{target} · 未完成",
+                                if offline_at.is_empty() { "暂无记录" } else { &offline_at })))));
                     item.id(("medal-danmaku-row", anchor)).into_any_element()
                 });
                 let height = (row_height * count.min(6) as f32).min(window.viewport_size().height * 0.28);

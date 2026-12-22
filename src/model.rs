@@ -124,6 +124,8 @@ pub struct Config {
     pub log_response_summary: bool,
     /// Whether captured response JSON replaces credential-like values, URLs, and sensitive fields.
     pub log_response_redact: bool,
+    /// Whether request detail templates hide parameter values and sensitive fields.
+    pub log_request_redact: bool,
     pub log_smart_retention: bool,
     pub log_merge_repeats: bool,
     pub log_detail_limit_enabled: bool,
@@ -186,7 +188,7 @@ impl Default for Config {
         log_room_status: false, log_room_events: true, log_medal: true,
         log_requests: false, log_request_start: true, log_request_end: true, log_queue: false,
         log_network_poll: true, log_network_result: true, log_network_write: true,
-        log_responses: false, log_response_summary: true, log_response_redact: true, log_smart_retention: false,
+        log_responses: false, log_response_summary: true, log_response_redact: true, log_request_redact: true, log_smart_retention: false,
         log_merge_repeats: true, log_detail_limit_enabled: true, log_detail_limit: 4000,
         log_auto_scroll: true, ui_refresh_seconds: 1, window_width: 1200, window_height: 820, start_maximized: false, start_to_tray: false, start_with_windows: false, room_open_mode: "browser".into(), room_open_program: String::new(), ui_font_size: 14, compact_layout: true, record_card_gap: 8, theme_mode: "system".into(), accent_color: "violet".into(), result_check_enabled: true, result_check_seconds: 30, websocket_limit: 16, offline_poll_seconds: 240, min_remaining_seconds: 0, exclude_keywords: String::new(), include_keywords: String::new(), ignore_fans_club: false, ignore_follow: false, ignore_medal: false, ignore_guard: false, ignore_level: false } }
 }

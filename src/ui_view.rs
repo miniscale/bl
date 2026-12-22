@@ -19,6 +19,8 @@ pub(super) mod log_center;
 mod convenience;
 #[path = "ui_room_groups.rs"]
 mod room_groups;
+#[path = "ui_room_history.rs"]
+mod room_history;
 #[path = "ui_history_tools.rs"]
 mod history_tools;
 #[path = "ui_claims.rs"]
@@ -169,16 +171,39 @@ fn room_detail_line(label: &'static str, value: impl Into<SharedString>, p: Pale
     line
 }
 
+fn detail_action(label: impl Into<SharedString>, button: Button) -> Div {
+    let _label = label.into();
+    let result = div().child(button);
+    #[cfg(test)]
+    let result = {
+        let sample = _label.to_string();
+        result.on_children_prepainted(move |bounds, _, _| {
+            if room_detail_tests::ACTIVE.get() {
+                if let Some(bounds) = bounds.first() {
+                    room_detail_tests::DETAIL_ACTIONS.with_borrow_mut(|items| items.push((sample.clone(), *bounds)));
+                    if sample == "关闭" { room_detail_tests::CLOSE.set(Some(*bounds)); }
+                }
+            }
+        })
+    };
+    result
+}
+
 fn open_room_detail(snapshot: crate::model::RoomSnapshot, label: Option<crate::ui_layout::RoomLabel>,
-    notice: bool, connection: Connection, window: &mut Window, cx: &mut App) {
+    notice: bool, connection: Connection, owner: Option<WeakEntity<LotteryApp>>,
+    stream_times: Option<crate::model::StreamTimes>, medal: Option<(u64, u64, u64)>,
+    lease: Option<data_reads::Lease>, window: &mut Window, cx: &mut Context<LotteryApp>) {
     let duration = room_live_duration(snapshot.live, snapshot.live_time.as_deref(), crate::model::now());
     let scroll = ScrollHandle::new();
+    let history = room_history::load_room_history(snapshot.id, lease, window, cx);
     #[cfg(test)]
     if room_detail_tests::ACTIVE.get() {
         room_detail_tests::SCROLL.set(Some(scroll.clone()));
     }
     window.open_dialog(cx, move |dialog, window, cx| {
         let p = Palette::new(cx);
+        let notice = owner.as_ref().and_then(|owner| owner.upgrade())
+            .map_or(notice, |app| app.read(cx).config.live_notice_rooms.contains(&snapshot.source));
         let live = match snapshot.live {
             Some(1) => "直播中",
             Some(2) => "轮播中",
@@ -194,8 +219,7 @@ fn open_room_detail(snapshot: crate::model::RoomSnapshot, label: Option<crate::u
                 col().gap_1().p_3().child(
                     div().mb_2().text_base().font_weight(FontWeight::SEMIBOLD).child(text(snapshot.name.clone()))
                 )
-                .child(room_detail_line("原始房间号", snapshot.source.to_string(), p))
-                .child(room_detail_line("规范房间号", snapshot.id.to_string(), p))
+                .child(room_detail_line("房间号", snapshot.id.to_string(), p))
                 .child(room_detail_line("主播", if snapshot.name.is_empty() { "—".to_owned() } else { snapshot.name.clone() }, p))
                 .child(room_detail_line("完整标题", title.to_owned(), p))
                 .child(room_detail_line("直播状态", live, p))
@@ -205,17 +229,36 @@ fn open_room_detail(snapshot: crate::model::RoomSnapshot, label: Option<crate::u
                 .child(room_detail_line("分组", group, p))
                 .child(room_detail_line("备注", note, p))
                 .child(room_detail_line("开播提醒", if notice { "已开启" } else { "未开启" }, p))
-            ));
-            let actions = row().mt_2().justify_end().child(
-                Button::new("close-room-detail").small().label("关闭").accessibility_label("关闭直播间详情")
-                    .on_click(|_, window, cx| window.close_dialog(cx))
-            );
-            #[cfg(test)]
-            let actions = actions.on_children_prepainted(|cells, _, _| {
-                if room_detail_tests::ACTIVE.get() {
-                    room_detail_tests::CLOSE.set(cells.first().copied());
+                .child(room_detail_line("最近开播", stream_times.map_or_else(|| "未知".to_owned(), |times| match crate::model::local_timestamp(times.last_live).as_str() { "" => "未知".to_owned(), value => value.to_owned() }), p))
+                 .child(room_detail_line("最近下播", stream_times.map_or_else(|| "未知".to_owned(), |times| match crate::model::local_timestamp(times.last_offline).as_str() { "" => "未知".to_owned(), value => value.to_owned() }), p))
+                 .child(room_detail_line("观测说明", "最近开播/下播仅为本机观测，不代表完整历史或服务器精确时间", p))
+                 .child(room_history::panel(&history, owner.clone(), snapshot.id, cx))
+             ));
+            let mut actions = row().mt_2().justify_end().gap_2();
+            if let Some(owner) = owner.clone() {
+                let app = owner.upgrade();
+                let monitored = app.as_ref().is_some_and(|app| app.read(cx).config.rooms.contains(&snapshot.source));
+                if monitored {
+                    let owner = owner.clone();
+                    actions = actions.child(detail_action("开播提醒", Button::new("detail-live-notice").small()
+                        .label(if notice { "关闭开播提醒" } else { "开启开播提醒" })
+                        .accessibility_label("开播提醒")
+                        .on_click(move |_, window, cx| { let _ = owner.update(cx, |ui, cx| ui.toggle_live_notice(snapshot.source, window, cx)); })));
+                } else if let Some((uid, anchor, room)) = medal {
+                    let owner = owner.clone();
+                    actions = actions.child(detail_action("加入直播列表", Button::new("detail-add-room").small()
+                        .label("加入直播列表").on_click(move |_, window, cx| {
+                            let _ = owner.update(cx, |ui, cx| ui.add_medal_room_to_monitor(uid, anchor, room, window, cx));
+                        })));
                 }
-            });
+                let owner = owner.clone();
+                actions = actions.child(detail_action("编辑分组、备注和置顶", Button::new("detail-edit-label").small()
+                    .label("编辑分组、备注和置顶")
+                    .on_click(move |_, window, cx| { let _ = owner.update(cx, |ui, cx| ui.edit_room_label(snapshot.source, window, cx)); })));
+            }
+            actions = actions.child(detail_action("关闭", Button::new("close-room-detail").small().label("关闭")
+                .accessibility_label("关闭直播间详情")
+                .on_click(|_, window, cx| window.close_dialog(cx))));
             #[cfg(test)]
             let dialog = dialog.entrance(gpui_kit::component::dialog::DialogEntrance::None);
             dialog.child(actions)
@@ -447,8 +490,8 @@ fn open_log_dialog(title: &'static str, detail: SharedString, response: Option<S
             .child(copy_button("copy-log-detail", "复制详情", "已复制详情", detail.clone())
                 .tooltip("复制当前日志详情"))
             .when_some(request_template.clone(), |actions, request| actions.child(
-                copy_button("copy-log-request", "复制完整请求", "已复制脱敏请求", request).primary()
-                    .tooltip("复制请求行、应用显式请求头和参数字段模板；Cookie、签名与参数值已隐藏")))
+                copy_button("copy-log-request", "复制请求模板", "已复制请求模板", request).primary()
+                    .tooltip("复制请求行、应用显式请求头和参数字段模板；Cookie、CSRF、签名和敏感字段始终隐藏")))
             .when_some(response.clone(), |actions, json| actions.child(
                 copy_button("copy-log-response", "复制响应", "已复制响应", json)
                     .tooltip("复制完整响应 JSON；脱敏由采集时设置决定，分享前请检查凭据和个人信息")));
@@ -464,12 +507,16 @@ fn open_log_dialog(title: &'static str, detail: SharedString, response: Option<S
                     .child(selectable_label("log-detail-body", detail.clone()))
                     .when_some(request_template.clone(), |area, request| area
                         .child(div().mt_3().pt_3().mb_2().border_t_1().border_color(p.line)
-                            .font_weight(FontWeight::SEMIBOLD).child(text("完整网络请求（脱敏模板）")))
+                            .font_weight(FontWeight::SEMIBOLD).child(text("网络请求模板（凭据始终脱敏）")))
+                        .child(text("Cookie、CSRF、签名和敏感字段不会保存在模板中；关闭响应正文脱敏不会改变请求模板设置。")
+                            .mb_2().text_xs().text_color(p.muted))
                         .child(selectable_label("log-request-template", request).min_w_0()))
                     .when_some(status, |area, msg| area.child(text(msg).mt_3().text_color(p.muted)))
                     .when_some(preview.clone(), |area, json| area
                         .child(div().mt_3().pt_3().mb_2().border_t_1().border_color(p.line)
                             .font_weight(FontWeight::SEMIBOLD).child(text("响应正文")))
+                        .child(text("是否脱敏取决于采集时的设置；更改设置不会改写此正文。")
+                            .mb_2().text_xs().text_color(p.muted))
                         .child(selectable_label("log-response-json", json).min_w_0())),
             ))
             .child(actions)
@@ -603,21 +650,25 @@ impl LotteryApp {
                 "直播间主播身份已变化，请刷新勋章墙后重试");
             let canonical = recent.map_or(room, |read| read.room);
             // 快照不含主播 UID，只有近期已核实的主播/规范房间映射才允许复用。
-            let snapshot = recent.and_then(|_| self.rooms.iter().find(|s| s.id == canonical).cloned())
+            let medal = self.medal_panel.read(cx).room_detail_medal(uid, anchor, room)
+                .ok_or_else(|| anyhow::anyhow!("勋章主播或房间已变化，请刷新勋章墙后重试"))?;
+            let mut snapshot = recent.and_then(|_| self.rooms.iter().find(|s| s.id == canonical).cloned())
                 .unwrap_or_else(|| crate::model::RoomSnapshot {
-                    source: room, id: canonical, name: format!("主播 UID {anchor}"),
+                    source: room, id: canonical, name: medal.name.clone(),
                     ..Default::default()
                 });
-            Ok(snapshot)
+            if snapshot.name.is_empty() { snapshot.name = medal.name; }
+            Ok((snapshot, medal.stream_times))
         })();
         match result {
-            Ok(snapshot) => {
+            Ok((snapshot, stream_times)) => {
                 let source = snapshot.source;
                 let connection = room_filter::RoomFilter::default()
                     .rows(std::slice::from_ref(&snapshot), self.runner.is_some(), "")
                     .first().map_or(Connection::Pending, |row| row.connection);
                 open_room_detail(snapshot, self.ui_preferences.room_labels.get(&source).cloned(),
-                    self.config.live_notice_rooms.contains(&source), connection, window, cx);
+                    self.config.live_notice_rooms.contains(&source), connection, Some(cx.entity().downgrade()),
+                    Some(stream_times), Some((uid, anchor, room)), self.begin_data_read(cx, self.ui_suspended), window, cx);
             }
             Err(error) => self.report(Err(error), "", cx),
         }
@@ -1291,16 +1342,16 @@ impl LotteryApp {
                     .on_click(cx.listener({
                         let snapshot = detail_snapshot.clone();
                         let label = detail_label.clone();
-                        move |_, _, window, cx| {
+                        move |ui, _, window, cx| {
                             // The info cell is explicitly an activation target. Don't let a
                             // selectable label's transient cursor/selection state swallow clicks.
-                            open_room_detail(snapshot.clone(), label.clone(), detail_notice, detail_connection, window, cx);
+                            open_room_detail(snapshot.clone(), label.clone(), detail_notice, detail_connection, Some(cx.entity().downgrade()), None, None, ui.begin_data_read(cx, ui.ui_suspended), window, cx);
                         }
                     }))
                     .on_key_down(cx.listener({
                         let snapshot = detail_snapshot.clone();
                         let label = detail_label.clone();
-                        move |_, event: &KeyDownEvent, window, cx| {
+                        move |ui, event: &KeyDownEvent, window, cx| {
                         #[cfg(test)]
                         if room_detail_tests::ACTIVE.get() {
                             room_detail_tests::INFO_KEY_EVENTS.with_borrow_mut(|events| {
@@ -1312,7 +1363,7 @@ impl LotteryApp {
                             cx.stop_propagation();
                             window.prevent_default();
                             if !event.is_held {
-                                open_room_detail(snapshot.clone(), label.clone(), detail_notice, detail_connection, window, cx);
+                                open_room_detail(snapshot.clone(), label.clone(), detail_notice, detail_connection, Some(cx.entity().downgrade()), None, None, ui.begin_data_read(cx, ui.ui_suspended), window, cx);
                             }
                         }
                     }}))
@@ -1322,17 +1373,17 @@ impl LotteryApp {
                             .on_click(cx.listener({
                                 let snapshot = detail_snapshot.clone();
                                 let label = detail_label.clone();
-                                move |_, _, window, cx| {
+                                move |ui, _, window, cx| {
                                     cx.stop_propagation();
-                                    open_room_detail(snapshot.clone(), label.clone(), detail_notice, detail_connection, window, cx);
+                                    open_room_detail(snapshot.clone(), label.clone(), detail_notice, detail_connection, Some(cx.entity().downgrade()), None, None, ui.begin_data_read(cx, ui.ui_suspended), window, cx);
                                 }
                             }))))
                     .child(room_title_text(title.to_owned(), p).id(("room-title", room)).on_click(cx.listener({
                         let snapshot = detail_snapshot.clone();
                         let label = detail_label.clone();
-                        move |_, _, window, cx| {
+                        move |ui, _, window, cx| {
                             cx.stop_propagation();
-                            open_room_detail(snapshot.clone(), label.clone(), detail_notice, detail_connection, window, cx);
+                            open_room_detail(snapshot.clone(), label.clone(), detail_notice, detail_connection, Some(cx.entity().downgrade()), None, None, ui.begin_data_read(cx, ui.ui_suspended), window, cx);
                         }
                     })))
                 )

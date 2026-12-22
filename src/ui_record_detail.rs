@@ -52,7 +52,7 @@ fn log_links(record: &crate::ledger::Record) -> impl Iterator<Item = (&'static s
 }
 
 impl LotteryApp {
-    fn search_room_records(&mut self, room: NonZeroU64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn search_room_records(&mut self, room: NonZeroU64, window: &mut Window, cx: &mut Context<Self>) {
         if self.preview || self.exiting || self.ui_suspended || self.data_directory_gate(cx).restore_pending_or_busy() { return; }
         window.close_dialog(cx);
         self.navigate_with_history(Page::History, Some(crate::database::Query {

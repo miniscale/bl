@@ -376,6 +376,60 @@ async fn lottery_api_archive_respects_stage_capture_and_persistence_switches() {
 }
 
 #[tokio::test]
+async fn response_redaction_changes_only_future_bodies_not_request_templates() {
+    use crate::log_archive::{tests::Temp, Filter};
+
+    let mut cfg = archived_lottery_config();
+    assert!(cfg.log_response_redact);
+    let temp = Temp::new().unwrap();
+    let (view, _worker, archive) = temp.launch(cfg.clone()).unwrap();
+    let mut captured = Vec::new();
+    for redact in [true, false, true] {
+        cfg.log_response_redact = redact;
+        view.lock().unwrap().configure_logs(Arc::new(cfg.clone()));
+        let request = archived_lottery_probe(
+            view.clone(),
+            true,
+            "/xlive/lottery-interface/v1/popularityRedPocket/RedPocketDraw",
+            &[("lot_id", "29212676".into())],
+            "detail-switch",
+        )
+        .await;
+        captured.push((request, redact));
+    }
+
+    let state = view.lock().unwrap();
+    let page = archive.query(Filter::default(), 0, 50).unwrap();
+    let mut first_template = None;
+    for (request, redact) in captured {
+        let row = state
+            .logs
+            .iter()
+            .find(|row| row.request == Some(request) && row.response.is_some())
+            .unwrap();
+        let template = row.request_template.as_deref().unwrap();
+        assert!(template.contains("Cookie: [已隐藏]"));
+        for value in ["29212676", "never-cookie", "never-csrf", "never-response"] {
+            assert!(!template.contains(value));
+        }
+        assert_eq!(template, *first_template.get_or_insert(template));
+        let body = row.response.as_ref().unwrap().json();
+        assert_eq!(body.contains("never-response"), !redact);
+
+        let saved = page
+            .rows
+            .iter()
+            .find(|row| row.request_id == Some(request.id))
+            .unwrap();
+        assert_eq!(
+            archive.request_template(saved.seq).unwrap().as_deref(),
+            Some(template)
+        );
+        assert_eq!(archive.response(saved.seq).unwrap().as_deref(), Some(body));
+    }
+}
+
+#[tokio::test]
 async fn cancelled_lottery_queue_is_searchable_without_sending_a_request() {
     use crate::log_archive::{tests::Temp, Filter};
     let temp = Temp::new().unwrap();

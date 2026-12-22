@@ -187,7 +187,9 @@ pub fn scroll_area(id: &'static str, scroll: &ScrollHandle, content: Div) -> Sta
         "scrollbar",
         scroll,
         content
-            .id("content")
+            // 内容节点也必须随视口区分；弹窗覆盖页面时，底层页面和弹窗
+            // 会同时出现在无障碍树中，固定的 "content" 会造成节点 ID 冲突。
+            .id(format!("{id}-content"))
             .flex_auto()
             .min_h_0()
             .overflow_y_scroll()
