@@ -1610,7 +1610,7 @@ mod tests {
             };
             stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let request = crate::test_http::request(&mut stream).unwrap();
-            assert!(request.starts_with("POST /msg/send "));
+            assert_eq!(request.lines().next(), Some("POST /msg/send?web_location=0.0 HTTP/1.1"));
             let body = r#"{"code":-400,"message":"rejected","data":{}}"#;
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
         });

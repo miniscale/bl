@@ -1,84 +1,53 @@
-# DSH Logistics 全项目审查报告
+# 全项目 /logi 审查报告
 
 ## 一句话结论
+本次审查未形成可用于质量结论的完整专家覆盖：四位核心专家在首轮及唯一重试中均因上游连接中断失败，性能专家仅完成抽样并标记 failed，因此**不能据本报告判定项目无缺陷或已通过审查**；当前没有经过证据核验后保留的 findings。
 
-本次按冻结范围对 105 个文件、5 个审查单元执行 correctness、security、reliability、maintainability、perf 五维审查。最终裁决保留 4 条有定位证据的中风险问题；`maintainability` 与 `perf` 的唯一重试没有形成可验证的新交付，因此最终覆盖不完整，不能视为完整审查或质量通过。`cargo test` 在 `vswhom-sys` 依赖构建阶段因环境缺少 MSVC `cl.exe` 中断，项目测试没有进入编译/执行。SEC-64573 只是条件型供应链风险，没有证据表明当前制品已经被恶意篡改。
+## 覆盖范围
+本次范围来自 `scope.json`：105 个文件、5 个审查单元、57453 行，Git HEAD `39bd8c8`（`feat(logging): 添加安全请求模板到诊断日志`）。预期专家为 correctness、security、reliability、maintainability、perf。首波最多四位及第二波 perf 均已按派发约束启动，缺失专家各重试一次；没有修改源码、依赖、版本或提交 Git。
 
-## 覆盖情况
+## 单元 × 专家覆盖矩阵
 
-范围基线来自 scope.json：Git `main`、HEAD `f02f10f`，105 个纳入文件、5 个单元、56,389 行，测试命令为 `cargo test`。本报告以当前 verdict.json 为覆盖事实源：`received=[correctness, security, reliability, maintainability]`、`missing=[]`、`invalid=[perf]`、`failed=[maintainability]`、`partial=[correctness, security, reliability]`、`complete=false`。因此虽然五份 handoff 文件都存在，perf 仍按无效交付处理，maintainability 的重试失败也没有被表述为成功；审查覆盖不完整。
+| 单元 | correctness | security | reliability | maintainability | perf |
+| --- | --- | --- | --- | --- | --- |
+| u01 src（98文件） | missing/failed | missing/failed | missing/failed | missing/failed | sampled(32)，failed |
+| u02 root（2文件） | missing/failed | missing/failed | missing/failed | missing/failed | reviewed(2)，failed |
+| u03 packaging（2文件） | missing/failed | missing/failed | missing/failed | missing/failed | reviewed(2)，failed |
+| u04 scripts（2文件） | missing/failed | missing/failed | missing/failed | missing/failed | reviewed(2)，failed |
+| u05 .github（1文件） | missing/failed | missing/failed | missing/failed | missing/failed | reviewed(1)，failed |
 
-| 单元 | 范围 | correctness | security | reliability | maintainability | perf |
-|---|---|---|---|---|---|---|
-| u01 | `src`（98 文件） | sampled（31） | sampled（34） | sampled（37） | sampled（31，旧有效交付） | sampled（31，旧有效交付） |
-| u02 | 根目录 | reviewed（2/2） | reviewed（2/2） | reviewed（2/2） | reviewed（2/2，旧有效交付） | reviewed（2/2，旧有效交付） |
-| u03 | `packaging` | reviewed（2/2） | reviewed（2/2） | reviewed（2/2） | reviewed（2/2，旧有效交付） | reviewed（2/2，旧有效交付） |
-| u04 | `scripts` | reviewed（2/2） | reviewed（2/2） | reviewed（2/2） | reviewed（2/2，旧有效交付） | reviewed（2/2，旧有效交付） |
-| u05 | `.github` | reviewed（1/1） | reviewed（1/1） | reviewed（1/1） | reviewed（1/1，旧有效交付） | reviewed（1/1，旧有效交付） |
+`perf` 实际读取 u01 的 32 个文件并覆盖 12 个 core 路径，但 8 个核心大文件只读取了部分区段；u02-u05 为完整读取。四个其他专家没有生成有效的 sections/units 覆盖记录，虽然运行目录中保留了失败 JSON/Markdown 以记录失败原因，但不能视为 reviewed、sampled 或 skipped 的合格交付。
 
-u01 的 98 个源码文件均做过跨文件模式扫描，但各专家实际全文阅读只有 31–37 个，不能表述为逐文件全读；u02–u05 文件数很少，按专家清单全部阅读。maintainability/perf 的覆盖清单来自此前有效 handoff，重试失败本身已记录，不能作为新一轮覆盖证明。
+## 发现清单
 
-## 发现
-
-- [medium] [u05] [plan] SEC-64573 — 发布流程使用未固定版本的第三方打包工具，分发源被控制时可能影响下载用户。
-简述：主分支发布流程安装未固定版本的第三方打包工具；若其分发被篡改，可能把恶意程序交付给下载用户。
-详细问题：Chocolatey 安装器可能在构建 runner 中执行未经审阅的新版本或被污染脚本。
-位置：`.github/workflows/release.yml:67` · 证据：第 67 行执行 `choco install innosetup --no-progress -y`；83–87 行随后构建打包，120–164 行生成并上传同一任务的产物与 manifest，197–229 行由 publish job 按同源 manifest/hash 校验，238–262 行发布。若包或脚本被控制，产物和同源 manifest 可同时被改写；这只能证明存在条件型路径，没有当前发行物被篡改证据。
-影响：下载并运行发布程序的用户可能收到被污染的安装包或可执行文件；现有 hash 不能独立证明构建工具来源可信。 · 修复：固定经审查的版本和可信来源，校验签名/摘要并在发布任务独立验证绑定提交和工作流身份的 provenance，补不匹配时拒绝发布的负向测试。
-
-- [medium] [u01] [plan] REL-8BAA3 — 日志线程退出时可能无上限等待，积压任务会让程序关闭延迟。
-简述：退出时日志线程会同步排空队列并等待数据库操作结束，较大的待处理任务可能让程序关闭长时间卡住。
-详细问题：停止命令排在已有任务之后，线程 join 继续等待所有前序数据库操作或 Task。
-位置：`src/log_archive.rs:300` · 证据：Drop 在 300–312 行阻塞发送 `Stop` 并调用无超时 `join()`；队列容量为 2048（317），worker 在 439–507 行按序同步执行写入、维护或 Task，任务调用链在 368–379 行等待结果；`src/ui.rs:630–633` 在事件循环结束后直接 drop Worker。3 秒 busy timeout 只限制部分锁等待，不限制整个队列或任务耗时。
-影响：用户请求退出后 UI 主流程可能持续等待，进程迟迟不结束且没有可观察的最大等待时间。 · 修复：定义有界关闭协议，区分必须落盘和可取消任务，在 deadline 内排空写入；超时记录未完成状态并补阻塞 Task 的 deadline 测试及正常 Append 排空测试。
-
-- [medium] [u01] [plan] MNT-1F9D5 — claims/import 视图与主窗口协调层互相依赖，修改交互时会扩大联动面。
-简述：中奖跟进弹窗的展示层与主窗口协调层互相引用，调整交互时需要同时协调两侧接口。
-详细问题：协调层和叶视图不能沿单一方向独立演进。
-位置：`src/ui_feature_host.rs:3` · 证据：该文件导入 `claims`/`import`，并在 437、441 行调用 `claims::open`、`import::preview`；反向边见 `src/ui_claims.rs:5` 对 `feature_host::ClaimsHost` 的导入。主窗口创建 Host 打开跟进视图，视图再依靠 Host 完成协调。
-影响：调整弹窗状态、输入或保存流程时需同步修改两侧接口，增加独立测试难度。 · 修复：把共享操作抽到双方依赖的中立窄接口，由上层组合 Host 与视图，保持 claims/import 的错误、取消、保存行为并补回归测试。
-
-- [medium] [u01] [plan] MNT-4C9B1 — Config 与 settings 互相依赖，配置规则和设置表单无法单向独立演进。
-简述：配置模型反向依赖设置表单元数据，配置校验与设置定义无法沿单一方向独立演进。
-详细问题：配置级规则与表单实现形成双向耦合。
-位置：`src/model.rs:229` · 证据：229–230 行的 `Config::validate` 读取 `settings::THEME_OPTIONS` 并调用 `settings::validate_accent`；反向边见 `src/settings.rs:4` 导入 `model::Config`，并在 179–184、215–241 行用于设置值转换和草稿构造。
-影响：主题、accent 或字段变化需要联动修改模型与设置模块，降低复用和独立测试能力。 · 修复：把纯规则和共享选项下沉到中立低层模块，让 model/settings 共同依赖，并验证旧配置、有效/无效输入及错误契约。
-
-## 可直接修
-
-分类标记：[可直接修] 无。四条最终 finding 全部是 `plan`，不存在可以在不作设计判断的情况下直接机械修改的项目。
-
-## 需方案
-
-分类标记：[需方案] SEC-64573 需要发行供应链与 provenance 方案；REL-8BAA3 需要明确关闭时持久化、取消和错误可见性；MNT-1F9D5/MNT-4C9B1 需要模块边界设计与行为保持；均应在方案评审后实施。
-
-## 性能专家失败与未纳入候选
-
-perf handoff 的唯一重试交付无效，verdict.json 将 `perf` 列为 `coverage.invalid`；其四条内容来自此前有效交付和静态源码核对，故不纳入最终 verdict findings；这不是“没有性能问题”的结论。主编已独立读取对应当前工作树证据：`PRF-44509` 位于 `src/database.rs:438`，涉及 gram 集合和逐项 INSERT；`PRF-105D4` 位于 `src/log_db.rs:277`，短词回退 `instr` 且 read_page 先 count 再取页；`PRF-43910` 位于 `src/database.rs:542`，候选循环内重复查询 sqlite_master 并逐表删除；`PRF-ED1C4` 位于 `src/log_db.rs:456`，容量事务内重复 optimize 和测量。这些都是静态复杂度候选，未运行 benchmark、query plan、GPUI profiler 或 heap snapshot，因此列入 verdict.dropped，不宣称实测成立。它们未与四条最终 finding 混合，后续若要修复必须先补基准和阈值。
-
-## 测试证据
-
-唯一 scope 测试命令为 `cargo test`。专家保留的实际执行记录显示，`vswhom-sys` 依赖构建时 `cc-rs` 找不到 MSVC `cl.exe`，命令在项目测试编译/执行之前退出。它不是项目测试断言失败，也不是通过；应在具备 MSVC C++ 工具链的 Windows 环境补跑并保存完整输出。`Cargo.lock` 不在正式 scope 单元中，依赖版本和漏洞未完整核实。
-
-## 覆盖缺口与工作区状态
-
-当前工作树在主编读取时已有多项源码和文档未提交修改，包括 `src/log_archive.rs`、`src/log_db.rs` 等；本轮只读项目源码，没有修改它们，也无法仅凭状态判断改动作者。scope 创建时基线仍是 HEAD `f02f10f`，所以后续合并或修复前应重新对照基线。交接中提到的 `Row.request_template` 与 `src/log_db.rs:106` decode 初始化疑似不一致，当前工作树确实可见 `Row` 有 `request_template` 字段而 `decode` 片段未初始化；责任和 ETA 未确认，本报告不把它冒充为本轮 logistics finding，也不擅自修改源码。
-
-## 修复建议顺序与跨单元问题
-
-1. 先评估 SEC-64573，固定 Inno Setup 来源并独立验证 artifact provenance；负向测试应证明不可信版本或证明会阻止发布。
-2. 评估 REL-8BAA3 的有界退出协议，先明确必须落盘日志与可取消任务，再决定 shutdown deadline。
-3. 处理 MNT-4C9B1、MNT-1F9D5 的模块边界，保持配置、设置、claims/import 的既有行为。
-4. 单独补性能基准后再处理四条 dropped 候选；`database.rs` 的两个候选和 `log_db.rs` 的两个候选是不同路径，不应合并。
-
-跨单元影响主要是 u05 发布工作流对最终交付物的信任边界；其余最终 finding 位于 u01。没有 handoff 提供需要跨专家转交的 deferred 项，`deferred=[]`。关系图由 CLI 生成；由于性能候选被 dropped，最终 verdict 只保留 4 个节点，没有虚构跨 finding relation。
+没有可保留的发现。四位核心专家没有完成分析；性能专家报告 0 条且明确说明这不是性能通过结论。为避免编造或把抽样/失败误写成“无问题”，本报告不创建任何 finding ID，也不列出虚构的 file:line。
 
 ## 专家报告索引
 
-- correctness（partial）：`handoff/correctness/correctness.md`，未发现有证据的正确性 finding，但 u01 为 sampled。
-- security（partial）：`handoff/security/security.md`，保留 SEC-64573 条件型供应链风险。
-- reliability（partial）：`handoff/reliability/reliability.md`，保留 REL-8BAA3 关闭等待风险。
-- maintainability（failed，保留旧有效 handoff）：`handoff/maintainability/maintainability.md`，两条耦合问题经主编独立复核。
-- perf（failed，四条旧候选 dropped）：`handoff/perf/perf.md`，静态性能候选未纳入最终 findings。
+- [correctness](handoff/correctness/correctness.md)：两次连接中断，未形成有效覆盖和 finding。
+- [security](handoff/security/security.md)：两次连接中断，未形成威胁模型覆盖和 finding。
+- [reliability](handoff/reliability/reliability.md)：两次连接中断，未形成失败传播/恢复/测试分析和 finding。
+- [maintainability](handoff/maintainability/maintainability.md)：两次连接中断，未形成耦合/清理分析和 finding。
+- [perf](handoff/perf/perf.md)：抽样覆盖、0 条确认发现，但 status=failed，明确列出未读区段与动态测量缺口。
 
-机器材料为 `packet.md`，结构化收集记录为 `handoffs.json`。最终裁决文件为 `verdict.json`，CLI 校验通过但明确 warning：覆盖不完整，不能表述为完整审查或通过。
+## 可直接修
+
+无。当前没有经过核证、可以直接进入修复队列的 finding。
+
+## 需方案
+
+- 重新执行 correctness、security、reliability、maintainability 四个专家，先保证完整 handoff 落盘，再对 findings 做证据核验。
+- 补齐 perf 所列 8 个核心大文件未读区段，并用历史分页延迟、勋章墙滚动帧时间、并发工作集内存和启动恢复耗时等可度量指标做性能复核。
+
+## 测试证据
+
+- `cargo test`：**failed**。本次实际执行时 `vswhom-sys v0.1.3` 的构建脚本找不到 Windows `cl.exe`，`cc-rs` 报 `failed to find tool "cl.exe"`，因此测试未能编译启动；不能把该命令写成通过。
+- perf 专家自己的 `cargo test`：not-run（其报告明确未启动测试或构建）。两者均不构成代码质量通过证据。
+
+## 跨单元系统性问题与修复顺序
+
+本次没有足够专家证据确认跨单元代码问题；唯一可确认的系统性阻塞是专家交付链在连接中断后无法形成完整 handoff，导致 src、root、packaging、scripts 和 CI 全部缺少 correctness/security/reliability/maintainability 覆盖。修复顺序应为：第一，解决稳定审查执行环境并重新获得四个缺失专家的完整交付；第二，按证据先处理重新审查中确认的 critical/high，再按同文件与共享根因合并；第三，补做性能未读区段和动态测量；第四，在具备 MSVC `cl.exe` 的环境重新执行 `cargo test` 并记录结果。不要根据本报告修改源码或升级版本。
+
+## deferred、关系与缺口
+
+`verdict.json` 的 `deferred` 已记录五位专家的缺口和转交原因；本次没有真实 findings，因此 `relations` 为空，没有编造 same-file 或 shared-root-cause 关系。覆盖缺口包括四位专家全量失败、perf 为 failed/partial、u01 核心大文件未完整读取、没有动态性能测量，以及 `cargo test` 受本机缺少 `cl.exe` 阻塞。运行目录中的 `packet.md` 与各 handoff JSON/MD 是本报告的审计依据；`latest` 不应被视为发布，因为默认完整 contract 未满足。
