@@ -523,7 +523,8 @@ fn backup_sync_cross_file_second_commit_failure_and_startup_recovery_restore_eve
     let loaded=bundle::capture(&source.0,&bundle::Options{records:true,medals:false,configuration:true,preferences:true}).unwrap();
     bundle::FAIL_FILE_COMMIT.store(2,Ordering::Relaxed);
     let result=bundle::apply(&dir.0,&loaded);bundle::FAIL_FILE_COMMIT.store(0,Ordering::Relaxed);
-    assert!(result.is_err());assert_eq!(count(&dir.0,"lottery_records"),0);
+    let error=result.expect_err("第二次普通配置提交应触发注入失败");
+    assert_eq!(count(&dir.0,"lottery_records"),0,"整包失败后数据库必须回滚：{error:#}");
     assert_eq!(fs::read(dir.0.join("config.json")).unwrap(),old_config);assert_eq!(fs::read(dir.0.join("ui-preferences.json")).unwrap(),old_prefs);
     let rollback=crate::database::backup(&dir.0).unwrap();
     use base64::Engine as _;

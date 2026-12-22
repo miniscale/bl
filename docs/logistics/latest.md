@@ -50,4 +50,4 @@
 
 ## deferred、关系与缺口
 
-`verdict.json` 的 `deferred` 已记录五位专家的缺口和转交原因；本次没有真实 findings，因此 `relations` 为空，没有编造 same-file 或 shared-root-cause 关系。覆盖缺口包括四位专家全量失败、perf 为 failed/partial、u01 核心大文件未完整读取、没有动态性能测量，以及 `cargo test` 受本机缺少 `cl.exe` 阻塞。运行目录中的 `packet.md` 与各 handoff JSON/MD 是本报告的审计依据；`latest` 不应被视为发布，因为默认完整 contract 未满足。
+`verdict.json` 的 `deferred` 已记录五位专家的缺口和转交原因；本次没有真实 findings，因此 `relations` 为空，没有编造 same-file 或 shared-root-cause 关系。覆盖缺口包括四位专家全量失败、perf 为 failed/partial、u01 核心大文件未完整读取、没有动态性能测量，以及 `cargo test` 受本机缺少 `cl.exe` 阻塞。运行目录中的 `packet.md` 与各 handoff JSON/MD 是本报告的审计依据；verdict CLI 实际通过了结构 contract 并自动生成了 docs/logistics/latest.md，但同时明确警告 coverage=1/5、不完整；自动发布不代表专家覆盖或质量通过。本报告据实保留失败与缺口，不把流程 completed 状态解释为审查充分。

@@ -99,7 +99,8 @@ begin
       TaskOwned := (CompareText(Definition.Principal.UserId, UserId) = 0) and
         (CompareText(Trigger.UserId, UserId) = 0) and
         (Definition.Principal.LogonType = 3) and
-        (Definition.Principal.RunLevel = 1) and (Trigger.Type = 9) and
+        (Definition.Principal.RunLevel = 1) and
+        (IDispatchInvoke(Trigger, False, 'Type', ['']) = 9) and
         (ActionArgs = '') and
         (((CompareText(Description, 'BiliLotteryRust login task v2') = 0) and
           (CompareText(ActionName, '{#AppExe}') = 0)) or

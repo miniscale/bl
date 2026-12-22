@@ -1608,6 +1608,8 @@ mod tests {
                     Err(error) => panic!("mock accept: {error}"),
                 }
             };
+            // Windows 接受的连接可能继承非阻塞模式；同步读取要等到请求到达或超时。
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let request = crate::test_http::request(&mut stream).unwrap();
             assert_eq!(request.lines().next(), Some("POST /msg/send?web_location=0.0 HTTP/1.1"));
