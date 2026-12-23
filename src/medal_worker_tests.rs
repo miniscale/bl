@@ -49,12 +49,13 @@ fn server_with_headers(
     (endpoint,thread)
 }
 fn worker(endpoint:String) -> Worker {
+    let cache = TestCache::new();
     // 默认只放账号和一位主播，不预填在线墙、房间或任务证据；各用例显式补齐自己要验证的前置条件。
     let stop=Arc::new(AtomicBool::new(false));
     // 预置 buvid3/buvid4 模拟登录会话已保存设备指纹，避免点赞前额外触发 SPI 请求打乱各用例的预定请求顺序。
     Worker{api:Api::new("DedeUserID=7; bili_jct=mock; buvid3=mock; buvid4=fixture-buvid4".into(),stop.clone()).unwrap().with_test_endpoint(endpoint),
         state:Arc::new(Mutex::new(MedalState{uid:7,medals:vec![Medal{anchor:9,..Default::default()}],..Default::default()})),
-        logs:Arc::new(Mutex::new(Default::default())),stop,paused:Arc::new(AtomicBool::new(false)),wake:Default::default(),pause_epoch:Default::default(),day:beijing_day(now()),cache_dir:std::env::temp_dir(),fast_steps:false}
+        logs:Arc::new(Mutex::new(Default::default())),stop,paused:Arc::new(AtomicBool::new(false)),wake:Default::default(),pause_epoch:Default::default(),day:beijing_day(now()),cache_dir:cache.0.clone(),fast_steps:false,_test_cache:Some(cache)}
 }
 const ROOM:&str="/room/v1/Room/getRoomInfoOld";
 const DETAIL:&str="/xlive/app-ucenter/v1/fansMedal/GetActivatedMedalInfo";
@@ -1166,7 +1167,7 @@ fn nav(uid: u64) -> (&'static str, Value) {
 }
 
 // 每个用例独享数据库和旧版文件目录。进程号、时间戳和递增序号共同避免并行用例误用彼此的账号数据。
-struct TestCache(PathBuf);
+pub(super) struct TestCache(PathBuf);
 impl TestCache {
     fn new() -> Self {
         static NEXT_CACHE: AtomicU64 = AtomicU64::new(0);

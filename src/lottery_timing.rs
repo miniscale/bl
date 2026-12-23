@@ -49,25 +49,28 @@ impl Waiting {
     /// 按当前设置缩短等待，移除已关闭自动参与、已结束或房间代次已失效的计划。
     /// 每轮只取一项。已到点的活动先比开奖时间，再比唤醒时间，最后按活动键确定顺序。
     pub(super) fn pop(&mut self, cfg: &RuntimeState, time: u64) -> Option<ManualJoin> {
-        let expired = self.plans.iter().filter_map(|(key, plan)| {
-            let req = &plan.request;
-            (!enabled(cfg, key.red) || req.end <= time
-                || cfg.room_generations.get(&req.source) != Some(&req.generation))
-                .then_some(*key)
-        }).collect::<Vec<_>>();
-        for key in expired { self.cancel(key); }
+        let mut next = None;
         self.plans.retain(|key, plan| {
             let req = &plan.request;
+            if !enabled(cfg, key.red) || req.end <= time
+                || cfg.room_generations.get(&req.source) != Some(&req.generation) {
+                crate::record::set_planned_time(*key, None);
+                return false;
+            }
             let due = plan.due.min(latest(cfg, plan.published, req.end));
             if plan.due != due {
                 plan.due = due;
                 crate::record::set_planned_time(*key, Some(due));
             }
-            enabled(cfg, key.red) && req.end > time
-                && cfg.room_generations.get(&req.source) == Some(&req.generation)
+            if due <= time {
+                let candidate = (req.end, due, *key);
+                if next.is_none_or(|best| candidate < best) {
+                    next = Some(candidate);
+                }
+            }
+            true
         });
-        let key = self.plans.values().filter(|p| p.due <= time)
-            .min_by_key(|p| (p.request.end, p.due, p.request.key))?.request.key;
+        let (_, _, key) = next?;
         let plan = self.plans.remove(&key)?;
         crate::record::set_planned_time(key, None);
         Some(plan.request)
@@ -129,7 +132,7 @@ impl Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        for key in self.plans.keys().copied().collect::<Vec<_>>() {
+        for key in self.plans.keys().copied() {
             crate::record::set_planned_time(key, None);
         }
     }
@@ -242,6 +245,43 @@ mod tests {
         waiting.plans.insert(key, plan(2, generation, 300, 155));
         cfg.join_window_seconds = 0;
         assert!(waiting.pop(&cfg, 130).is_some());
+    }
+
+    #[test]
+    fn pop_prioritizes_end_then_due_then_key_and_clears_invalid_plans() {
+        let cfg = RuntimeState::new(Config {
+            rooms: vec![42], auto_red: true, auto_anchor: false,
+            join_window_seconds: 60, ..Default::default()
+        });
+        let generation = cfg.room_generations[&42];
+        let mut waiting = Waiting::default();
+        for (id, kind, end, due, gen) in [
+            (4, "red", 1010, 110, generation),
+            (3, "red", 1000, 115, generation),
+            (2, "red", 1000, 115, generation),
+            (1, "red", 1000, 116, generation),
+            (5, "red", 120, 110, generation),
+            (6, "red", 1000, 110, generation + 1),
+            (7, "anchor", 1000, 110, generation),
+        ] {
+            let key = ResultKey::from_parts(9012, 42, kind, id);
+            waiting.plans.insert(key, Plan {
+                request: ManualJoin { key, source: 42, generation: gen, end },
+                published: 100, due,
+            });
+            crate::record::set_planned_time(key, Some(due));
+        }
+        assert_eq!(waiting.pop(&cfg, 120).unwrap().key.id, 2);
+        for (id, kind) in [(2, "red"), (5, "red"), (6, "red"), (7, "anchor")] {
+            let row = Record { uid: 9012, room: 42, kind: kind.into(), id,
+                title: String::new(), status: "found".into(), detail: String::new(),
+                end: 1000, updated: 100, info: Default::default() };
+            assert_eq!(row.planned_time(), None);
+        }
+        for id in [3, 1, 4] {
+            assert_eq!(waiting.pop(&cfg, 120).unwrap().key.id, id);
+        }
+        assert!(waiting.is_empty());
     }
 
     #[test]

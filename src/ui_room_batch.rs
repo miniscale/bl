@@ -2,7 +2,6 @@
 use super::view::{row, text};
 use super::*;
 use crate::room_filter;
-use gpui_kit::component::WindowExt as _;
 use std::collections::BTreeSet;
 
 impl LotteryApp {
@@ -34,7 +33,7 @@ impl LotteryApp {
 
     /// 房间快照、监控运行状态或配置变化后，只保留当前筛选结果中仍然可见的房间。
     pub(super) fn prune_room_batch_selection(&mut self) -> bool {
-        if !self.room_batch_mode {
+        if !self.room_batch_mode || self.room_batch_selection.is_empty() {
             return false;
         }
         let visible = self.visible_room_batch_ids();
@@ -55,7 +54,7 @@ impl LotteryApp {
         checked: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.stopping
+        if !self.room_batch_mode || self.stopping
             || self.exiting
             || self.json_dirty
             || !self.visible_room_batch_ids().contains(&id)
@@ -72,19 +71,15 @@ impl LotteryApp {
 
     pub(super) fn set_room_batch_all(
         &mut self,
-        ids: impl IntoIterator<Item = u64>,
+        ids: &BTreeSet<u64>,
         checked: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.stopping || self.exiting || self.json_dirty {
+        if !self.room_batch_mode || self.stopping || self.exiting || self.json_dirty {
             return;
         }
         let current = self.visible_room_batch_ids();
-        let requested = ids.into_iter().collect::<BTreeSet<_>>();
-        let applicable = current
-            .intersection(&requested)
-            .copied()
-            .collect::<Vec<_>>();
+        let applicable = current.intersection(ids).copied();
         if checked {
             self.room_batch_selection.extend(applicable);
         } else {

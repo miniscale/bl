@@ -1411,14 +1411,7 @@ impl LotteryApp {
     }
     fn room_filter_changed(&mut self, cx: &mut Context<Self>) {
         self.ui_preferences.room_search = self.room_search.read(cx).value().to_string();
-        let visible = self.ui_preferences.room_filter.rows(
-            &self.rooms,
-            self.runner.is_some() || self.preview,
-            &self.ui_preferences.room_search,
-        );
-        let visible = self.grouped_room_rows(visible);
-        let visible_ids = visible.iter().filter_map(|entry| self.rooms.get(entry.index).map(|room| room.source)).collect::<BTreeSet<_>>();
-        self.room_batch_selection.retain(|id| visible_ids.contains(id));
+        self.prune_room_batch_selection();
         self.preference_write.dirty = true;
         self.room_scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
         cx.notify();

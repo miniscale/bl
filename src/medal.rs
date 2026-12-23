@@ -749,6 +749,7 @@ impl MedalRunner {
         let wake = Arc::new(tokio::sync::Notify::new());
         let mut worker = Worker { api, state: state.clone(), logs, stop: stop.clone(), paused: paused.clone(), wake: wake.clone(),
             pause_epoch: pause_epoch.clone(), day: batch_day, cache_dir,
+            #[cfg(test)] _test_cache: None,
             #[cfg(test)] fast_steps: false };
         let (uid, selected) = {
             let mut state = state.lock().unwrap();
@@ -852,6 +853,7 @@ struct Worker {
     api: Api, state: SharedMedals, logs: Shared, stop: Arc<AtomicBool>, paused: Arc<AtomicBool>,
     wake: Arc<tokio::sync::Notify>,
     pause_epoch: Arc<AtomicU64>, day: u64, cache_dir: PathBuf,
+    #[cfg(test)] _test_cache: Option<worker_tests::TestCache>,
     // 仅性能回归用：关闭单次点赞前的随机等待，仍经过 ready/冷却/HTTP 限速与完全相同的业务路径。
     #[cfg(test)] fast_steps: bool,
 }
@@ -1641,7 +1643,7 @@ mod tests {
             api: Api::new("DedeUserID=7; bili_jct=fixture; buvid3=fixture; buvid4=fixture".into(), stop.clone()).unwrap().with_test_endpoint(endpoint),
             state: Arc::new(Mutex::new(MedalState::default())), logs: Arc::new(Mutex::new(Default::default())),
             stop, paused: Default::default(), wake: Default::default(), pause_epoch: Default::default(),
-            day: beijing_day(now()), cache_dir: std::env::temp_dir(), fast_steps: false,
+            day: beijing_day(now()), cache_dir: std::env::temp_dir(), fast_steps: false, _test_cache: None,
         };
         {
             let mut state = worker.state.lock().unwrap();
@@ -1808,7 +1810,7 @@ mod tests {
         let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let stop=Arc::new(AtomicBool::new(false));let paused=Arc::new(AtomicBool::new(true));
-            let worker=Worker{api:Api::new(String::new(),stop.clone()).unwrap(),state:Arc::new(Mutex::new(MedalState::default())),logs:Arc::new(Mutex::new(Default::default())),stop:stop.clone(),paused,wake:Default::default(),pause_epoch:Default::default(),day:beijing_day(now()),cache_dir:std::env::temp_dir(),#[cfg(test)] fast_steps:false};
+            let worker=Worker{api:Api::new(String::new(),stop.clone()).unwrap(),state:Arc::new(Mutex::new(MedalState::default())),logs:Arc::new(Mutex::new(Default::default())),stop:stop.clone(),paused,wake:Default::default(),pause_epoch:Default::default(),day:beijing_day(now()),cache_dir:std::env::temp_dir(),fast_steps:false,_test_cache:None};
             assert!(tokio::time::timeout(Duration::from_millis(100),worker.delay(10)).await.is_err());
             stop.store(true,Ordering::Relaxed);assert!(worker.ready().await.is_err());
         });

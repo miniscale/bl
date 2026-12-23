@@ -1578,8 +1578,11 @@ impl LotteryApp {
         } else {
             badge(self.rooms.len().to_string(), p.muted, p)
         };
-        let visible_ids = visible.iter().filter_map(|entry| self.rooms.get(entry.index).map(|room| room.source)).collect::<std::collections::BTreeSet<_>>();
-        let selected_visible = visible_ids.iter().filter(|id| self.room_batch_selection.contains(id)).count();
+        let batch_ids = self.room_batch_mode.then(|| {
+            let ids = visible.iter().filter_map(|entry| self.rooms.get(entry.index).map(|room| room.source))
+                .collect::<std::collections::BTreeSet<_>>();
+            std::rc::Rc::new(ids)
+        });
         let room_list = if visible.is_empty() {
             let placeholder = if self.rooms.is_empty() {
                 empty(
@@ -1634,7 +1637,8 @@ impl LotteryApp {
                     .child(
                         row()
                             .px_4()
-                            .py_2().gap_2()
+                            .py_2().gap(if columns.toolbar_labels { rems(0.5) } else { rems(0.25) })
+                            .bg(p.tint)
                             .flex_shrink_0()
                             .child(
                                 row()
@@ -1666,12 +1670,15 @@ impl LotteryApp {
                                     ),
                             )
                             .child(
-                                Button::new("batch-add").small().label("批量")
+                                Button::new("batch-add").small().icon(IconName::Copy)
+                                     .accessibility_label("批量添加房间")
+                                     .when(columns.toolbar_labels, |b| b.label("批量"))
                                     .tooltip("粘贴多个房间号或链接，预览去重结果后添加")
                                     .disabled(disabled).on_click(cx.listener(|ui, _, window, cx| ui.batch_rooms(window, cx))),
                             )
                             .child(Button::new("toggle-room-batch").small()
-                                .label(if self.room_batch_mode { "退出批量" } else { "批量管理" })
+                                .icon(IconName::List)
+                                .when(columns.toolbar_labels, |b| b.label(if self.room_batch_mode { "退出批量" } else { "批量管理" }))
                                 .toggled(self.room_batch_mode)
                                 .accessibility_label(if self.room_batch_mode { "退出批量管理" } else { "批量管理直播间" })
                                 .tooltip("选择当前筛选结果后，可批量管理开播提醒或移除直播间")
@@ -1712,15 +1719,17 @@ impl LotteryApp {
                                     })),
                             ),
                     )
-                    .when(self.room_batch_mode, |panel| panel.child(
+                    .when_some(batch_ids, |panel, visible_ids| {
+                        let selected_visible = visible_ids.iter().filter(|id| self.room_batch_selection.contains(id)).count();
+                        panel.child(
                         row().px_4().pb_2().gap_2().flex_wrap().items_center()
                             .child(text(format!("已选 {selected_visible} 个 / 当前 {} 个", visible_ids.len())).text_sm().text_color(p.muted))
                             .child(Button::new("room-batch-select-visible").small().label("全选当前筛选")
                                 .disabled(disabled || visible_ids.is_empty())
-                                .on_click(cx.listener({ let ids = visible_ids.clone(); move |ui, _, _, cx| ui.set_room_batch_all(ids.iter().copied(), true, cx) })))
+                                .on_click(cx.listener({ let ids = visible_ids.clone(); move |ui, _, _, cx| ui.set_room_batch_all(&ids, true, cx) })))
                             .child(Button::new("room-batch-clear-visible").small().label("取消当前筛选")
                                 .disabled(disabled || selected_visible == 0)
-                                .on_click(cx.listener({ let ids = visible_ids.clone(); move |ui, _, _, cx| ui.set_room_batch_all(ids.iter().copied(), false, cx) })))
+                                .on_click(cx.listener({ let ids = visible_ids.clone(); move |ui, _, _, cx| ui.set_room_batch_all(&ids, false, cx) })))
                             .child(Button::new("room-batch-notice-on").small().label("开启提醒")
                                 .disabled(disabled || selected_visible == 0)
                                 .on_click(cx.listener(|ui, _, window, cx| ui.batch_update_room_notice(true, window, cx))))
@@ -1730,7 +1739,8 @@ impl LotteryApp {
                             .child(Button::new("room-batch-remove").small().label("移除所选")
                                 .disabled(disabled || selected_visible == 0)
                                 .on_click(cx.listener(|ui, _, window, cx| ui.confirm_batch_remove(window, cx))))
-                    ))
+                        )
+                    })
                     .when_some(self.removed_room, |panel, (id, _, _)| panel.child(
                         row().px_4().pb_1().text_sm().text_color(p.muted)
                             .child(text(format!("已移除房间 {id}")))
