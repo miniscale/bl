@@ -168,6 +168,9 @@ impl Ledger {
     pub fn save_rooms(&mut self,rooms:&[crate::model::RoomSnapshot])->Result<()> {
         database::save_rooms(self.db.as_mut().context("未打开账本")?,rooms)
     }
+    pub(crate) fn save_stream_events(&mut self, events: &[crate::model::StreamEvent]) -> Result<()> {
+        database::save_stream_events(self.db.as_mut().context("未打开账本")?, events)
+    }
     pub fn restore_hosts(&self,view:&Shared,sources:&[u64]) {
         let Some(db)=&self.db else {return};
         match database::saved_hosts(db,sources) {

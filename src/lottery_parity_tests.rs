@@ -15,11 +15,43 @@ impl Drop for TestLedgerDir {
     fn drop(&mut self) {std::fs::remove_dir_all(&self.0).unwrap();}
 }
 
+#[tokio::test]
+async fn stream_history_monitor_commits_multiple_changes_without_medal_wall() -> Result<()> {
+    let dir = TestLedgerDir::new("stream-monitor");
+    let mut ledger = Ledger::open(&dir.0)?;
+    let cfg = runtime_config(Config { rooms: vec![8], result_check_enabled: false, ..Default::default() });
+    let stop = Arc::new(AtomicBool::new(false));
+    let api = Api::new(String::new(), stop.clone())?;
+    let view = Arc::new(Mutex::new(crate::model::View::default()));
+    let (work, rx) = mpsc::channel(1);
+    let (results, rr) = mpsc::channel(1);
+    let (_manual, mr) = mpsc::channel(1);
+    let start = std::time::Instant::now();
+    for (i, status) in [0, 1, 1, 2, 0, 1].into_iter().enumerate() {
+        api.record_room(8, 9, status, start + Duration::from_millis(i as u64));
+    }
+    // 在消费线程真正写入后关闭两个队列；不依赖任何账号、网络或界面合并勋章墙。
+    let worker = process_work(&cfg, &api, 1, &mut ledger, &stop, &stop, &view, rx, rr, mr);
+    let check = async {
+        loop {
+            let page = crate::database::stream_history(&dir.0, 8, Some(9), 0, 10)?;
+            if page.total > 0 {
+                assert_eq!(page.rows.iter().map(|event| event.live).collect::<Vec<_>>(), [true, false, true]);
+                drop((work, results));
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async { tokio::try_join!(worker, check) }).await??;
+    Ok(())
+}
+
 // 结果队列优先于发现队列：本人中奖先建账，重复结果不能多发提醒，他人中奖不能凭空创建参与记录。
 #[tokio::test]
 async fn queued_winner_survives_discovery_and_duplicate_replay() -> Result<()> {
     let dir=TestLedgerDir::new("early-win");
-    let ledger=Ledger::open(&dir.0)?;
+    let mut ledger=Ledger::open(&dir.0)?;
     let cfg=runtime_config(Config{rooms:vec![2],result_check_enabled:false,..Default::default()});
     let stop=Arc::new(AtomicBool::new(false));
     let api=Api::new(String::new(),stop.clone())?;
@@ -32,7 +64,7 @@ async fn queued_winner_survives_discovery_and_duplicate_replay() -> Result<()> {
         results.try_send(Work::Result{room:2,kind:"anchor".into(),value:json!({"id":id,"award_users":[{"uid":uid}]})}).unwrap();
     }
     drop((work,results));
-    tokio::time::timeout(Duration::from_secs(3),process_work(&cfg,&api,1,ledger,&stop,&stop,&view,rx,rr,mr)).await??;
+    tokio::time::timeout(Duration::from_secs(3),process_work(&cfg,&api,1,&mut ledger,&stop,&stop,&view,rx,rr,mr)).await??;
     let saved=Ledger::open(&dir.0)?;
     assert_eq!(saved.rows.len(),1);
     assert_eq!(saved.find(1,2,"anchor",3).unwrap().status,"win");
@@ -58,7 +90,7 @@ fn shutdown_keeps_both_errors_and_room_saves_ignore_reconnects() {
 #[tokio::test]
 async fn anchor_change_invalidates_queued_lottery_but_keeps_winner_evidence() -> Result<()> {
     let dir=TestLedgerDir::new("anchor-change");
-    let ledger=Ledger::open(&dir.0)?;
+    let mut ledger=Ledger::open(&dir.0)?;
     let cfg=runtime_config(Config{rooms:vec![2,20],auto_anchor:true,auto_follow:true,..Default::default()});
     let mut room=configured_room(&cfg,2);
     let mut alias=configured_room(&cfg,20);
@@ -87,7 +119,7 @@ async fn anchor_change_invalidates_queued_lottery_but_keeps_winner_evidence() ->
     let (_manual,mr)=mpsc::channel(1);
     results.try_send(Work::Result{room:2,kind:"anchor".into(),value:json!({"id":4,"award_users":[{"uid":1}]})}).unwrap();
     drop((work,results));
-    process_work(&cfg,&api,1,ledger,&stop,&stop,&view,rx,rr,mr).await?;
+    process_work(&cfg,&api,1,&mut ledger,&stop,&stop,&view,rx,rr,mr).await?;
     assert!(server.requests.lock().unwrap().is_empty());
     let saved=Ledger::open(&dir.0)?;
     assert!(saved.find(1,2,"anchor",3).is_none());

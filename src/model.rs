@@ -257,6 +257,8 @@ pub struct RoomSnapshot {
     pub source: u64,
     /// 官方接口确认的规范房间号，未确认时可能仍为原始号。
     pub id: u64,
+    /// 本轮监控确认的主播 UID；缓存资料和待查询房间为 0。
+    pub anchor: u64,
     pub name: String,
     pub title: String,
     /// B站房间接口返回的当前场次开播时间；不是本机发现直播的时间。
@@ -279,19 +281,38 @@ impl StreamTimes {
         self.last_offline = self.last_offline.max(other.last_offline);
     }
 
-    /// 更新最近观测。调用者先核实身份和房间；首次、未知、重复及轮播/未开播互转均不补造事件。
+    /// 首次、未知、重复及轮播/未开播互转均不补造事件。
+    pub(crate) fn transition(previous: Option<u64>, live: Option<u64>) -> Option<bool> {
+        match (previous, live) {
+            (Some(0 | 2), Some(1)) => Some(true),
+            (Some(1), Some(0 | 2)) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// 更新最近观测。调用者先核实身份和房间。
     pub(crate) fn observe(&mut self, previous: Option<u64>, live: Option<u64>, at: u64) -> bool {
         if at == 0 { return false; }
-        let slot = match (previous, live) {
-            (Some(0 | 2), Some(1)) => &mut self.last_live,
-            (Some(1), Some(0 | 2)) => &mut self.last_offline,
-            _ => return false,
+        let slot = match Self::transition(previous, live) {
+            Some(true) => &mut self.last_live,
+            Some(false) => &mut self.last_offline,
+            None => return false,
         };
         let next = Some(at).max(*slot);
         let changed = next != *slot;
         *slot = next;
         changed
     }
+}
+
+/// 本机实际观测到的状态转换，非平台场次时间。seq 用于同秒事件的稳定排序。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamEvent {
+    pub seq: i64,
+    pub anchor: u64,
+    pub room: u64,
+    pub live: bool,
+    pub observed_at: u64,
 }
 
 pub fn host_name(name: &str) -> &str {

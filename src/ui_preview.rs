@@ -211,6 +211,7 @@ pub(super) fn sample() -> (crate::model::Config, crate::model::Shared, Option<St
             .map(|(id, name, live, connected)| RoomSnapshot {
                 source: *id,
                 id: *id,
+                anchor: 0,
                 name: name.trim_start_matches("示例 · ").into(),
                 title: format!("{name} · 欢迎来到直播间，一起分享今天的精彩时光"),
                 // 离线样例包含服务端时间及缺失时间的已开播房间。

@@ -122,7 +122,7 @@ fn hidden_live_time_real_viewport_draw_scroll_refresh_expand_and_close() {
                     {
                         let mut state = shared.lock().unwrap();
                         state.rooms = config.rooms.iter().enumerate().map(|(index, &source)| crate::model::RoomSnapshot {
-                            source, id: source, name: format!("离线验证主播 {index} · 长名称"),
+                            source, id: source, anchor: 0, name: format!("离线验证主播 {index} · 长名称"),
                             title: "非常长的直播标题，用于核实日期时间不会和标题、状态、操作按钮互相覆盖".repeat(3),
                             live_time: (index != 2).then(|| format!("2024-01-01 08:00:{index:02}")),
                             live: Some(if index == 1 { 0 } else { 1 }), connected: index != 1,

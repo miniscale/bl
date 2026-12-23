@@ -210,6 +210,15 @@ fn ensure_stream_times(db:&Connection)->Result<()> {
         anchor TEXT PRIMARY KEY, last_live INTEGER, last_offline INTEGER);")?;
     Ok(())
 }
+// 首次升级只建空表。旧 stream_times 没有房间和观测序列，不能反推场次历史。
+fn ensure_stream_events(db:&Connection)->Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS stream_events(
+        seq INTEGER PRIMARY KEY, anchor TEXT NOT NULL, room TEXT NOT NULL,
+        live INTEGER NOT NULL CHECK(live IN (0,1)), observed_at INTEGER NOT NULL CHECK(observed_at>0));
+        CREATE INDEX IF NOT EXISTS stream_events_identity ON stream_events(anchor,room,observed_at DESC,seq DESC);
+        CREATE INDEX IF NOT EXISTS stream_events_room ON stream_events(room,observed_at DESC,seq DESC);")?;
+    Ok(())
+}
 // 既有写库统一设置三秒忙等待，校验身份后再补齐检索和关注任务附表。
 fn prepare_existing(db:&mut Connection)->Result<()> {
     db.busy_timeout(Duration::from_secs(3))?;
@@ -219,6 +228,7 @@ fn prepare_existing(db:&mut Connection)->Result<()> {
     ensure_follow_tables(db)?;
     ensure_history_suppressions(db)?;
     ensure_stream_times(db)?;
+    ensure_stream_events(db)?;
     sync::ensure_key_indexes(db)?;
     Ok(())
 }
@@ -261,6 +271,7 @@ pub fn open(dir:&Path)->Result<Connection>{
     ensure_follow_tables(&db)?;
     ensure_history_suppressions(&db)?;
     ensure_stream_times(&db)?;
+    ensure_stream_events(&db)?;
     // 最后发布标记。提交后若写标记失败，下次打开仍可识别已建好的库并补写标记。
     store::atomic_write(&marker,b"1")?;
     Ok(db)
@@ -574,19 +585,40 @@ pub(crate) fn save_medal_observations(dir:&Path,uid:u64,data:&[u8],batch:Option<
     let tx=db.transaction()?;
     tx.execute("INSERT INTO medal_cache VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET payload=excluded.payload",params![uid.to_string(),data])?;
     if let Some((action,stats))=batch {tx.execute("INSERT INTO medal_tasks VALUES(?,?,?,?)",params![now(),uid.to_string(),action,stats])?;}
-    {
-        let mut save=tx.prepare_cached("INSERT INTO stream_times(anchor,last_live,last_offline) VALUES(?,?,?)
-            ON CONFLICT(anchor) DO UPDATE SET
-            last_live=nullif(max(coalesce(last_live,0),coalesce(excluded.last_live,0)),0),
-            last_offline=nullif(max(coalesce(last_offline,0),coalesce(excluded.last_offline,0)),0)")?;
-        for (anchor,times) in times {
-            ensure!(*anchor>0,"开关播记录缺少主播身份");
-            if times.last_live.is_some() || times.last_offline.is_some() {
-                save.execute(params![anchor.to_string(),times.last_live.map(timestamp),times.last_offline.map(timestamp)])?;
-            }
+    save_stream_times(&tx, times.iter().copied())?;
+    tx.commit()?;Ok(())
+}
+fn save_stream_times(db: &Connection, times: impl Iterator<Item = (u64, crate::model::StreamTimes)>) -> Result<()> {
+    let mut save=db.prepare_cached("INSERT INTO stream_times(anchor,last_live,last_offline) VALUES(?,?,?)
+        ON CONFLICT(anchor) DO UPDATE SET
+        last_live=nullif(max(coalesce(last_live,0),coalesce(excluded.last_live,0)),0),
+        last_offline=nullif(max(coalesce(last_offline,0),coalesce(excluded.last_offline,0)),0)")?;
+    for (anchor, times) in times {
+        ensure!(anchor > 0, "开关播记录缺少主播身份");
+        if times.last_live.is_some() || times.last_offline.is_some() {
+            save.execute(params![anchor.to_string(), times.last_live.map(timestamp), times.last_offline.map(timestamp)])?;
         }
     }
-    tx.commit()?;Ok(())
+    Ok(())
+}
+
+/// 只追加本次观察的变化。历史与最近时间同事务更新，绝不从偏好快照或旧时间倒推变化。
+pub(crate) fn save_stream_events(db: &mut Connection, events: &[crate::model::StreamEvent]) -> Result<()> {
+    if events.is_empty() { return Ok(()); }
+    let tx = db.transaction()?;
+    {
+        let mut append = tx.prepare_cached("INSERT INTO stream_events(anchor,room,live,observed_at) VALUES(?,?,?,?)")?;
+        for event in events {
+            ensure!(event.room > 0 && event.anchor > 0 && event.observed_at > 0, "开关播观测缺少身份或时间");
+            append.execute(params![event.anchor.to_string(), event.room.to_string(), event.live, event.observed_at])?;
+        }
+    }
+    save_stream_times(&tx, events.iter().map(|event| (event.anchor, crate::model::StreamTimes {
+        last_live: event.live.then_some(event.observed_at),
+        last_offline: (!event.live).then_some(event.observed_at),
+    })))?;
+    tx.commit()?;
+    Ok(())
 }
 pub(crate) fn stream_times(dir:&Path,anchors:&[u64])->Result<std::collections::HashMap<u64,crate::model::StreamTimes>> {
     let db=open(dir)?;
@@ -603,6 +635,56 @@ pub(crate) fn stream_times(dir:&Path,anchors:&[u64])->Result<std::collections::H
     }
     Ok(result)
 }
+
+/// 详情读旧版最近观测时不建库、不迁移；这些值只用于摘要，不追加到历史事件。
+pub(crate) fn stream_times_for_anchor(dir: &Path, anchor: u64) -> Result<Option<crate::model::StreamTimes>> {
+    if anchor == 0 { return Ok(None); }
+    let db = read_only(dir)?;
+    if !sync::table(&db, "stream_times")? { return Ok(None); }
+    Ok(db.query_row("SELECT last_live,last_offline FROM stream_times WHERE anchor=?", [anchor.to_string()], |row| {
+        let positive = |index| -> rusqlite::Result<Option<u64>> {
+            Ok(row.get::<_, Option<i64>>(index)?.and_then(|time| u64::try_from(time).ok()).filter(|&time| time > 0))
+        };
+        Ok(crate::model::StreamTimes { last_live: positive(0)?, last_offline: positive(1)? })
+    }).optional()?)
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StreamHistory {
+    pub rows: Vec<crate::model::StreamEvent>,
+    pub total: usize,
+    pub page: usize,
+}
+
+/// 只查本机记录，按规范房间号和已知主播身份隔离。计数和当前页来自同一快照。
+pub(crate) fn stream_history(dir: &Path, room: u64, anchor: Option<u64>, page: usize, limit: usize) -> Result<StreamHistory> {
+    ensure!(room > 0 && anchor != Some(0), "开关播历史查询缺少有效房间或主播身份");
+    let mut db = read_only(dir)?;
+    let tx = db.transaction()?;
+    if !sync::table(&tx, "stream_events")? { return Ok(StreamHistory::default()); }
+    let mut args = vec![Value::Text(room.to_string())];
+    let filter = if let Some(anchor) = anchor {
+        args.push(Value::Text(anchor.to_string()));
+        "room=? AND anchor=?"
+    } else { "room=?" };
+    let total: usize = tx.query_row(&format!("SELECT count(*) FROM stream_events WHERE {filter}"),
+        params_from_iter(&args), |row| row.get(0))?;
+    let limit = limit.clamp(1, 200);
+    let page = page.min(total.saturating_sub(1) / limit);
+    args.extend([Value::Integer(limit as i64), Value::Integer((page * limit) as i64)]);
+    let mut query = tx.prepare(&format!("SELECT seq,anchor,live,observed_at FROM stream_events WHERE {filter}
+        ORDER BY observed_at DESC,seq DESC LIMIT ? OFFSET ?"))?;
+    let mut records = query.query(params_from_iter(&args))?;
+    let mut rows = Vec::with_capacity(limit);
+    while let Some(row) = records.next()? {
+        rows.push(crate::model::StreamEvent {
+            seq: row.get(0)?, anchor: row.get_ref(1)?.as_str()?.parse()?, room,
+            live: row.get(2)?, observed_at: row.get(3)?,
+        });
+    }
+    Ok(StreamHistory { rows, total, page })
+}
+
 /// 只恢复配置中的主播名与对应的规范号。直播状态、标题和连接状态等待本轮确认。
 pub fn saved_hosts(db:&Connection,sources:&[u64])->Result<Vec<crate::model::RoomSnapshot>> {
     const BATCH: usize = 250;
@@ -945,7 +1027,7 @@ pub fn export_history(dir: &Path, query: &Query, time: u64) -> Result<(PathBuf, 
     let path = folder.join(format!("records-{stamp}.csv"));
     let partial = path.with_extension("partial");
     let file = fs::File::create_new(&partial)?;
-    let result = stream_history(&db, query, time, BufWriter::new(file)).and_then(|count| {
+    let result = stream_history_csv(&db, query, time, BufWriter::new(file)).and_then(|count| {
         ensure!(!path.try_exists()?, "导出文件已存在，请重试");
         fs::rename(&partial, &path)?;
         Ok((path, count))
@@ -955,7 +1037,7 @@ pub fn export_history(dir: &Path, query: &Query, time: u64) -> Result<(PathBuf, 
 }
 
 // 忽略分页参数导出全部匹配行，以固定排序逐行写入带 BOM 的 CSV，文本转义复用日志导出规则。
-fn stream_history(db: &Connection, query: &Query, time: u64, mut out: impl Write) -> Result<usize> {
+fn stream_history_csv(db: &Connection, query: &Query, time: u64, mut out: impl Write) -> Result<usize> {
     use crate::log_db::csv_cell;
     let HistoryFilter { sql, args, fts, gram, .. } = HistoryFilter::new(query, timestamp(time))?;
     let membership=if fts {FTS_MATCHES} else if gram {GRAM_MATCHES} else {""};
@@ -1521,7 +1603,7 @@ mod tests {
             let result = reader.page(&dir.0, &q, at)?;
             assert_eq!((result.total, result.rows[0].id), (if keyword == "12345" { 2 } else { 1 }, 1));
             let mut csv = Vec::new();
-            assert_eq!(stream_history(&db, &q, at, &mut csv)?, result.total);
+            assert_eq!(stream_history_csv(&db, &q, at, &mut csv)?, result.total);
         }
         q.search = "星舰礼物".into();
         q.wins = true;

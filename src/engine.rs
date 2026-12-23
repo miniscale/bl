@@ -527,12 +527,13 @@ async fn send_result(results:&mpsc::Sender<Work>,event:Work,stop:&AtomicBool)->R
 fn refresh_rooms(view:&Shared,rooms:&[Room]) {
     let mut v=view.lock().unwrap();
     let unchanged=v.rooms.len()==rooms.len()&&v.rooms.iter().zip(rooms).all(|(old,room)|
-        old.source==room.source&&old.id==room.id&&old.name==room.name&&old.title==room.title&&old.live_time==room.live_time&&old.live==room.checked.then_some(room.live)&&old.connected==room.connected);
+        old.source==room.source&&old.id==room.id&&old.anchor==room.anchor&&old.name==room.name&&old.title==room.title&&old.live_time==room.live_time&&old.live==room.checked.then_some(room.live)&&old.connected==room.connected);
     if unchanged {return;}
     v.rooms.resize_with(rooms.len(),RoomSnapshot::default);
     for (snapshot,room) in v.rooms.iter_mut().zip(rooms) {
         snapshot.source=room.source;
         snapshot.id=room.id;
+        snapshot.anchor=room.anchor;
         if snapshot.name!=room.name {snapshot.name.clone_from(&room.name);}
         if snapshot.title!=room.title {snapshot.title.clone_from(&room.title);}
         if snapshot.live_time!=room.live_time {snapshot.live_time.clone_from(&room.live_time);}
@@ -547,7 +548,7 @@ fn changed_rooms(rooms:&[RoomSnapshot],saved:&HashMap<u64,RoomSnapshot>)->Vec<Ro
     rooms.iter().filter(|r|r.live.is_some() && saved.get(&r.source).is_none_or(|old|
         old.id!=r.id || old.name!=r.name || old.title!=r.title)).cloned().collect()
 }
-async fn run(config:RuntimeConfig,api:Api,ledger:Ledger,stop:Arc<AtomicBool>,view:Shared,manual:mpsc::Receiver<ManualJoin>)->Result<()> {
+async fn run(config:RuntimeConfig,api:Api,mut ledger:Ledger,stop:Arc<AtomicBool>,view:Shared,manual:mpsc::Receiver<ManualJoin>)->Result<()> {
     let nav=api.nav().await?;let uid=num(&nav["mid"]);
     ensure!(uid>0&&nav["isLogin"]==true,"登录失效，请保存有效Cookie");
     api.check_uid(uid)?;
@@ -564,8 +565,11 @@ async fn run(config:RuntimeConfig,api:Api,ledger:Ledger,stop:Arc<AtomicBool>,vie
         let (cfg, client, flag, state) = (config.clone(), api.clone(), stop.clone(), view.clone());
         async move { monitor_rooms(&cfg, &client, uid, &flag, &state, work_tx, result_tx).await }
     };
-    let worker=process_work(&config,&api,uid,ledger,&stop,&worker_done,&view,work_rx,result_rx,manual);
-    supervise_monitor(monitor, worker, &worker_done).await
+    let worker=process_work(&config,&api,uid,&mut ledger,&stop,&worker_done,&view,work_rx,result_rx,manual);
+    let result=supervise_monitor(monitor, worker, &worker_done).await;
+    // 等监控和消费都已退出再收尾，避免最后一次状态转换落在工作线程退出之后。
+    let saved=api.flush_stream_events(|events|ledger.save_stream_events(events)).context("停止前保存开关播观测失败");
+    finish_monitor(result,saved)
 }
 
 // 账本由 block_on 调用线程独占。只读调度交给运行时线程，避免同步写库阻塞房间轮询。
@@ -603,10 +607,11 @@ fn finish_monitor(monitor:Result<()>,worker:Result<()>)->Result<()> {
 }
 /// 一个消费者串行处理账本读写和参与。多个分支同时就绪时，依次优先处理结果、定时工作、
 /// 手动请求和普通发现。选中的分支执行完再接收下一项，结果不会打断正在进行的提交。
-async fn process_work(config:&RuntimeConfig,api:&Api,uid:u64,mut ledger:Ledger,stop:&Arc<AtomicBool>,done:&Arc<AtomicBool>,view:&Shared,mut work:mpsc::Receiver<Work>,mut results:mpsc::Receiver<Work>,mut manual:mpsc::Receiver<ManualJoin>)->Result<()> {
+async fn process_work(config:&RuntimeConfig,api:&Api,uid:u64,ledger:&mut Ledger,stop:&Arc<AtomicBool>,done:&Arc<AtomicBool>,view:&Shared,mut work:mpsc::Receiver<Work>,mut results:mpsc::Receiver<Work>,mut manual:mpsc::Receiver<ManualJoin>)->Result<()> {
     let mut last_expiry_scan=None;
     let mut maintenance=now()+3600;
     let mut rooms_due=0;
+    let mut stream_retry=0;
     let mut unfollow_due=0;
     let mut saved_revision=None;
     let mut saved_rooms=HashMap::<u64,RoomSnapshot>::new();
@@ -616,10 +621,16 @@ async fn process_work(config:&RuntimeConfig,api:&Api,uid:u64,mut ledger:Ledger,s
         if work.is_closed()&&results.is_closed()&&work.is_empty()&&results.is_empty(){break;}
         tokio::select! {
             biased;
-            Some(event)=results.recv()=>if let Work::Result{room,kind,value}=event {apply_result(&mut ledger,uid,room,&kind,&value,view,config)?;},
+            Some(event)=results.recv()=>if let Work::Result{room,kind,value}=event {apply_result(ledger,uid,room,&kind,&value,view,config)?;},
             _=tokio::time::sleep_until(next_tick)=>{
                 next_tick=tokio::time::Instant::now()+Duration::from_secs(1);
                 let time=now();if last_expiry_scan!=Some(time) {ledger.expire_results(time)?;last_expiry_scan=Some(time);}
+                if time>=stream_retry {
+                    if let Err(error)=api.flush_stream_events(|events|ledger.save_stream_events(events)) {
+                        log(view,format!("保存开关播观测失败，稍后重试：{error:#}"));
+                        stream_retry=time.saturating_add(30);
+                    }
+                }
                 if time>=maintenance {
                     let current=config.lock().unwrap().config.clone();
                     ledger.maintain(current.history_retention_days,current.db_log_retention_days)?;
@@ -655,17 +666,17 @@ async fn process_work(config:&RuntimeConfig,api:&Api,uid:u64,mut ledger:Ledger,s
                 if !waiting.is_empty() {next_tick=tokio::time::Instant::now()+Duration::from_millis(200);}
                 if let Some(request)=due {
                     let key=request.key;
-                    if let Err(e)=refresh_join(request,false,api,config,uid,&mut ledger,view,stop).await {log_refresh_error(view,false,key,e);}
+                    if let Err(e)=refresh_join(request,false,api,config,uid,ledger,view,stop).await {log_refresh_error(view,false,key,e);}
                 } else if time>=unfollow_due && api.cooldown_seconds()==0 && work.is_empty() && manual.is_empty() {
                     unfollow_due=time+5;
-                    auto_unfollow::process_one(api,config,uid,&ledger,view,time).await?;
+                    auto_unfollow::process_one(api,config,uid,ledger,view,time).await?;
                 }
             },
             Some(request)=manual.recv()=>{
                 // 同一场次的手动请求取代内存中的等待计划，随后仍须检查账本防重状态。
                 let key=request.key;
                 waiting.cancel(key);
-                if let Err(e)=refresh_join(request,true,api,config,uid,&mut ledger,view,stop).await {log_refresh_error(view,true,key,e);}
+                if let Err(e)=refresh_join(request,true,api,config,uid,ledger,view,stop).await {log_refresh_error(view,true,key,e);}
             },
             Some(event)=work.recv()=>match event {
                 Work::Lottery{room,kind,value}=>{
@@ -704,7 +715,7 @@ async fn process_work(config:&RuntimeConfig,api:&Api,uid:u64,mut ledger:Ledger,s
     let mut drained=0;
     while started.elapsed()<Duration::from_secs(2) {
         let Ok(Work::Result{room,kind,value})=results.try_recv() else {break;};
-        apply_result(&mut ledger,uid,room,&kind,&value,view,config)
+        apply_result(ledger,uid,room,&kind,&value,view,config)
             .with_context(||format!("收尾处理失败，待补查 {} 条开奖结果",results.len()+1))?;
         drained+=1;
     }
@@ -1970,7 +1981,7 @@ mod live_time_tests;
         let value=json!({"by_room_ids":{"41682":{"room_id":41682,"short_id":631,"uid":1950658,"uname":"主播  A","title":"直播标题 · B","live_status":"1"}}});
         for room in &mut rooms {let info=batch_room_info(&value,room).unwrap();apply_room_info(room,info,&config.lock().unwrap(),100);room.connected=true;}
         refresh_rooms(&view,&rooms);
-        let expected=vec![RoomSnapshot{source:631,id:41682,name:"主播  A".into(),title:"直播标题 · B".into(),live_time:None,live:Some(1),connected:true},RoomSnapshot{source:41682,id:41682,name:"主播  A".into(),title:"直播标题 · B".into(),live_time:None,live:Some(1),connected:true}];
+        let expected=vec![RoomSnapshot{source:631,id:41682,anchor:1950658,name:"主播  A".into(),title:"直播标题 · B".into(),live_time:None,live:Some(1),connected:true},RoomSnapshot{source:41682,id:41682,anchor:1950658,name:"主播  A".into(),title:"直播标题 · B".into(),live_time:None,live:Some(1),connected:true}];
         assert_eq!(view.lock().unwrap().rooms,expected);let revision=view.lock().unwrap().revision;refresh_rooms(&view,&rooms);assert_eq!(view.lock().unwrap().revision,revision);
         apply_room_info(&mut rooms[0],room_info(&json!({"room_id":41682,"uid":1950658,"live_status":1})).unwrap(),&config.lock().unwrap(),101);
         assert_eq!(rooms[0].title,"直播标题 · B","room_init without metadata must not erase the batch title");

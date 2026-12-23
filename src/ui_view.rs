@@ -7,7 +7,7 @@ use gpui_kit::{
     assets::IconName,
     component::checkbox::Checkbox,
     component::menu::{DropdownMenu, PopupMenuItem},
-    component::{tooltip::Tooltip, WindowExt as _},
+    component::tooltip::Tooltip,
 };
 
 use crate::ui_layout::{self, Palette};
@@ -189,13 +189,26 @@ fn detail_action(label: impl Into<SharedString>, button: Button) -> Div {
     result
 }
 
+/// Prefer the latest published room snapshot over the row that was rendered before a page change.
+/// A confirmed anchor is the stable identity; unverified rows are matched by their configured source.
+fn current_room_snapshot(seed: &crate::model::RoomSnapshot, rooms: &[crate::model::RoomSnapshot], configured: &[u64]) -> Option<crate::model::RoomSnapshot> {
+    if seed.anchor > 0 {
+        rooms.iter().filter(|room| configured.contains(&room.source) && room.anchor == seed.anchor)
+            .min_by_key(|room| (room.source != seed.source, room.id != seed.id)).cloned()
+    } else {
+        rooms.iter().find(|room| configured.contains(&room.source) && room.source == seed.source).cloned()
+    }
+}
+
 fn open_room_detail(snapshot: crate::model::RoomSnapshot, label: Option<crate::ui_layout::RoomLabel>,
     notice: bool, connection: Connection, owner: Option<WeakEntity<LotteryApp>>,
     stream_times: Option<crate::model::StreamTimes>, medal: Option<(u64, u64, u64)>,
     lease: Option<data_reads::Lease>, window: &mut Window, cx: &mut Context<LotteryApp>) {
     let duration = room_live_duration(snapshot.live, snapshot.live_time.as_deref(), crate::model::now());
     let scroll = ScrollHandle::new();
-    let history = room_history::load_room_history(snapshot.id, lease, window, cx);
+    let stream_scroll = ScrollHandle::new();
+    let history = room_history::load_room_history(snapshot.id,
+        medal.map(|(_, anchor, _)| anchor).or((snapshot.anchor > 0).then_some(snapshot.anchor)), lease, window, cx);
     #[cfg(test)]
     if room_detail_tests::ACTIVE.get() {
         room_detail_tests::SCROLL.set(Some(scroll.clone()));
@@ -203,7 +216,8 @@ fn open_room_detail(snapshot: crate::model::RoomSnapshot, label: Option<crate::u
     window.open_dialog(cx, move |dialog, window, cx| {
         let p = Palette::new(cx);
         let notice = owner.as_ref().and_then(|owner| owner.upgrade())
-            .map_or(notice, |app| app.read(cx).config.live_notice_rooms.contains(&snapshot.source));
+            .map(|app| app.read(cx).config.live_notice_rooms.contains(&snapshot.source))
+            .unwrap_or(notice);
         let live = match snapshot.live {
             Some(1) => "直播中",
             Some(2) => "轮播中",
@@ -213,9 +227,10 @@ fn open_room_detail(snapshot: crate::model::RoomSnapshot, label: Option<crate::u
         let title = if snapshot.title.is_empty() { "—" } else { &snapshot.title };
         let note = label.as_ref().map(|entry| entry.note.as_str()).filter(|value| !value.is_empty()).unwrap_or("—");
         let group = label.as_ref().map(|entry| entry.group.as_str()).filter(|value| !value.is_empty()).unwrap_or("—");
-        let dialog = dialog.title("直播间详情")
-            .width((window.viewport_size().width * 0.9).min(px(560.)))
-            .child(dialog_scroll_area("room-detail-scroll", &scroll, window.viewport_size().height * 0.58,
+        let font = cx.theme().font_size;
+        let width = (font * 62.).min(window.viewport_size().width * 0.92);
+        let height = (window.viewport_size().height * 0.65).min(font * 26.);
+        let left = dialog_scroll_area("room-detail-scroll", &scroll, height,
                 col().gap_1().p_3().child(
                     div().mb_2().text_base().font_weight(FontWeight::SEMIBOLD).child(text(snapshot.name.clone()))
                 )
@@ -229,11 +244,19 @@ fn open_room_detail(snapshot: crate::model::RoomSnapshot, label: Option<crate::u
                 .child(room_detail_line("分组", group, p))
                 .child(room_detail_line("备注", note, p))
                 .child(room_detail_line("开播提醒", if notice { "已开启" } else { "未开启" }, p))
-                .child(room_detail_line("最近开播", stream_times.map_or_else(|| "未知".to_owned(), |times| match crate::model::local_timestamp(times.last_live).as_str() { "" => "未知".to_owned(), value => value.to_owned() }), p))
-                 .child(room_detail_line("最近下播", stream_times.map_or_else(|| "未知".to_owned(), |times| match crate::model::local_timestamp(times.last_offline).as_str() { "" => "未知".to_owned(), value => value.to_owned() }), p))
-                 .child(room_detail_line("观测说明", "最近开播/下播仅为本机观测，不代表完整历史或服务器精确时间", p))
-                 .child(room_history::panel(&history, owner.clone(), snapshot.id, cx))
-             ));
+                .child(room_history::summary_panel(&history, owner.clone(), snapshot.id, cx)));
+        let content = row().items_stretch().w_full().h(height).gap_3()
+            .child(left.w_0().min_w_0().flex_1())
+            .child(room_history::panel(&history, owner.clone(), snapshot.id,
+                medal.map(|(_, anchor, _)| anchor).or((snapshot.anchor > 0).then_some(snapshot.anchor)),
+                stream_times, &stream_scroll, cx).w(width * 0.42).flex_none());
+        #[cfg(test)]
+        let content = content.on_children_prepainted(|items, _, _| {
+            if room_detail_tests::ACTIVE.get() {
+                room_detail_tests::DETAIL_COLUMNS.with_borrow_mut(|columns| *columns = items);
+            }
+        });
+        let dialog = dialog.title("直播间详情").width(width).child(content);
             let mut actions = row().mt_2().justify_end().gap_2();
             if let Some(owner) = owner.clone() {
                 let app = owner.upgrade();
@@ -263,6 +286,35 @@ fn open_room_detail(snapshot: crate::model::RoomSnapshot, label: Option<crate::u
             let dialog = dialog.entrance(gpui_kit::component::dialog::DialogEntrance::None);
             dialog.child(actions)
     });
+}
+
+impl LotteryApp {
+    /// Resolve shared room, account and preferences while the event already owns this app entity.
+    /// The dialog renderer receives only the resolved values; it never re-borrows the owner here.
+    fn show_room_detail(&self, seed: crate::model::RoomSnapshot,
+        label: Option<crate::ui_layout::RoomLabel>, connection: Connection,
+        medal: Option<(u64, u64, u64)>, lease: Option<data_reads::Lease>,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let snapshot = {
+            let shared = self.shared.lock().unwrap_or_else(|error| error.into_inner());
+            current_room_snapshot(&seed, &shared.rooms, &self.config.rooms).unwrap_or(seed)
+        };
+        let label = self.ui_preferences.room_labels.get(&snapshot.source).cloned().or(label);
+        let notice = self.config.live_notice_rooms.contains(&snapshot.source);
+        let connection = room_filter::RoomFilter::default()
+            .rows(std::slice::from_ref(&snapshot), self.runner.is_some() || self.preview, "")
+            .first().map_or(connection, |row| row.connection);
+        let stream_times = medal.and_then(|(uid, anchor, room)| {
+            self.medal_panel.read(cx).room_detail_medal(uid, anchor, room).map(|medal| medal.stream_times)
+        }).or_else(|| {
+            let api = self.account_client.api().ok()?;
+            if api.expired() || snapshot.anchor == 0 { return None; }
+            self.medal_panel.read(cx).room_detail_medal(api.local_medal_uid()?, snapshot.anchor, snapshot.id)
+                .map(|medal| medal.stream_times)
+        });
+        open_room_detail(snapshot, label, notice, connection, Some(cx.entity().downgrade()),
+            stream_times, medal, lease, window, cx);
+    }
 }
 
 /// 直播间表格列宽，单位 rem（随字号缩放）。
@@ -648,27 +700,39 @@ impl LotteryApp {
             let recent = api.recent_room(anchor, room);
             anyhow::ensure!(!recent.is_some_and(|read| read.anchor != anchor),
                 "直播间主播身份已变化，请刷新勋章墙后重试");
-            let canonical = recent.map_or(room, |read| read.room);
-            // 快照不含主播 UID，只有近期已核实的主播/规范房间映射才允许复用。
             let medal = self.medal_panel.read(cx).room_detail_medal(uid, anchor, room)
                 .ok_or_else(|| anyhow::anyhow!("勋章主播或房间已变化，请刷新勋章墙后重试"))?;
-            let mut snapshot = recent.and_then(|_| self.rooms.iter().find(|s| s.id == canonical).cloned())
-                .unwrap_or_else(|| crate::model::RoomSnapshot {
-                    source: room, id: canonical, name: medal.name.clone(),
-                    ..Default::default()
-                });
+            // The shared monitor view retains its confirmed anchor after the dashboard's local
+            // render cache has been released, so TTL expiry does not hide known room data.
+            let snapshots = self.shared.lock().unwrap_or_else(|error| error.into_inner()).rooms.iter()
+                .filter(|snapshot| self.config.rooms.contains(&snapshot.source)).cloned().collect::<Vec<_>>();
+            if let Some(snapshot) = snapshots.iter().find(|snapshot| snapshot.id == room || snapshot.source == room) {
+                anyhow::ensure!(snapshot.anchor == 0 || snapshot.anchor == anchor,
+                    "直播间主播身份已变化，请刷新勋章墙后重试");
+            }
+            let current = snapshots.iter().find(|snapshot| snapshot.anchor == anchor).cloned();
+            let canonical = current.as_ref().map(|snapshot| snapshot.id)
+                .filter(|&room| room > 0)
+                .or_else(|| recent.map(|read| read.room))
+                .unwrap_or_else(|| medal.link_room());
+            let seed = crate::model::RoomSnapshot {
+                source: room, id: canonical, anchor, name: medal.name.clone(),
+                title: medal.room_title.clone(), live: medal.live, ..Default::default()
+            };
+            let mut snapshot = current_room_snapshot(&seed, &snapshots, &self.config.rooms).unwrap_or(seed);
+            if snapshot.id == 0 { snapshot.id = canonical; }
+            if snapshot.anchor == 0 { snapshot.anchor = anchor; }
             if snapshot.name.is_empty() { snapshot.name = medal.name; }
-            Ok((snapshot, medal.stream_times))
+            Ok(snapshot)
         })();
         match result {
-            Ok((snapshot, stream_times)) => {
+            Ok(snapshot) => {
                 let source = snapshot.source;
                 let connection = room_filter::RoomFilter::default()
                     .rows(std::slice::from_ref(&snapshot), self.runner.is_some(), "")
                     .first().map_or(Connection::Pending, |row| row.connection);
-                open_room_detail(snapshot, self.ui_preferences.room_labels.get(&source).cloned(),
-                    self.config.live_notice_rooms.contains(&source), connection, Some(cx.entity().downgrade()),
-                    Some(stream_times), Some((uid, anchor, room)), self.begin_data_read(cx, self.ui_suspended), window, cx);
+                self.show_room_detail(snapshot, self.ui_preferences.room_labels.get(&source).cloned(),
+                    connection, Some((uid, anchor, room)), self.begin_data_read(cx, self.ui_suspended), window, cx);
             }
             Err(error) => self.report(Err(error), "", cx),
         }
@@ -1251,7 +1315,6 @@ impl LotteryApp {
                 .room_labels
                 .get(&room)
                 .cloned();
-            let detail_notice = self.config.live_notice_rooms.contains(&room);
             let detail_connection = entry.connection;
             let tooltip_name = name.to_owned();
             let ops = row()
@@ -1345,7 +1408,8 @@ impl LotteryApp {
                         move |ui, _, window, cx| {
                             // The info cell is explicitly an activation target. Don't let a
                             // selectable label's transient cursor/selection state swallow clicks.
-                            open_room_detail(snapshot.clone(), label.clone(), detail_notice, detail_connection, Some(cx.entity().downgrade()), None, None, ui.begin_data_read(cx, ui.ui_suspended), window, cx);
+                            ui.show_room_detail(snapshot.clone(), label.clone(), detail_connection, None,
+                                ui.begin_data_read(cx, ui.ui_suspended), window, cx);
                         }
                     }))
                     .on_key_down(cx.listener({
@@ -1363,7 +1427,8 @@ impl LotteryApp {
                             cx.stop_propagation();
                             window.prevent_default();
                             if !event.is_held {
-                                open_room_detail(snapshot.clone(), label.clone(), detail_notice, detail_connection, Some(cx.entity().downgrade()), None, None, ui.begin_data_read(cx, ui.ui_suspended), window, cx);
+                                ui.show_room_detail(snapshot.clone(), label.clone(), detail_connection, None,
+                                    ui.begin_data_read(cx, ui.ui_suspended), window, cx);
                             }
                         }
                     }}))
@@ -1375,7 +1440,8 @@ impl LotteryApp {
                                 let label = detail_label.clone();
                                 move |ui, _, window, cx| {
                                     cx.stop_propagation();
-                                    open_room_detail(snapshot.clone(), label.clone(), detail_notice, detail_connection, Some(cx.entity().downgrade()), None, None, ui.begin_data_read(cx, ui.ui_suspended), window, cx);
+                                    ui.show_room_detail(snapshot.clone(), label.clone(), detail_connection, None,
+                                        ui.begin_data_read(cx, ui.ui_suspended), window, cx);
                                 }
                             }))))
                     .child(room_title_text(title.to_owned(), p).id(("room-title", room)).on_click(cx.listener({
@@ -1383,7 +1449,8 @@ impl LotteryApp {
                         let label = detail_label.clone();
                         move |ui, _, window, cx| {
                             cx.stop_propagation();
-                            open_room_detail(snapshot.clone(), label.clone(), detail_notice, detail_connection, Some(cx.entity().downgrade()), None, None, ui.begin_data_read(cx, ui.ui_suspended), window, cx);
+                            ui.show_room_detail(snapshot.clone(), label.clone(), detail_connection, None,
+                                ui.begin_data_read(cx, ui.ui_suspended), window, cx);
                         }
                     })))
                 )

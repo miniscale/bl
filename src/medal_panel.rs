@@ -87,9 +87,6 @@ impl EventEmitter<MedalFilters> for MedalPanel {}
 /// 请求父窗口打开主播详情；房间号只取当前勋章墙项的规范值，未知时为 0。
 pub struct OpenRoomDetail { pub uid: u64, pub anchor: u64, pub room: u64 }
 impl EventEmitter<OpenRoomDetail> for MedalPanel {}
-/// 勋章页按用户明确操作请求把已确认房间加入工作台，不自动扩张监控范围。
-pub struct AddRoomToMonitor { pub uid: u64, pub anchor: u64, pub room: u64 }
-impl EventEmitter<AddRoomToMonitor> for MedalPanel {}
 
 #[cfg(test)]
 thread_local! {
@@ -1476,22 +1473,6 @@ impl MedalPanel {
         )
     }
 
-    fn add_room_to_monitor(&self, medal: &Medal, cx: &mut Context<Self>) -> Option<Button> {
-        let room = medal.link_room();
-        if self.preview || medal.anchor == 0 || room == 0 { return None; }
-        let uid = self.view.uid;
-        let anchor = medal.anchor;
-        Some(
-            Button::new(("medal-add-to-monitor", anchor))
-                .small()
-                .ghost()
-                .label("加入直播列表")
-                .accessibility_label(format!("将 {} 的直播间 {room} 加入直播列表", crate::model::host_name(&medal.name)))
-                .tooltip("按需加入工作台监控列表；不会自动开启开播提醒。加入后可在工作台筛选该房间并单独开启提醒。")
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(AddRoomToMonitor { uid, anchor, room })))
-        )
-    }
-
     /// 不把未查、跨日或接口没有返回的任务画成零进度。
     fn medal_tasks(&self, medal: &Medal, day: u64, c: Colors) -> Option<Div> {
         // detail_verified 只控制任务能否复用，不清掉同日进度条；写后待确认时仍显示最后一次服务端数值。
@@ -1561,7 +1542,6 @@ impl MedalPanel {
             .when(!selected && self.selection.highlights.is_empty(), |d| d.hover(move |s| s.bg(c.soft)))
             .child(self.medal_identity(medal, c, cx))
             .child(self.medal_status(medal, c, cx))
-            .when_some(self.add_room_to_monitor(medal, cx), |card, action| card.child(action))
             .child(self.medal_progress(medal, day, c, cx))
             .when_some(self.show_task_details.then(|| self.medal_tasks(medal, day, c)).flatten(), |card, tasks| {
                 card.child(tasks.id(("medal-tasks", medal.anchor))
@@ -1652,7 +1632,6 @@ impl MedalPanel {
             .border_color(if selected { c.accent } else { c.line })
             .when(!selected && self.selection.highlights.is_empty(), |d| d.hover(move |s| s.bg(c.soft)))
             .child(content)
-            .when_some(self.add_room_to_monitor(medal, cx), |row, action| row.child(action))
             .when(self.show_task_details && !medal.note.is_empty(), |row| {
                 let color = if medal.note.contains("失败") {
                     c.danger

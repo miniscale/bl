@@ -114,6 +114,8 @@ pub struct Medal {
     // 只供跳转和搜索。任务始终使用本轮在线核实的 room，不能用历史号码补齐。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) cached_room: Option<u64>,
+    // 墙中的 link 可能是短号，不能当作开关播历史的规范房间号。
+    #[serde(skip)] pub(crate) link_only_room: bool,
     pub avatar_url: String, pub wearing: bool,
     #[serde(skip)] pub room_title: String,
     // 只有本次运行的在线读数可以参与复用，不能用本地快照或最近一次重绘的时间冒充。
@@ -282,11 +284,12 @@ pub fn parse_wall(data: &Value, day: u64) -> Result<Vec<Medal>> {
         // 同一主播多次出现只采首项，不把重复条目的房间号、任务或昵称拼成一个新身份。
         if !seen.insert(anchor) { continue; }
         let link = text(&item["link"]);
-        let room = optional_num(&item["room_id"]).filter(|n| *n > 0)
+        let canonical = optional_num(&item["room_id"]).filter(|n| *n > 0);
+        let room = canonical
             .or_else(|| link.strip_prefix("//live.bilibili.com/")
                 .map_or_else(|| room_id(link), |tail| room_id(&format!("https://live.bilibili.com/{tail}"))))
             .unwrap_or(0);
-        result.push(Medal { anchor, room,
+        result.push(Medal { anchor, room, link_only_room: canonical.is_none() && room != 0,
             wearing: flag(&info["wearing_status"]),
             room_title: ["room_title", "live_title", "title"].into_iter()
                 .map(|key| text(&item[key]).trim()).find(|title| !title.is_empty())
@@ -854,6 +857,14 @@ struct Worker {
 }
 impl Worker {
     fn log(&self, message: impl AsRef<str>) { self.logs.lock().unwrap().log(format!("勋章墙 · {}", message.as_ref())); }
+    // 即使没有启动监控，整墙或单房实查也应及时落盘，不依赖下次保存勾选偏好。
+    fn save_stream_events(&self) {
+        let result = self.api.flush_stream_events(|events| {
+            let mut db = crate::database::open(&self.cache_dir)?;
+            crate::database::save_stream_events(&mut db, events)
+        });
+        if let Err(error) = result { self.log(format!("保存开关播观测失败，保留待重试：{error:#}")); }
+    }
     fn progress_log(&self, message: impl AsRef<str>) {
         self.logs.lock().unwrap().event_with(crate::logging::LogEvent::Medal, |_| format!("勋章墙 · {}", message.as_ref()));
     }
@@ -914,6 +925,9 @@ impl Worker {
         let profile = room_profile(&self.api, anchor).await?;
         let at = Instant::now();
         let room = profile.room;
+        let observed = now();
+        self.api.observe_stream(room, anchor, profile.live, at, observed);
+        self.save_stream_events();
         let live = profile.live.context("直播状态未知，跳过操作")?;
         ensure!(room > 0, "无法获取房间号");
         self.update(anchor, |medal| {
@@ -921,8 +935,9 @@ impl Worker {
                 medal.room_title = profile.title;
             }
             if medal.room != room { medal.detail_verified = false; }
-            medal.observe_live(room, Some(live), at, now());
+            medal.observe_live(room, Some(live), at, observed);
             medal.room = room;
+            medal.link_only_room = false;
         });
         Ok((room, live, at))
     }
@@ -984,6 +999,10 @@ impl Worker {
         let received_at = Instant::now();
         self.ready().await?;
         let mut medals = parse_wall(&data, self.day)?;
+        for medal in medals.iter().filter(|row| row.room > 0 && !row.link_only_room) {
+            self.api.observe_stream(medal.room, medal.anchor, medal.live, received_at, received);
+        }
+        self.save_stream_events();
         let times = crate::database::stream_times(&self.cache_dir, &medals.iter().map(|row|row.anchor).collect::<Vec<_>>())?;
         for medal in &mut medals {
             if let Some(times) = times.get(&medal.anchor) { medal.stream_times.merge(*times); }
@@ -1048,6 +1067,7 @@ impl Worker {
         self.state.lock().unwrap().batch_timer.start_if_idle(Instant::now());
         let refresh = action.is_refresh();
         let result = self.run_batch(action, expected_uid, selected).await;
+        self.save_stream_events();
         // 正常、停止和任意 ? 提前返回共用收尾，结束后不再随 UI tick 增长。
         let mut state = self.state.lock().unwrap();
         state.batch_timer.finish(Instant::now());

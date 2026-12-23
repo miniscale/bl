@@ -2,7 +2,7 @@
 //!
 //! 监控和勋章各有请求队列、间隔和签名缓存。同一账号客户端共享冷却状态和短期只读结果。
 //! 停止信号可以取消查询。已进入发送阶段的写请求继续等待响应或报错，不自动重试。
-use crate::{logging::{LogEvent, RequestKind, RequestLookup}, model::{now, Shared}};
+use crate::{logging::{LogEvent, RequestKind, RequestLookup}, model::{now, Shared, StreamEvent, StreamTimes}};
 use anyhow::{bail, ensure, Context, Result};
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -174,6 +174,45 @@ pub(crate) struct RoomRead {
     pub at: Instant,
 }
 
+/// 工作台与勋章墙共用一条观测序列，短号别名、重复轮询和墙复用监控结果不会重复入账。
+/// 只在本次账号上下文保留基线，绝不用历史时间、缓存状态或平台 live_time 补出转换。
+/// 与任务复用缓存分开，勋章墙的读数不能反向授权工作台或其他任务。
+#[derive(Default)]
+struct StreamJournal {
+    state: StdMutex<StreamState>,
+    writer: StdMutex<()>,
+}
+#[derive(Default)]
+struct StreamState {
+    by_room: HashMap<u64, (u64, Option<u64>, Instant)>,
+    by_anchor: HashMap<u64, (u64, Instant)>,
+    pending: Vec<StreamEvent>,
+}
+impl StreamState {
+    fn observe(&mut self, room: u64, anchor: u64, live: Option<u64>, at: Instant, observed_at: u64) {
+        if anchor == 0 || room == 0 { return; }
+        let previous = self.by_room.get(&room).copied();
+        let old_room = self.by_anchor.get(&anchor).copied();
+        if previous.is_some_and(|(_, _, last)| last >= at)
+            || old_room.is_some_and(|(_, last)| last >= at) { return; }
+        if (self.by_room.len() >= 10000 && previous.is_none()) || (self.by_anchor.len() >= 10000 && old_room.is_none()) {
+            self.by_room.clear();
+            self.by_anchor.clear();
+        }
+        // 两侧各保留最近读数用于拒绝迟到响应。仅上一条观测在两侧仍互相匹配时才形成转换，
+        // 任一侧换过身份后即使换回原房间，也必须重新建立基线。
+        self.by_room.insert(room, (anchor, live, at));
+        self.by_anchor.insert(anchor, (room, at));
+        if let Some((old, status, last)) = previous {
+            if old == anchor && old_room == Some((room, last)) && observed_at > 0 {
+                if let Some(live) = StreamTimes::transition(status, live) {
+                    self.pending.push(StreamEvent { seq: 0, room, anchor, live, observed_at });
+                }
+            }
+        }
+    }
+}
+
 pub(crate) const READ_TTL: Duration = Duration::from_secs(60);
 /// 普通克隆沿用连接池和停止标志。跨运行时启动任务时用 `with_stop` 重新建立这两项。
 #[derive(Clone)]
@@ -190,6 +229,7 @@ pub struct Api {
     login_check_requested: Arc<AtomicBool>,
     login_unverified: Arc<AtomicBool>,
     recent: Arc<std::sync::Mutex<RecentReads>>,
+    streams: Arc<StreamJournal>,
     nav_turn: Arc<Mutex<()>>,
     gate: Arc<Mutex<RequestGate>>,
     // for_medals 将当前队列和间隔切到这两个共享对象，下一批勋章任务仍须遵守上批留下的间隔。
@@ -238,7 +278,7 @@ impl Api {
             buvid3_saver: Arc::new(|_| Ok(())), expired: Default::default(), gate: Arc::new(Mutex::new(RequestGate { next: tokio::time::Instant::now(), last: None })),
             medal_gate: Arc::new(Mutex::new(RequestGate { next: tokio::time::Instant::now(), last: None })),
             medal_gap: Arc::new(AtomicU64::new(crate::model::DEFAULT_MEDAL_REQUEST_GAP_MS)),
-            poll_turn: Default::default(), recent: Default::default(), nav_turn: Default::default(),
+            poll_turn: Default::default(), recent: Default::default(), streams: Default::default(), nav_turn: Default::default(),
             login_check_requested: Default::default(), login_unverified: Default::default(),
             request_gap_ms: Arc::new(AtomicU64::new(crate::model::MIN_REQUEST_GAP_MS)), key: Arc::new(Mutex::new(None)), cooldown: Arc::new(AtomicU64::new(0)), stop, paused: None, deadline: None, write_guard: None, write_started: None,
             medal_like_gap_ms: crate::model::DEFAULT_LIKE_GAP_MS,
@@ -668,6 +708,24 @@ impl Api {
         if let Some(old) = reads.anchors.insert(anchor, room) { reads.rooms.remove(&old); }
         reads.rooms.insert(room, RoomRead { room, anchor, live, at });
         reads.room_revision = reads.room_revision.wrapping_add(1);
+        self.observe_stream(room, anchor, Some(live), at, now().saturating_sub(at.elapsed().as_secs()));
+    }
+
+    pub(crate) fn observe_stream(&self, room: u64, anchor: u64, live: Option<u64>, at: Instant, observed_at: u64) {
+        if !self.expired() {
+            self.streams.state.lock().unwrap().observe(room, anchor, live, at, observed_at);
+        }
+    }
+
+    /// 两个工作线程串行提交。写库期间仍可接收新观测；仅成功后移除对应前缀，失败保留重试。
+    pub(crate) fn flush_stream_events(&self, save: impl FnOnce(&[StreamEvent]) -> Result<()>) -> Result<()> {
+        let _writer = self.streams.writer.lock().unwrap();
+        let events = self.streams.state.lock().unwrap().pending.clone();
+        if !events.is_empty() {
+            save(&events)?;
+            self.streams.state.lock().unwrap().pending.drain(..events.len());
+        }
+        Ok(())
     }
 
     pub(crate) fn room_revision(&self) -> u64 {

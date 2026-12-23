@@ -60,6 +60,29 @@ const ROOM:&str="/room/v1/Room/getRoomInfoOld";
 const DETAIL:&str="/xlive/app-ucenter/v1/fansMedal/GetActivatedMedalInfo";
 
 #[tokio::test]
+async fn stream_history_medal_wall_and_single_room_persist_without_monitor() -> Result<()> {
+    let cache = TestCache::new();
+    let wall = |live| (WALL, json!({"code":0,"data":{"list":[
+        {"target_id":9,"room_id":8,"live_status":live},
+        {"target_id":11,"link":"//live.bilibili.com/15","live_status":live}
+    ]}}));
+    let (endpoint, server) = server(vec![wall(0), wall(1), wall(1),
+        (ROOM, json!({"code":0,"data":{"roomid":8,"liveStatus":2}}))]);
+    let mut worker = worker(endpoint);
+    worker.cache_dir = cache.0.clone();
+    for _ in 0..3 { worker.refresh(7).await?; }
+    worker.room(9).await?;
+    assert_eq!(server.join().unwrap().len(), 4);
+    let page = crate::database::stream_history(&cache.0, 8, Some(9), 0, 10)?;
+    assert_eq!(page.rows.iter().map(|event| event.live).collect::<Vec<_>>(), [false, true]);
+    assert_eq!(crate::database::stream_history(&cache.0, 15, None, 0, 10)?.total, 0);
+    let times = crate::database::stream_times(&cache.0, &[9])?[&9];
+    assert_eq!(times.last_live, Some(page.rows[1].observed_at));
+    assert_eq!(times.last_offline, Some(page.rows[0].observed_at));
+    Ok(())
+}
+
+#[tokio::test]
 async fn early_failure_freezes_elapsed_and_next_direct_run_restarts_timer() {
     let (endpoint, server) = server(vec![]);
     let mut worker = worker(endpoint);

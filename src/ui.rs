@@ -20,6 +20,7 @@ use gpui_kit::{
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
         scroll::ScrollbarMode,
         switch::Switch,
+        WindowExt as _,
         ActiveTheme, Colorize as _, Disableable, Icon, Sizable, Theme, ThemeMode, TitleBar,
     },
     prelude::*,
@@ -521,7 +522,6 @@ struct LotteryApp {
     started_at: Option<Instant>,
     timer_label: String,
     pending_live: Vec<Rc<u64>>,
-    pending_medal_room: Option<(u64, u64, u64)>,
     pending_medal_detail: Option<(u64, u64, u64)>,
     resource_slots: u8,
     stopping: bool,
@@ -933,13 +933,6 @@ impl LotteryApp {
         ));
         subscriptions.push(cx.subscribe(
             &medal_panel,
-            |ui, _, event: &crate::medal_panel::AddRoomToMonitor, cx| {
-                ui.pending_medal_room = Some((event.uid, event.anchor, event.room));
-                cx.notify();
-            },
-        ));
-        subscriptions.push(cx.subscribe(
-            &medal_panel,
             |ui, _, event: &crate::medal_panel::OpenRoomDetail, cx| {
                 ui.pending_medal_detail = Some((event.uid, event.anchor, event.room));
                 cx.notify();
@@ -1036,7 +1029,6 @@ impl LotteryApp {
             started_at: None,
             timer_label: String::new(),
             pending_live: Vec::new(),
-            pending_medal_room: None,
             pending_medal_detail: None,
             resource_slots: 0,
             stopping: false,
@@ -1461,10 +1453,34 @@ impl LotteryApp {
             ensure!(!self.json_dirty, "高级 JSON 有未应用修改，请先应用或重置 JSON");
             ensure!(!self.stopping && !self.exiting, "正在停止监控，请稍候");
             let api = self.account_client.api()?;
-            ensure!(api.local_medal_uid() == Some(uid), "当前登录账号与勋章墙不一致，请刷新勋章墙后重试");
-            // 若工作台最近已核实同一主播的规范房间号，优先用它替换墙上可能较旧的链接号。
-            let room = api.recent_room(anchor, room).filter(|read| read.anchor == anchor).map_or(room, |read| read.room);
-            let added = if self.config.rooms.contains(&room) {
+            ensure!(!api.expired() && api.local_medal_uid() == Some(uid), "当前登录账号与勋章墙不一致或已过期，请刷新勋章墙后重试");
+            let medal = self.medal_panel.read(cx).room_detail_medal(uid, anchor, room)
+                .ok_or_else(|| anyhow::anyhow!("勋章主播或房间已变化，请刷新勋章墙后重试"))?;
+            // TTL 内的 API 映射可以发现冲突或规范号；过期时以本轮共享快照及当前勋章墙继续解析。
+            let recent = api.recent_room(anchor, room);
+            if let Some(read) = recent {
+                ensure!(read.anchor == anchor, "直播间主播身份已变化，请刷新勋章墙后重试");
+            }
+            let snapshots = self.shared.lock().unwrap_or_else(|error| error.into_inner()).rooms.iter()
+                .filter(|snapshot| self.config.rooms.contains(&snapshot.source)).cloned().collect::<Vec<_>>();
+            let monitored = snapshots.iter().find(|snapshot| snapshot.anchor == anchor && snapshot.id > 0);
+            if let Some(snapshot) = snapshots.iter().find(|snapshot| snapshot.id == room || snapshot.source == room) {
+                ensure!(snapshot.anchor == 0 || snapshot.anchor == anchor,
+                    "直播间主播身份已变化，请刷新勋章墙后重试");
+            }
+            let room = monitored.map(|snapshot| snapshot.id)
+                .or_else(|| recent.map(|read| read.room))
+                .or_else(|| (medal.link_room() > 0).then_some(medal.link_room()))
+                .unwrap_or(room);
+            if let Some(snapshot) = snapshots.iter().find(|snapshot| snapshot.id == room || snapshot.source == room) {
+                ensure!(snapshot.anchor == 0 || snapshot.anchor == anchor,
+                    "直播间主播身份已变化，请刷新勋章墙后重试");
+            }
+            let existing = snapshots.iter().find(|snapshot| (snapshot.anchor == anchor
+                || snapshot.id == room || snapshot.source == room)
+                && self.config.rooms.contains(&snapshot.source)).map(|snapshot| snapshot.source)
+                .or_else(|| self.config.rooms.contains(&room).then_some(room));
+            let added = if existing.is_some() {
                 false
             } else {
                 let mut next = self.config.clone();
@@ -1477,6 +1493,8 @@ impl LotteryApp {
         })();
         match result {
             Ok((room, added)) => {
+                // 点击来自详情操作；关掉详情再定位工作台，避免成功反馈被模态层遮住。
+                window.close_dialog(cx);
                 // 复用工作台现有筛选定位，不自动开启开播提醒；用户仍可在对应行单独决定。
                 self.ui_preferences.room_group = None;
                 self.ui_preferences.room_filter = Default::default();
@@ -1866,9 +1884,6 @@ impl LotteryApp {
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((uid, anchor, room)) = self.pending_medal_detail.take() {
             self.open_medal_room_detail(uid, anchor, room, window, cx);
-        }
-        if let Some((uid, anchor, room)) = self.pending_medal_room.take() {
-            self.add_medal_room_to_monitor(uid, anchor, room, window, cx);
         }
         if self.inbox.expire(Instant::now()) { cx.notify(); }
         if self.removed_room.is_some_and(|(_, _, at)| at.elapsed() >= Duration::from_secs(30)) {

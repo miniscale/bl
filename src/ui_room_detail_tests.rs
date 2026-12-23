@@ -1,5 +1,5 @@
 //! Room detail duration logic and opt-in real GPUI interaction regression.
-use super::{room_live_duration, room_live_duration_in};
+use super::{current_room_snapshot, room_live_duration, room_live_duration_in};
 use gpui_kit::{Bounds, FocusHandle, Pixels, ScrollHandle};
 use std::cell::RefCell;
 
@@ -8,10 +8,45 @@ thread_local! {
     pub(super) static INFO: RefCell<Vec<(u64, Bounds<Pixels>)>> = const { RefCell::new(Vec::new()) };
     pub(super) static DETAIL_LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     pub(super) static DETAIL_ACTIONS: RefCell<Vec<(String, Bounds<Pixels>)>> = const { RefCell::new(Vec::new()) };
+    pub(super) static DETAIL_COLUMNS: RefCell<Vec<Bounds<Pixels>>> = const { RefCell::new(Vec::new()) };
     pub(super) static INFO_KEY_EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     pub(super) static NOTICE: std::cell::Cell<Option<Bounds<Pixels>>> = const { std::cell::Cell::new(None) };
     pub(super) static CLOSE: std::cell::Cell<Option<Bounds<Pixels>>> = const { std::cell::Cell::new(None) };
     pub(super) static SCROLL: std::cell::Cell<Option<ScrollHandle>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn room_detail_resolves_the_latest_shared_snapshot_by_anchor_after_page_cache_is_stale() {
+    let seed = crate::model::RoomSnapshot {
+        source: 10001,
+        id: 10001,
+        anchor: 77,
+        name: "旧主播名".into(),
+        title: "旧标题".into(),
+        live: Some(0),
+        ..Default::default()
+    };
+    let current = crate::model::RoomSnapshot {
+        source: 10001,
+        id: 20001,
+        anchor: 77,
+        name: "当前主播名".into(),
+        title: "当前标题".into(),
+        live: Some(1),
+        ..Default::default()
+    };
+    let unrelated = crate::model::RoomSnapshot {
+        source: 10001,
+        id: 20001,
+        anchor: 88,
+        name: "其他主播".into(),
+        ..Default::default()
+    };
+    let configured = [10001];
+    let resolved = current_room_snapshot(&seed, &[unrelated.clone(), current.clone()], &configured).unwrap();
+    assert_eq!(resolved, current, "confirmed anchor wins over a stale rendered row and room alias");
+    assert!(current_room_snapshot(&seed, &[], &configured).is_none(), "released render cache does not invent a current snapshot");
+    assert!(current_room_snapshot(&seed, &[unrelated], &[]).is_none(), "removed config entries are excluded from the shared snapshot");
 }
 
 #[test]
@@ -87,7 +122,7 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                     let (mut config, shared, _) = preview::sample();
                     config.rooms = vec![10001]; config.auto_start_monitor = false;
                     config.live_notice_rooms = vec![10001];
-                    shared.lock().unwrap().rooms = vec![crate::model::RoomSnapshot { source: 10001, id: 20001,
+                    shared.lock().unwrap().rooms = vec![crate::model::RoomSnapshot { source: 10001, id: 20001, anchor: 0,
                         name: "离线验证主播".into(), title: "短标题".into(), live_time: Some("2024-01-01 08:00:00".into()),
                         live: Some(1), connected: true }];
                     let mut ui = LotteryApp::new(config, shared, None, true, None, window, cx);
@@ -126,6 +161,9 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                         None => eprintln!("ROOM_DETAIL_A11Y_UNAVAILABLE debug_a11y_tree_json returned None; accessibility-tree validation not executed"),
                     }
                     let lines = DETAIL_LINES.with_borrow(Clone::clone);
+                    let columns = DETAIL_COLUMNS.with_borrow(Clone::clone);
+                    assert_eq!(columns.len(), 2, "room details render a left detail column and a right history column: {columns:?}");
+                    assert!(columns[0].right() < columns[1].left(), "history belongs to the right of room details: {columns:?}");
                     for required in ["房间号=20001", "主播=离线验证主播", "直播状态=直播中", "连接状态=监听中", "服务端开播时间=2024-01-01 08:00:00", "分组=常看分组", "备注=本地备注信息用于展示", "开播提醒=已开启"] {
                         assert!(lines.iter().any(|line| line == required), "detail should paint {required:?}; lines={lines:?}");
                     }
@@ -250,6 +288,7 @@ mod struct_reset {
             super::INFO.with_borrow_mut(Vec::clear);
             super::DETAIL_LINES.with_borrow_mut(Vec::clear);
             super::DETAIL_ACTIONS.with_borrow_mut(Vec::clear);
+            super::DETAIL_COLUMNS.with_borrow_mut(Vec::clear);
             super::INFO_KEY_EVENTS.with_borrow_mut(Vec::clear);
             super::NOTICE.set(None);
             super::CLOSE.set(None);

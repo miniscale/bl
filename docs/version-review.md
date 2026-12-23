@@ -847,3 +847,11 @@
 - 隐藏 GUI 回归证据：修复前 [room-detail-hidden-rerun.log](../target/room-detail-hidden-rerun.log) 与 [room-detail-hidden-content-id-fix.log](../target/room-detail-hidden-content-id-fix.log) 均显示 `Duplicate a11y node id` 触发 panic，测试进程以 `0xc0000409`（`STATUS_STACK_BUFFER_OVERRUN`）退出；修复滚动内容节点 ID 后 [room-detail-a11y-provenance.log](../target/room-detail-a11y-provenance.log) 显示 `1 passed; 0 failed; 0 ignored`，且日志保留 `ROOM_DETAIL_A11Y_UNAVAILABLE debug_a11y_tree_json returned None; accessibility-tree validation not executed` 与 `ROOM_DETAIL_EDITOR_A11Y_UNAVAILABLE editor field validation not executed`，因此无障碍树字段断言和编辑器字段校验未实际执行，不能表述为已通过；本会话未重跑该隐藏 GUI 用例，仅引用并保留上述真实日志。
 - 版本同步：升版前重读工作区版本文件，`Cargo.toml`、`Cargo.lock` 本包段、`CHANGELOG.md` 首项和 README 当前示例均为 `0.9.0`，`Cargo.lock` 相对 HEAD 仅本包版本一行变化，无依赖升级；确认本批可归属后同步为 `0.10.0`，并保留其他会话既有改动（网络日志、脱敏、api/model/settings、勋章墙等）。升版后 `cargo metadata --locked --no-deps --format-version 1` 退出 0 且返回 `0.10.0`（[room-detail-version-meta.log](../target/room-detail-version-meta.log)），再次运行 `cargo check --locked` 退出 0（[room-detail-cargo-check-post-version.log](../target/room-detail-cargo-check-post-version.log)）。
 - 未执行与发布边界：未运行完整测试套件、真实 Windows 界面手验及无障碍树断言；未构建 Release EXE 或安装包，未提交 Git、创建标签或发布。源码升版不代表已发布，正式发布前仍需完成完整测试、界面验收、构建与安装包验证。
+
+## 2026-12-23：共享直播间详情与开下播历史（0.10.0 → 0.11.0）
+
+- 分类：新增本机开下播历史浏览能力，按 MINOR 升版；同时修复勋章墙与工作台详情数据不一致，将勋章卡片和列表的加入操作移入详情。历史使用 SQLite 兼容附表，仅保存确认的状态切换，不从旧版的最近开下播时间推造历史；已有配置和记录不需迁移。
+- 版本同步：升版前确认版本文件无并发改动；`cargo metadata --locked --no-deps --format-version 1` 返回 `0.11.0`，与锁文件、日志首项和 README 一致；锁文件只改本包版本，无依赖升级。
+- 集成检查：`build.cmd --test` 首次因界面接线中的 Rust 类型和借用错误退出 1，第二次因测试缺少 `merge_times` 导入退出 1；两次均未执行测试，保留 [首次日志](../target/room-stream-full-tests.log) 和 [第二次日志](../target/room-stream-final-tests.log)。修复后以隔离的应用数据目录重跑，退出 0，主套件 **801 通过、0 失败、26 忽略**，包含旧库兼容、本地历史去重/分页、工作台和勋章墙分别写入及详情快照解析回归；见 [最终测试日志](../target/room-stream-verified.log)。`git diff --check` 通过。
+- 隐藏窗口回归：单独运行 `cargo test --locked hidden_room_detail_real_click_scroll_escape_and_close -- --ignored --test-threads=1 --nocapture`，退出 0，**1 通过**，验证两列不重叠、工作台详情打开/滚动/关闭、键盘激活、提醒独立操作，以及分组编辑入口；见 [窗口测试日志](../target/room-stream-hidden.log)。未用真实账号手动走完整的勋章墙加入流程；其余忽略用例未在本批运行。
+- 发布边界：本批为源码变更，不制作 Release EXE 或安装包，不提交 Git、不建标签、不发布。
