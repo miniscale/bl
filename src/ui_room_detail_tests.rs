@@ -1,5 +1,5 @@
 //! Room detail duration logic and opt-in real GPUI interaction regression.
-use super::{current_room_snapshot, room_live_duration, room_live_duration_in};
+use super::{current_room_snapshot, medal_room_snapshot, room_live_duration, room_live_duration_in};
 use gpui_kit::{Bounds, FocusHandle, Pixels, ScrollHandle};
 use std::cell::RefCell;
 
@@ -47,6 +47,51 @@ fn room_detail_resolves_the_latest_shared_snapshot_by_anchor_after_page_cache_is
     assert_eq!(resolved, current, "confirmed anchor wins over a stale rendered row and room alias");
     assert!(current_room_snapshot(&seed, &[], &configured).is_none(), "released render cache does not invent a current snapshot");
     assert!(current_room_snapshot(&seed, &[unrelated], &[]).is_none(), "removed config entries are excluded from the shared snapshot");
+}
+
+#[test]
+fn medal_detail_uses_medal_values_when_room_snapshot_is_absent_or_incomplete() {
+    let seed = crate::model::RoomSnapshot {
+        source: 10001,
+        id: 20001,
+        anchor: 77,
+        name: "勋章墙主播".into(),
+        title: "勋章墙标题".into(),
+        live: Some(1),
+        ..Default::default()
+    };
+    let absent = medal_room_snapshot(&seed, &[], &[10001]);
+    assert_eq!(absent, seed, "offline detail is built from the medal seed without live monitor snapshots");
+
+    let incomplete = crate::model::RoomSnapshot {
+        source: 10001,
+        id: 20001,
+        anchor: 77,
+        ..Default::default()
+    };
+    let resolved = medal_room_snapshot(&seed, &[incomplete], &[10001]);
+    assert_eq!(resolved.name, "勋章墙主播");
+    assert_eq!(resolved.title, "勋章墙标题");
+    assert_eq!(resolved.live, Some(1));
+
+    let explicit_offline = crate::model::RoomSnapshot { live: Some(0), ..resolved.clone() };
+    let resolved = medal_room_snapshot(&seed, &[explicit_offline], &[10001]);
+    assert_eq!(resolved.live, Some(0), "a known snapshot state must win over older medal data");
+}
+
+#[test]
+fn medal_detail_does_not_borrow_another_anchors_or_removed_rooms_snapshot() {
+    let seed = crate::model::RoomSnapshot {
+        source: 20001, id: 20001, anchor: 77, name: "未开播勋章主播".into(),
+        live: Some(0), ..Default::default()
+    };
+    let foreign = crate::model::RoomSnapshot {
+        source: 10001, id: 20001, anchor: 88, name: "另一位主播".into(),
+        live: Some(1), connected: true, ..Default::default()
+    };
+    assert_eq!(medal_room_snapshot(&seed, &[foreign], &[10001]), seed);
+    let removed = crate::model::RoomSnapshot { source: 10001, live: Some(1), ..seed.clone() };
+    assert_eq!(medal_room_snapshot(&seed, &[removed], &[]), seed);
 }
 
 #[test]

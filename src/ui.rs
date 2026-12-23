@@ -523,6 +523,8 @@ struct LotteryApp {
     timer_label: String,
     pending_live: Vec<Rc<u64>>,
     pending_medal_detail: Option<(u64, u64, u64)>,
+    pending_medal_room_lookup: Option<(u64, u64, u64)>,
+    medal_detail_generation: u64,
     resource_slots: u8,
     stopping: bool,
     exiting: bool,
@@ -934,6 +936,7 @@ impl LotteryApp {
         subscriptions.push(cx.subscribe(
             &medal_panel,
             |ui, _, event: &crate::medal_panel::OpenRoomDetail, cx| {
+                ui.pending_medal_room_lookup = None;
                 ui.pending_medal_detail = Some((event.uid, event.anchor, event.room));
                 cx.notify();
             },
@@ -1030,6 +1033,8 @@ impl LotteryApp {
             timer_label: String::new(),
             pending_live: Vec::new(),
             pending_medal_detail: None,
+            pending_medal_room_lookup: None,
+            medal_detail_generation: 0,
             resource_slots: 0,
             stopping: false,
             exiting: false,
@@ -1449,7 +1454,7 @@ impl LotteryApp {
     fn add_medal_room_to_monitor(&mut self, uid: u64, anchor: u64, room: u64, window: &mut Window, cx: &mut Context<Self>) {
         let result = (|| -> Result<(u64, bool)> {
             ensure!(!self.preview, "示例预览不修改直播列表");
-            ensure!(uid > 0 && anchor > 0 && room > 0, "勋章主播或直播间信息无效，请刷新勋章墙");
+            ensure!(uid > 0 && anchor > 0, "勋章主播信息无效，请刷新勋章墙");
             ensure!(!self.json_dirty, "高级 JSON 有未应用修改，请先应用或重置 JSON");
             ensure!(!self.stopping && !self.exiting, "正在停止监控，请稍候");
             let api = self.account_client.api()?;
@@ -1472,6 +1477,7 @@ impl LotteryApp {
                 .or_else(|| recent.map(|read| read.room))
                 .or_else(|| (medal.link_room() > 0).then_some(medal.link_room()))
                 .unwrap_or(room);
+            ensure!(room > 0, "勋章墙没有可用的直播间号，暂时无法加入直播列表；请刷新勋章墙后重试");
             if let Some(snapshot) = snapshots.iter().find(|snapshot| snapshot.id == room || snapshot.source == room) {
                 ensure!(snapshot.anchor == 0 || snapshot.anchor == anchor,
                     "直播间主播身份已变化，请刷新勋章墙后重试");
@@ -1748,6 +1754,8 @@ impl LotteryApp {
             self.clear_login_warning();
             self.restore.cancel_auto_start();
             self.account_client.reset(&self.shared, &mut self.account);
+            self.pending_medal_detail = None;
+            self.pending_medal_room_lookup = None;
             self.resume_at = None;
             self.inbox = Default::default();
             self.medal_panel
@@ -2049,11 +2057,14 @@ impl LotteryApp {
                 }).detach();
             } else if matches!(notice.kind, crate::notification::Kind::Win(_) | crate::notification::Kind::RedDiscovery(_)) {
                 let image_url = notice.image_url.clone();
-                if let Some(image_url) = image_url {
+                let use_default = matches!(notice.kind, crate::notification::Kind::RedDiscovery(_)
+                    | crate::notification::Kind::Win(crate::notification::RecordId { red: true, .. }));
+                if image_url.is_some() || use_default {
                     self.resource_slots += 1;
                     let directory = store::dir().join("prize-images");
                     let task = cx.background_executor().spawn(async move {
-                        crate::prize_image::cached_image(&directory, &image_url)
+                        image_url.and_then(|url| crate::prize_image::cached_image(&directory, &url))
+                            .or_else(|| use_default.then(|| crate::prize_image::default_red_image(&directory)).flatten())
                     });
                     cx.spawn(async move |weak, cx| {
                         let image = task.await;

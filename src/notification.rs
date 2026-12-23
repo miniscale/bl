@@ -92,7 +92,8 @@ impl Notice {
     /// 其余提醒照常派发；资源请求失败或超时也不阻塞任何其他通知。
     pub(crate) fn needs_optional_resource(&self) -> bool {
         matches!(self.kind, Kind::Live { .. })
-            || (self.image_url.is_some() && matches!(self.kind, Kind::Win(_) | Kind::RedDiscovery(_)))
+            || matches!(self.kind, Kind::RedDiscovery(_))
+            || matches!(self.kind, Kind::Win(key) if key.red)
     }
 
     /// 分类开关和有效期决定是否保留提醒。系统通知总开关只影响显示渠道。

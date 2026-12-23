@@ -20,6 +20,8 @@ const CACHE_VERSION: &str = "v1";
 const HERO_WIDTH: u32 = 728;
 const HERO_HEIGHT: u32 = 360;
 const TEST_IMAGE_NAME: &str = "test-notification-image.png";
+const DEFAULT_RED_IMAGE_NAME: &str = "default-red-envelope.png";
+const DEFAULT_RED_IMAGE: &[u8] = include_bytes!("default-red-envelope.png");
 static CACHE_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 fn cache_path(directory: &Path, source: &str) -> PathBuf {
@@ -85,6 +87,19 @@ pub fn test_image(directory: &Path) -> Result<PathBuf> {
     fs::create_dir_all(directory).context("创建测试图片目录失败")?;
     crate::store::atomic_write(&target, &bytes)?;
     Ok(target)
+}
+
+/// Persist the bundled red-envelope cover for notifications whose API response
+/// has no usable image (or whose remote image could not be downloaded).
+pub fn default_red_image(directory: &Path) -> Option<PathBuf> {
+    let target = directory.join(DEFAULT_RED_IMAGE_NAME);
+    if valid_png(&target) {
+        return Some(target);
+    }
+    let bytes = normalized_png(DEFAULT_RED_IMAGE).ok()?;
+    fs::create_dir_all(directory).ok()?;
+    crate::store::atomic_write(&target, &bytes).ok()?;
+    Some(target)
 }
 
 // 模拟红包图标：红色圆角方块 + 白色圆形 + 闪电，居中放在透明 16:9 画布上。

@@ -29,6 +29,8 @@ const APP_ID: &str = "BiliLotteryRust.Desktop";
 const SHORTCUT_NAME: &str = "B站直播抽奖助手.lnk";
 const NOTIFICATION_ICON: &[u8] = include_bytes!("../notification-icon.png");
 const TASK_GROUP: &str = "bili-lottery-task";
+// WinRT 字符预算可控，具体横幅布局仍由 Windows 决定；这里只限制状态字段长度。
+const TASK_STATUS_LIMIT: usize = 48;
 
 // 仅初始化成功才构造守卫，托盘线程退出时配对调用 COM 反初始化。
 struct Apartment;
@@ -256,26 +258,68 @@ fn task_progress_values(progress: &crate::notification::TaskProgress) -> [(&'sta
     let (value, value_text) = match progress.total {
         Some(total) if total > 0 => {
             let done = progress.done.min(total);
-            let text = if danmaku { format!("已尝试 {} / 计划 {total} 条", progress.done) } else { format!("{done}/{total} 位主播") };
+            let text = if danmaku { format!("已尝试 {} / 计划 {total} 条", progress.done) } else { format!("{done}/{total}") };
             (format!("{:.4}", done as f64 / total as f64), text)
         }
         Some(0) if danmaku => ("indeterminate".into(), format!("已尝试 {} / 计划 0 条", progress.done)),
-        Some(0) if progress.phase == crate::notification::TaskPhase::Completed => ("1".into(), "0/0 位主播".into()),
+        Some(0) if progress.phase == crate::notification::TaskPhase::Completed => ("1".into(), "0/0".into()),
         _ if danmaku => ("indeterminate".into(), format!("已尝试 {} 条 · 计划总数待确认", progress.done)),
         _ => ("indeterminate".into(), "正在准备".into()),
     };
-    let title = clean_task_text(&progress.title, 120);
+    // Toast 的进度条标题与状态行分开显示；隐藏“快捷/发送任务”等动作词，避免挤占短横幅。
+    let title = if danmaku { "弹幕" } else { "点赞" }.to_owned();
     let status = if progress.status.trim().is_empty() {
         task_phase_default_status(progress.phase).to_owned()
     } else {
-        clean_task_text(&progress.status, 160)
+        compact_task_status(&progress.status, &progress.title)
     };
     [("taskTitle", title), ("taskStatus", status), ("taskValue", value), ("taskValueString", value_text)]
 }
 
-fn clean_task_text(text: &str, limit: usize) -> String {
-    text.chars().filter(|&c| matches!(c, '\t' | '\n' | '\r' | ' '..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..))
-        .take(limit).collect()
+fn compact_task_status(status: &str, title: &str) -> String {
+    let status = clean_task_text(status);
+    let status = status.strip_prefix(title).unwrap_or(&status).trim_start();
+    // 主播数已在进度条右侧显示；移除状态开头重复的 x/y 片段，保留结果或当前主播信息。
+    if let Some((count, remainder)) = status.split_once(" · ") {
+        let count = count.split_whitespace().next().unwrap_or_default();
+        if let Some((done, total)) = count.split_once('/') {
+            if !done.is_empty() && !total.is_empty()
+                && done.chars().all(|c| c.is_ascii_digit())
+                && total.chars().all(|c| c.is_ascii_digit())
+            {
+                return compact_status_text(remainder);
+            }
+        }
+    }
+    compact_status_text(status)
+}
+
+fn clean_task_text(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c })
+        .filter(|&c| matches!(c, ' '..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..))
+        .collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn compact_status_text(status: &str) -> String {
+    let compact = status.replace("处理成功", "成功").replace("未入队", "未入");
+    let compact = compact.replace(" / ", " ");
+    let chars: Vec<char> = compact.chars().collect();
+    if chars.len() <= TASK_STATUS_LIMIT { return compact; }
+    let labels = ["成功 ", "跳过 ", "异常 ", "未入 "];
+    if labels.iter().any(|label| compact.contains(label)) {
+        let mut parts = Vec::new();
+        for label in labels {
+            if let Some(start) = compact.find(label) {
+                let all_digits: String = compact[start + label.len()..].chars().take_while(char::is_ascii_digit).collect();
+                let mut digits: String = all_digits.chars().take(8).collect();
+                if all_digits.chars().count() > 8 { digits.push('…'); }
+                if !digits.is_empty() { parts.push(format!("{} {digits}", label.trim())); }
+            }
+        }
+        let result = parts.join(" ");
+        if !result.is_empty() { return result.chars().take(TASK_STATUS_LIMIT).collect(); }
+    }
+    format!("{}…", chars.into_iter().take(TASK_STATUS_LIMIT - 1).collect::<String>())
 }
 
 fn task_document() -> Result<XmlDocument> {
@@ -289,9 +333,6 @@ fn task_document() -> Result<XmlDocument> {
     visual.AppendChild(&binding)?;
     let text = doc.CreateElement(h!("text"))?;
     text.SetInnerText(&"后台任务进度".into())?;
-    binding.AppendChild(&text)?;
-    let text = doc.CreateElement(h!("text"))?;
-    text.SetInnerText(&"查看当前处理进度".into())?;
     binding.AppendChild(&text)?;
     let bar = doc.CreateElement(h!("progress"))?;
     bar.SetAttribute(h!("title"), h!("{taskTitle}"))?;
@@ -575,8 +616,12 @@ mod tests {
     fn danmaku_progress_uses_attempted_lines_and_never_host_fallback() {
         let mut task = task_progress(3, 2, Some(5));
         task.kind = crate::notification::TaskKind::Danmaku;
+        task.title = "发送任务弹幕".into();
+        task.status = "发送任务弹幕 2/5 位 · 当前：示例主播".into();
         assert_eq!(task_progress_values(&task)[2].1, "0.4000");
         assert_eq!(task_progress_values(&task)[3].1, "已尝试 2 / 计划 5 条");
+        assert_eq!(task_progress_values(&task)[0].1, "弹幕");
+        assert_eq!(task_progress_values(&task)[1].1, "当前：示例主播");
         task.total = None;
         task.phase = crate::notification::TaskPhase::Completed;
         assert_eq!(task_progress_values(&task)[2].1, "indeterminate");
@@ -584,6 +629,47 @@ mod tests {
         task.total = Some(0);
         task.done = 0;
         assert!(task_progress_values(&task)[3].1.contains("计划 0 条"));
+    }
+
+    #[test]
+    fn like_progress_removes_action_and_duplicate_count_from_toast() {
+        let mut task = task_progress(4, 13, Some(13));
+        task.title = "快捷点赞".into();
+        task.status = "快捷点赞 13/13 位 · 处理成功 4 / 跳过 9 / 异常 0 · 未入队 0".into();
+        let values = task_progress_values(&task);
+        assert_eq!(values[0].1, "点赞");
+        assert_eq!(values[1].1, "成功 4 跳过 9 异常 0 · 未入 0");
+        assert_eq!(values[3].1, "13/13");
+    }
+
+    #[test]
+    fn task_status_is_bounded_and_preserves_short_unicode_and_result_summary() {
+        assert_eq!(compact_task_status("批量点赞 已完成", "批量点赞"), "已完成");
+        assert_eq!(compact_task_status("批量点赞 2/5 位 · 当前：示例主播", "批量点赞"), "当前：示例主播");
+        let exact = "甲".repeat(TASK_STATUS_LIMIT);
+        assert_eq!(compact_task_status(&exact, "批量点赞"), exact);
+        let over = format!("{}😀乙", "甲".repeat(TASK_STATUS_LIMIT - 1));
+        let clipped = compact_task_status(&over, "批量点赞");
+        assert_eq!(clipped.chars().count(), TASK_STATUS_LIMIT);
+        assert!(clipped.ends_with('…'));
+        let host = compact_task_status(&format!("当前：{}", "主播名😀".repeat(30)), "批量点赞");
+        assert_eq!(host.chars().count(), TASK_STATUS_LIMIT);
+        assert!(host.starts_with("当前：主播名😀") && host.ends_with('…'));
+        let results = compact_task_status(
+            &format!("批量点赞 99999999999999999999/99999999999999999999 位 · 处理成功 {} / 跳过 {} / 异常 {} · 未入队 {}", "9".repeat(60), "8".repeat(60), "7".repeat(60), "6".repeat(60)),
+            "批量点赞",
+        );
+        assert!(results.chars().count() <= TASK_STATUS_LIMIT);
+        assert!(results.starts_with("成功 "), "结果摘要应保留在前面：{results:?}");
+        assert!(results.contains("跳过 ") && results.contains("异常 ") && results.contains("未入 "));
+    }
+
+    #[test]
+    fn task_status_normalizes_controls_and_empty_status_uses_phase() {
+        assert_eq!(compact_task_status("批量点赞\n当前：主播\u{0000}甲", "批量点赞"), "当前：主播 甲");
+        let mut task = task_progress(9, 0, None);
+        task.status = " \n\t ".into();
+        assert_eq!(task_progress_values(&task)[1].1, "进行中");
     }
 
     #[test]
@@ -599,6 +685,7 @@ mod tests {
         let preparing = task_progress(1, 0, None);
         let xml = task_document()?.GetXml()?.to_string();
         assert!(xml.contains("<progress"));
+        assert!(!xml.contains("查看当前处理进度"));
         assert!(xml.contains("value=\"{taskValue}\"") && xml.contains("status=\"{taskStatus}\""));
         assert!(xml.contains("<audio silent=\"true\"/>"));
         assert_eq!(task_progress_values(&preparing)[2].1, "indeterminate");
@@ -608,7 +695,7 @@ mod tests {
             ..task_progress(2, 0, Some(0))
         };
         assert_eq!(task_progress_values(&zero)[2].1, "1");
-        assert_eq!(task_progress_values(&zero)[3].1, "0/0 位主播");
+        assert_eq!(task_progress_values(&zero)[3].1, "0/0");
         Ok(())
     }
 

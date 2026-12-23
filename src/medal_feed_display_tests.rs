@@ -1,5 +1,5 @@
 //! 今日获取显示的边界与真实隐藏窗口鼠标回归；只使用预览数据，不发网络请求。
-use super::{feed_display, progress_ratio, MedalPanel, FEED_TEST_BOUNDS, FEED_TEST_VALUES};
+use super::{feed_display, progress_ratio, MedalPanel, CHECKBOX_TEST_BOUNDS, DETAIL_TEST_EVENTS, FEED_TEST_BOUNDS, FEED_TEST_VALUES};
 use crate::{
     account::Account,
     medal::{self, Medal},
@@ -7,7 +7,8 @@ use crate::{
     ui_layout::{self, ViewMode},
 };
 use gpui_kit::{
-    App, AppContext, Bounds, Entity, ListOffset, MouseMoveEvent, Pixels, PlatformInput, Point,
+    App, AppContext, Bounds, Entity, ListOffset, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, PlatformInput, Point,
     Window, WindowBounds, WindowOptions, point, px, size,
 };
 use std::{cell::Cell, rc::Rc, time::Duration};
@@ -47,6 +48,25 @@ fn draw(window: &mut Window, cx: &mut App) {
 fn move_pointer(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
     window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }), cx);
     draw(window, cx);
+}
+
+fn click_at(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    for event in [
+        PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
+        PlatformInput::MouseDown(MouseDownEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+        PlatformInput::MouseUp(MouseUpEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+    ] {
+        window.dispatch_event(event, cx);
+        draw(window, cx);
+    }
+}
+
+fn visible_center(bounds: Bounds<Pixels>, viewport: Bounds<Pixels>) -> Option<Point<Pixels>> {
+    let left = bounds.left().max(viewport.left());
+    let right = bounds.right().min(viewport.right());
+    let top = bounds.top().max(viewport.top());
+    let bottom = bounds.bottom().min(viewport.bottom());
+    (right > left && bottom > top).then(|| point((left + right) / 2., (top + bottom) / 2.))
 }
 
 fn assert_feed(expected: &str, ratio: f32) {
@@ -169,4 +189,142 @@ fn hidden_medal_feed_hover_switches_same_line() {
     });
     assert!(finished.get(), "事件循环提前退出，今日获取测试未完成");
     assert_eq!(completed.get(), 6, "浅深主题的卡片、宽窄列表必须全部完成");
+}
+
+#[test]
+#[ignore = "需要 Windows 图形环境，单独运行 --ignored --test-threads=1 --nocapture；只用离线样例数据"]
+fn hidden_medal_card_click_checkbox_and_drag_do_not_conflict() {
+    use gpui_kit::component::{Theme, ThemeMode};
+    let finished = Rc::new(Cell::new(false));
+    let done = finished.clone();
+    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+        gpui_kit::init(cx);
+        let open = gpui_kit::open_window(WindowOptions {
+            show: false, focus: false,
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(960.), px(640.))))),
+            ..Default::default()
+        }, cx, |window, cx| cx.new(|cx| {
+            let config = crate::model::Config::default();
+            MedalPanel::new(Shared::default(), Rc::new(Account::new(true, &config)), true,
+                &ui_layout::Preferences::default(), &crate::room_open::RoomOpener::default(), window, cx)
+        }));
+        cx.spawn(async move |cx| {
+            let (handle, panel) = open.await.expect("创建独立隐藏勋章测试窗口");
+            // Windows 的隐藏窗口初始客户区可能保持 0×0；先向最大测试尺寸 resize 并等待原生尺寸事件。
+            handle.update(cx, |_, window, _| window.resize(size(px(1510.), px(1000.)))).unwrap();
+            cx.background_executor().timer(Duration::from_millis(50)).await;
+            handle.update(cx, |_, window, cx| window.bounds_changed(cx)).unwrap();
+            for (theme, mode, width, height, font) in [
+                (ThemeMode::Light, ViewMode::Cards, 960., 640., 18.),
+                (ThemeMode::Dark, ViewMode::List, 1510., 1000., 14.),
+            ] {
+                handle.update(cx, |_, window, cx| {
+                    window.resize(size(px(width), px(height)));
+                    window.bounds_changed(cx);
+                    Theme::change(theme, Some(window), cx);
+                    window.set_rem_size(px(font * 16. / 14.));
+                    panel.update(cx, |panel, cx| {
+                        let now = crate::model::now();
+                        {
+                            let mut state = panel.state.lock().unwrap();
+                            state.uid = 7;
+                            state.refreshed_at = now;
+                            state.medals = (1..=3).map(|anchor| Medal {
+                                anchor,
+                                room: 0,
+                                name: format!("离线交互测试主播{anchor}"),
+                                ..Default::default()
+                            }).collect();
+                            state.selected.clear();
+                            state.rows_changed();
+                            panel.view = state.clone();
+                        }
+                        panel.preview = false;
+                        panel.suspended = false;
+                        panel.view_mode = mode;
+                        panel.selection = Default::default();
+                        panel.search_cache = Default::default();
+                        panel.scroll.top();
+                        DETAIL_TEST_EVENTS.with_borrow_mut(Vec::clear);
+                        CHECKBOX_TEST_BOUNDS.with_borrow_mut(|bounds| bounds.clear());
+                        cx.notify();
+                    });
+                    draw(window, cx);
+
+                    // item 0 is the full wall controls/header and can fill the initial viewport.
+                    // Scroll item 1 into view before asking the virtual list for its measured bounds.
+                    panel.update(cx, |panel, _| {
+                        panel.scroll.state.scroll_to(ListOffset { item_ix: 1, offset_in_item: px(0.) });
+                    });
+                    draw(window, cx);
+                    let scroll = panel.read(cx).scroll.state.clone();
+                    CHECKBOX_TEST_BOUNDS.with_borrow_mut(|bounds| bounds.clear());
+                    DETAIL_TEST_EVENTS.with_borrow_mut(Vec::clear);
+                    let scroll_position = scroll.scroll_px_offset_for_scrollbar();
+                    let row = scroll.bounds_for_item(1)
+                        .expect("主播卡片/列表行应有真实绘制边界");
+                    let viewport = scroll.viewport_bounds();
+                    let click_position = point(row.left() + px(18.), row.top() + px(18.));
+                    assert!(viewport.contains(&click_position),
+                        "主播首张卡片的左上内边距应在视口内：row={row:?} viewport={viewport:?} scroll={scroll_position:?}");
+                    click_at(click_position, window, cx);
+                    assert_eq!(DETAIL_TEST_EVENTS.with_borrow(Clone::clone), vec![(7, 1, 0)],
+                        "卡片/列表行空白处单击应打开 room=0 的详情，不应改变勾选");
+                    assert!(panel.read(cx).state.lock().unwrap().selected.is_empty());
+
+                    let checkbox = CHECKBOX_TEST_BOUNDS.with_borrow(|bounds| bounds.get(&1).copied())
+                        .expect("复选框应有真实绘制边界");
+                    assert!(visible_center(checkbox, viewport).is_some(), "复选框应处于视口内：checkbox={checkbox:?}, viewport={viewport:?}");
+                    panel.update(cx, |panel, _| {
+                        panel.scroll.state.scroll_to(ListOffset { item_ix: 1, offset_in_item: px(0.) });
+                    });
+                    click_at(checkbox.center(), window, cx);
+                    assert_eq!(DETAIL_TEST_EVENTS.with_borrow(Clone::clone), vec![(7, 1, 0)],
+                        "Checkbox 点击不应冒泡为详情点击");
+                    assert!(panel.read(cx).state.lock().unwrap().selected.contains(&1),
+                        "Checkbox 点击仍应更改选择状态");
+
+                    if mode == ViewMode::List {
+                        let last = scroll.bounds_for_item(3).expect("末行应有虚拟列表边界");
+                        let viewport = scroll.viewport_bounds();
+                        let drag_end = visible_center(last, viewport).expect("末行应处于视口内");
+                        // Test data makes the third row visible by scrolling its upper edge into the viewport.
+                        assert!(viewport.contains(&drag_end), "拖拽终点应在视口内");
+                        panel.update(cx, |panel, cx| {
+                            let mut state = panel.state.lock().unwrap();
+                            state.selected.clear();
+                            state.revision += 1;
+                            panel.view = state.clone();
+                            panel.selection.cancel_drag();
+                            cx.notify();
+                        });
+                        DETAIL_TEST_EVENTS.with_borrow_mut(Vec::clear);
+                        draw(window, cx);
+                        let first = scroll.bounds_for_item(1).expect("首行应有虚拟列表边界");
+                        let start = visible_center(first, viewport).expect("首行应处于视口内");
+                        let end = drag_end;
+                        for event in [
+                            PlatformInput::MouseMove(MouseMoveEvent { position: start, ..Default::default() }),
+                            PlatformInput::MouseDown(MouseDownEvent { position: start, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+                            PlatformInput::MouseMove(MouseMoveEvent { position: end, pressed_button: Some(MouseButton::Left), ..Default::default() }),
+                            PlatformInput::MouseUp(MouseUpEvent { position: end, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+                        ] {
+                            window.dispatch_event(event, cx);
+                            draw(window, cx);
+                        }
+                        let selected = &panel.read(cx).state.lock().unwrap().selected;
+                        assert!(selected.contains(&1) && selected.contains(&2) && selected.contains(&3),
+                            "列表框选应选择相交行：{selected:?}");
+                        assert!(DETAIL_TEST_EVENTS.with_borrow(|events| events.is_empty()),
+                            "真正拖动框选不可冒泡为详情点击");
+                    }
+                    eprintln!("medal detail/checkbox interaction {theme:?} {mode:?}: single-click, checkbox isolation, drag isolation verified");
+                }).unwrap();
+            }
+            handle.update(cx, |_, window, _| window.remove_window()).unwrap();
+            done.set(true);
+            cx.update(|cx| cx.quit());
+        }).detach();
+    });
+    assert!(finished.get(), "事件循环提前退出，勋章交互测试未完成");
 }

@@ -91,6 +91,8 @@ impl EventEmitter<OpenRoomDetail> for MedalPanel {}
 #[cfg(test)]
 thread_local! {
     pub(crate) static DETAIL_TEST_BOUNDS: RefCell<HashMap<&'static str, Vec<Bounds<Pixels>>>> = RefCell::new(HashMap::new());
+    pub(crate) static CHECKBOX_TEST_BOUNDS: RefCell<HashMap<u64, Bounds<Pixels>>> = RefCell::new(HashMap::new());
+    pub(crate) static DETAIL_TEST_EVENTS: RefCell<Vec<(u64, u64, u64)>> = const { RefCell::new(Vec::new()) };
     static FEED_TEST_BOUNDS: RefCell<HashMap<u64, Bounds<Pixels>>> = RefCell::new(HashMap::new());
     static FEED_TEST_VALUES: RefCell<HashMap<u64, (String, f32)>> = RefCell::new(HashMap::new());
     pub(crate) static TIMER_TEST_STATUS: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -466,7 +468,22 @@ impl MedalPanel {
     pub(crate) fn room_detail_medal(&self, uid: u64, anchor: u64, room: u64) -> Option<Medal> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.uid != uid { return None; }
-        state.medals.iter().find(|medal| medal.anchor == anchor && medal.link_room() == room).cloned()
+        state.medals.iter().find(|medal| {
+            medal.anchor == anchor && (room == 0 || medal.link_room() == room)
+        }).cloned()
+    }
+    /// 用户详情查询只补跳转缓存，不把查询结果当作本轮任务或开关播观测。
+    pub(crate) fn cache_detail_room(&mut self, uid: u64, anchor: u64, room: u64) -> Option<u64> {
+        if self.closing || self.preview || room == 0 { return None; }
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.uid != uid { return None; }
+        let medal = state.medals.iter_mut().find(|medal| medal.anchor == anchor)?;
+        // 在线墙若已确认新号码，优先使用它，避免迟到查询把新号码倒退。
+        if medal.link_room() > 0 { return Some(medal.link_room()); }
+        medal.cached_room = Some(room);
+        state.rows_changed();
+        self.rooms_dirty = true;
+        Some(room)
     }
     pub fn quick_like(&mut self, cx: &mut Context<Self>) {
         if self.preview || self.closing || self.busy() { return; }
@@ -929,6 +946,20 @@ impl MedalPanel {
         }
     }
 
+    /// 卡片和列表行共用详情入口。交互层只传递当前快照中的身份，避免点击旧行时
+    /// 复用已经切换账号或更新过的房间号；勾选框和框选本身仍由各自的事件处理器负责。
+    fn emit_medal_detail(&mut self, uid: u64, anchor: u64, room: u64, cx: &mut Context<Self>) {
+        if self.preview || self.closing || uid == 0 || anchor == 0 {
+            return;
+        }
+        if self.state.lock().unwrap().uid != uid {
+            return;
+        }
+        #[cfg(test)]
+        DETAIL_TEST_EVENTS.with_borrow_mut(|events| events.push((uid, anchor, room)));
+        cx.emit(OpenRoomDetail { uid, anchor, room });
+    }
+
     fn open_medal_room(&mut self, uid: u64, anchor: u64, cx: &mut Context<Self>) {
         if self.preview || self.closing || self.suspended || uid == 0 || anchor == 0 { return; }
         let room = {
@@ -1198,6 +1229,11 @@ impl MedalPanel {
         let name = crate::model::host_name(&medal.name).to_owned();
         let uid = self.view.uid;
         let room = medal.room;
+        let detail_label = if room == 0 {
+            format!("查看 {name} 的主播详情（UID {uid}，房间号待查询）")
+        } else {
+            format!("查看 {name} 的主播详情（UID {uid}，房间号 {room}）")
+        };
         let space_owner = cx.weak_entity();
         let anchor_name = div()
             .id(("medal-space", anchor))
@@ -1267,7 +1303,24 @@ impl MedalPanel {
                     ),
             )
             .child(
-                Checkbox::new(("medal-select", anchor))
+                div()
+                    .on_children_prepainted({
+                        #[cfg(test)]
+                        let test_anchor = anchor;
+                        move |items, _, _| {
+                            #[cfg(test)]
+                            if let Some(bounds) = items.first() {
+                                CHECKBOX_TEST_BOUNDS.with_borrow_mut(|all| {
+                                    all.insert(test_anchor, *bounds);
+                                });
+                            }
+                        }
+                    })
+                    .id(("medal-select-wrapper", anchor))
+                    // 复选框点击只更改勾选状态，不能冒泡成整张卡片的详情点击。
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(Checkbox::new(("medal-select", anchor))
                     .large()
                     .checked(selected)
                     .flex_shrink_0()
@@ -1285,16 +1338,17 @@ impl MedalPanel {
                     })
                     .on_change(cx.listener(move |panel, checked: &bool, _, cx| {
                         panel.set_selected(anchor, *checked, cx)
-                    })),
+                    }))),
             )
-            .when(!self.preview && !self.closing && uid > 0 && anchor > 0 && room > 0, |identity| {
+            .when(!self.preview && !self.closing && uid > 0 && anchor > 0, |identity| {
                 identity.child(
                     Button::new(("medal-detail", anchor))
                         .small()
                         .ghost()
                         .label("详情")
-                        .accessibility_label(format!("查看 {name} 的主播详情（UID {uid}，房间号 {room}）"))
+                        .accessibility_label(detail_label)
                         .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
                             cx.emit(OpenRoomDetail { uid, anchor, room });
                         })),
                 )
@@ -1521,6 +1575,9 @@ impl MedalPanel {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let selected = self.view.selected.contains(&medal.anchor);
+        let detail_uid = self.view.uid;
+        let detail_anchor = medal.anchor;
+        let detail_room = medal.link_room();
         let card = col();
         #[cfg(test)]
         let card = if medal.anchor == 1 { card.on_children_prepainted(|items, _, _| {
@@ -1534,12 +1591,20 @@ impl MedalPanel {
             .min_w_0()
             .flex_shrink_0()
             .p_3()
-            .gap_2()
+            .gap_3()
             .bg(c.panel)
             .rounded_xl()
             .border_1()
             .border_color(if selected { c.accent } else { c.line })
             .when(!selected && self.selection.highlights.is_empty(), |d| d.hover(move |s| s.bg(c.soft)))
+            .when(detail_uid > 0 && detail_anchor > 0 && !self.preview && !self.closing, |card| {
+                card.cursor_pointer().on_click(cx.listener(move |panel, _, window, cx| {
+                    // 文本选取或框选结束时不把松手误判为详情点击。
+                    if !gpui_kit::base::TextSelection::has_selection(window, cx) {
+                        panel.emit_medal_detail(detail_uid, detail_anchor, detail_room, cx);
+                    }
+                }))
+            })
             .child(self.medal_identity(medal, c, cx))
             .child(self.medal_status(medal, c, cx))
             .child(self.medal_progress(medal, day, c, cx))
@@ -1574,6 +1639,9 @@ impl MedalPanel {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let selected = self.view.selected.contains(&medal.anchor);
+        let detail_uid = self.view.uid;
+        let detail_anchor = medal.anchor;
+        let detail_room = medal.link_room();
         let summary = col()
             .gap_2()
             .min_w_0()
@@ -1626,11 +1694,19 @@ impl MedalPanel {
             .flex_shrink_0()
             .p_3()
             .gap_3()
-            .bg(if selected { c.tint } else { c.panel })
+            .bg(c.panel)
             .rounded_xl()
             .border_1()
             .border_color(if selected { c.accent } else { c.line })
             .when(!selected && self.selection.highlights.is_empty(), |d| d.hover(move |s| s.bg(c.soft)))
+            .when(detail_uid > 0 && detail_anchor > 0 && !self.preview && !self.closing, |row| {
+                row.cursor_pointer().on_click(cx.listener(move |panel, _, window, cx| {
+                    // 文本选取或框选结束时不把松手误判为详情点击。
+                    if !gpui_kit::base::TextSelection::has_selection(window, cx) {
+                        panel.emit_medal_detail(detail_uid, detail_anchor, detail_room, cx);
+                    }
+                }))
+            })
             .child(content)
             .when(self.show_task_details && !medal.note.is_empty(), |row| {
                 let color = if medal.note.contains("失败") {
@@ -2122,7 +2198,7 @@ impl Render for MedalPanel {
                 .when(mode == ViewMode::Cards, |row| {
                     row.grid().grid_cols(columns).gap_3().when(index < rows, |row| row.pb_3())
                 })
-                .when(mode == ViewMode::List, |row| row.flex().flex_col())
+                .when(mode == ViewMode::List, |row| row.flex().flex_col().pb_3())
                 .children(medals.iter().map(|&i| {
                     #[cfg(test)]
                     crate::ui_scroll::BUILT_ITEMS.with(|count| count.set(count.get() + 1));

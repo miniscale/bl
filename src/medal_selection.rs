@@ -508,7 +508,8 @@ impl MedalPanel {
                     let (outer, radius) = if cards {
                         (bounds.dilate(px(1.)), window.rem_size() * 0.75)
                     } else {
-                        (bounds.extend(Edges { left: px(2.), bottom: px(1.), ..Default::default() }), px(0.))
+                        // 列表的高亮轮廓跟随面板圆角；左/下侧扩展量保留描边外溢空间。
+                        (bounds.extend(Edges { left: px(2.), bottom: px(1.), ..Default::default() }), window.rem_size() * 0.75)
                     };
                     for (index, &color) in colors.iter().enumerate() {
                         let mask = ContentMask { bounds: border_segment(outer, index, colors.len()) };
@@ -543,7 +544,7 @@ impl MedalPanel {
             .on_children_prepainted(move |items, _, _| {
                 hits.0
                     .borrow_mut()
-                    .extend(anchors.iter().copied().zip(items));
+                    .extend(anchors.iter().copied().zip(items.iter().copied()));
             })
             .id(id)
             .on_mouse_down(
@@ -588,6 +589,9 @@ impl MedalPanel {
             let Some(rect) = drag.rectangle(&panel.scroll.state) else {
                 return;
             };
+            // capture_any_mouse_up 在 click 派发前截获真正拖动；阻止它继续冒泡到卡片 on_click。
+            // 小于阈值的纯单击没有 rectangle，仍会正常派发详情点击。
+            cx.stop_propagation();
             let targets = extend_drag(drag.first_anchor, columns, &visible, &panel.view.medals, &hits.0.borrow(), rect);
             // 任务或保存开始后不再接受框选；目标计算与真正写入之间仍需做下面的账号及版本校验。
             let mut state = panel.state.lock().unwrap();

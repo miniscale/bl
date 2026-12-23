@@ -855,3 +855,39 @@
 - 集成检查：`build.cmd --test` 首次因界面接线中的 Rust 类型和借用错误退出 1，第二次因测试缺少 `merge_times` 导入退出 1；两次均未执行测试，保留 [首次日志](../target/room-stream-full-tests.log) 和 [第二次日志](../target/room-stream-final-tests.log)。修复后以隔离的应用数据目录重跑，退出 0，主套件 **801 通过、0 失败、26 忽略**，包含旧库兼容、本地历史去重/分页、工作台和勋章墙分别写入及详情快照解析回归；见 [最终测试日志](../target/room-stream-verified.log)。`git diff --check` 通过。
 - 隐藏窗口回归：单独运行 `cargo test --locked hidden_room_detail_real_click_scroll_escape_and_close -- --ignored --test-threads=1 --nocapture`，退出 0，**1 通过**，验证两列不重叠、工作台详情打开/滚动/关闭、键盘激活、提醒独立操作，以及分组编辑入口；见 [窗口测试日志](../target/room-stream-hidden.log)。未用真实账号手动走完整的勋章墙加入流程；其余忽略用例未在本批运行。
 - 发布边界：本批为源码变更，不制作 Release EXE 或安装包，不提交 Git、不建标签、不发布。
+
+## 2026-12-23：后台任务通知文案精简（0.11.0 → 0.11.1）
+
+- 范围与分类：仅在 Windows Toast 展示层精简点赞/弹幕任务通知：标题统一为“点赞”或“弹幕”，点赞进度去掉“位主播”，状态行去掉重复动作标题及开头的主播人数，删除固定副标题“查看当前处理进度”；保留处理结果、当前主播以及弹幕已尝试/计划条数。兼容现有任务、配置和数据，按用户可见兼容修复归类 PATCH，由 `0.11.0` 升至 `0.11.1`。
+- 版本同步：接手时重读版本文件并检查 Git 状态，确认版本文件无并发变更；Cargo.toml、Cargo.lock 本包版本、CHANGELOG 首个版本标题及 README 当前用法示例同步为 `0.11.1`，历史条目保留。锁文件手动仅修改本包版本一行，无依赖升级；随后 `cargo metadata --no-deps --format-version 1 --locked` 退出 0，确认本包版本为 `0.11.1`。元数据保存于 [toast-progress-0111-metadata.json](../target/toast-progress-0111-metadata.json)。
+- 历史失败与本轮差异：交接记录中的前序 `cargo test --locked task_progress -- --test-threads=1` 曾被并发 `src/medal_panel.rs` 的私有字段 `drag` 访问和不存在的 `Div::on_click` 阻断，未执行测试。本轮仓库现状已不再复现该编译阻断；未修改或回退其他会话的 `src/medal_panel.rs`、`src/ui.rs`、`src/ui_room_detail_tests.rs`、`src/ui_view.rs`，不将其并发功能算作本次验收范围。
+- 本轮测试：`cmd /d /c "call msvc-env.cmd && cargo test --locked task_progress -- --test-threads=1"` 退出 0，**4 passed、0 failed、2 ignored**，见 [任务进度日志](../target/toast-progress-0111-test.log)。为覆盖过滤名未命中的新增断言，再执行 `cmd /d /c "call msvc-env.cmd && cargo test --locked --bin bili-lottery-desktop -- like_progress_removes_action_and_duplicate_count_from_toast danmaku_progress_uses_attempted_lines_and_never_host_fallback task_progress_xml_has_bound_progress_and_zero_total_is_safe --test-threads=1"`，退出 0，**3 passed、0 failed、0 ignored**，见 [具名回归日志](../target/toast-progress-0111-regression.log)。后者的 XML 用例与前一轮重合，不将两轮数字相加当作不同测试总数。
+- 差异与格式：`git diff --check` 退出 0；已复核 `src/toast.rs` 的文案转换、XML 及回归断言差异。`cargo fmt -- --check` 退出 1，见 [格式检查日志](../target/toast-progress-0111-fmt.log)，包含 `build.rs`、多处源码及 `src/toast.rs` 的格式差异；与交接中“仅 WebDAV/winner_list 文件”的描述不同，不能声称通知源码已通过格式检查。未全量重排文件，避免无关变更与覆盖并发编辑。
+- 待验与发布边界：未运行完整测试套件、真实 Windows 短横幅视觉验收或手动原生 Toast 冒烟；过滤中忽略的隐藏窗口与原生 Toast 用例未执行。格式检查仍未通过，发布前需处理或评估格式差异，补完通知视觉验收及完整测试、Release 构建、清单和安装包验证。本次仅完成源码版本与修复交付，未构建新的 Release EXE/安装包，未提交 Git、创建标签或发布。
+
+## 2026-12-23：电池红包通知默认封面（0.11.1 → 0.11.2）
+
+- 范围与分类：为电池红包通知内置红包封面；接口图片优先，缺图、下载失败或图片无效时回退到内置 PNG。兼容现有配置、记录和通知行为，按用户可见兼容修复归类 PATCH。
+- 版本同步：Cargo.toml、Cargo.lock 本包版本、CHANGELOG 首个版本标题及 README 当前版本示例同步为 `0.11.2`。
+- 验证：构建测试尝试启动并完成编译诊断，但因目标磁盘空间不足，rustc 报 `IO failure on output stream: no space on device`，未完成测试执行；`git diff --check` 待补跑。未进行真实 Windows Toast 视觉验收或 Release 构建。
+- 发布边界：仅源码与内置资源变更，未制作安装包、未提交 Git、未创建标签或发布；需清理磁盘后补跑相关测试及视觉验收。
+
+## 2026-12-23：后台任务通知长度边界补强（保持当前 0.11.2）
+
+- 范围与分类：Toast 展示层将任务状态限制为 48 个 Unicode 字符；长结果优先保留成功、跳过、异常和未入队计数，长主播名及其他状态在字符边界省略；控制字符归一为空格，短文案和弹幕条数语义保持。属于同批兼容性修复，不再次升版。仓库现状已由并发改动升至 `0.11.2`，本次不回退或覆盖该版本。
+- 测试与证据：`git diff --check` 退出 0。定向 `cargo test --locked --bin bili-lottery-desktop -- like_progress_removes_action_and_duplicate_count_from_toast danmaku_progress_uses_attempted_lines_and_never_host_fallback task_status_is_bounded_and_preserves_short_unicode_and_result_summary task_status_normalizes_controls_and_empty_status_uses_phase --test-threads=1` 未执行测试，先因 D 盘无空间（`no space on device`）阻断；改用 C 盘目标目录又因权限错误 `os error 5` 阻断。未将源码检查替代测试通过。
+- 发布边界：真实 Windows Toast 横幅视觉、完整测试、Release 构建、安装包和发布均未执行；本记录不承诺横幅全显。工作区其他会话文件保持原状，未提交、打标签或发布。
+
+## 2026-12-23：勋章墙详情与列表交互完善（保持当前 0.11.2）
+
+- 范围与分类：勋章墙和直播列表复用主播详情、历史开下播信息；将“加入直播列表”放入详情，room=0 时后台按主播身份补查并将有效房间号缓存供添加，迟到结果会校验账号、页面、当前主播与请求代次。勋章卡片/列表行可点击打开详情，复选框与列表拖框选需隔离点击事件；列表卡片保持白色面板并统一圆角、间距。兼容既有配置与操作，按用户可见修复归类 PATCH；当前工作区版本已有并发 0.11.2 版本变更，本批不再重复升版。
+- 首轮失败历史：最终定向测试最初因 `src/medal_panel.rs` 在 `Stateful<Div>` 调用不存在的 `on_children_prepainted` 退出 101，已移至 Div builder；此前全量测试因链接器 PDB 空间不足报 `LNK1318 Unexpected PDB error`，清理了 15.11 GiB 本仓库生成 PDB 后重跑。首次全量最终执行为 805 通过、1 失败、27 忽略，唯一失败是与勋章墙无关的 Toast 长结果摘要测试；修复结果标签与数字间缺失空格后，Toast 专项通过。
+- 尚未完成：真实账号 API 补查、桌面页面视觉及“加入直播列表”完整用户路径未手工验收；未构建 Release/安装包。
+- 当时发布边界：该检查点尚未完成最终全量测试；后续补验结果见下文。人工 UI 验收、Release 构建与安装包验证仍未执行；仅源码交付，不提交、不打标签、不发布。
+
+### 本次补验结果
+
+- 隐藏 Windows 窗口实绘回归 `cargo test --locked hidden_medal_card_click_checkbox_and_drag_do_not_conflict -- --ignored --test-threads=1 --nocapture` 退出 0，1 项通过；浅色卡片和深色列表均实测整项点击打开 room=0 详情、复选框不冒泡，列表拖框选不误开详情。首轮窗口客户区为 0×0，测试增加 resize/等待后通过；最新证据：[交互日志](../target/medal-hidden-interaction-viewport.log)。
+- 定向回归退出 0：主播详情快照 2/2、版本/内置日志 2/2、开下播历史 5/5、Toast 12/12（另 2 项忽略）；日志分别为 [详情](../target/medal-detail-regressions.log)、[版本](../target/medal-version-regressions.log)、[历史](../target/medal-stream-history-regressions.log)、[Toast](../target/toast-tests-final.log)。
+- 最终 `cargo test --locked -- --test-threads=1` 退出 0，806 通过、0 失败、27 忽略；完整输出：[全量测试](../target/medal-ui-full-tests-final.log)。`git diff --check` 退出 0。首次全量的 Toast 失败和前述编译/链接失败仍作为过程证据保留，不用最终重跑覆盖。
+- 版本评估：兼容性 UI 修复按 PATCH；当前工作区已经处于 `0.11.2` 且同批已升版，本项不重复递增。Cargo、Cargo.lock 本包版本、CHANGELOG 首标题和 README 示例均保持 `0.11.2`；本次未构建或发布新的分发产物。

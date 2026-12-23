@@ -200,6 +200,22 @@ fn current_room_snapshot(seed: &crate::model::RoomSnapshot, rooms: &[crate::mode
     }
 }
 
+/// Medal data remains the fallback source when the room monitor has no usable observation.
+/// A matching snapshot may be present but incomplete (for example, pending/cleared live state),
+/// so only its known values should replace the medal-wall seed.
+fn medal_room_snapshot(seed: &crate::model::RoomSnapshot, rooms: &[crate::model::RoomSnapshot], configured: &[u64]) -> crate::model::RoomSnapshot {
+    let mut snapshot = current_room_snapshot(seed, rooms, configured).unwrap_or_else(|| seed.clone());
+    if snapshot.id == 0 { snapshot.id = seed.id; }
+    if snapshot.anchor == 0 { snapshot.anchor = seed.anchor; }
+    if snapshot.name.is_empty() { snapshot.name.clone_from(&seed.name); }
+    if snapshot.title.is_empty() { snapshot.title.clone_from(&seed.title); }
+    if snapshot.live.is_none() {
+        snapshot.live = seed.live;
+        snapshot.live_time.clone_from(&seed.live_time);
+    }
+    snapshot
+}
+
 fn open_room_detail(snapshot: crate::model::RoomSnapshot, label: Option<crate::ui_layout::RoomLabel>,
     notice: bool, connection: Connection, owner: Option<WeakEntity<LotteryApp>>,
     stream_times: Option<crate::model::StreamTimes>, medal: Option<(u64, u64, u64)>,
@@ -297,7 +313,8 @@ impl LotteryApp {
         window: &mut Window, cx: &mut Context<Self>) {
         let snapshot = {
             let shared = self.shared.lock().unwrap_or_else(|error| error.into_inner());
-            current_room_snapshot(&seed, &shared.rooms, &self.config.rooms).unwrap_or(seed)
+            if medal.is_some() { medal_room_snapshot(&seed, &shared.rooms, &self.config.rooms) }
+            else { current_room_snapshot(&seed, &shared.rooms, &self.config.rooms).unwrap_or(seed) }
         };
         let label = self.ui_preferences.room_labels.get(&snapshot.source).cloned().or(label);
         let notice = self.config.live_notice_rooms.contains(&snapshot.source);
@@ -688,18 +705,17 @@ impl LotteryApp {
         }
     }
 
-    /// 勋章墙只传身份；在消费时重新核对账号，不发请求、不修改监控配置。
+    /// 勋章墙只传身份；优先读本地观测，仅缺房间号时后台查询，不修改监控配置。
     pub(super) fn open_medal_room_detail(&mut self, uid: u64, anchor: u64, room: u64,
         window: &mut Window, cx: &mut Context<Self>) {
-        let result = (|| -> anyhow::Result<_> {
+        if room == 0 && self.pending_medal_room_lookup.is_some_and(|(owner, host, _)| owner == uid && host == anchor) { return; }
+        self.pending_medal_room_lookup = None;
+        let result = (|| -> anyhow::Result<Option<crate::model::RoomSnapshot>> {
             anyhow::ensure!(!self.preview && !self.exiting, "当前不能打开勋章直播间详情");
-            anyhow::ensure!(uid > 0 && anchor > 0 && room > 0, "勋章主播或直播间信息无效，请刷新勋章墙");
+            anyhow::ensure!(uid > 0 && anchor > 0, "勋章主播信息无效，请刷新勋章墙");
             let api = self.account_client.api()?;
             anyhow::ensure!(!api.expired() && api.local_medal_uid() == Some(uid),
                 "当前登录账号与勋章墙不一致或已过期，请刷新勋章墙后重试");
-            let recent = api.recent_room(anchor, room);
-            anyhow::ensure!(!recent.is_some_and(|read| read.anchor != anchor),
-                "直播间主播身份已变化，请刷新勋章墙后重试");
             let medal = self.medal_panel.read(cx).room_detail_medal(uid, anchor, room)
                 .ok_or_else(|| anyhow::anyhow!("勋章主播或房间已变化，请刷新勋章墙后重试"))?;
             // The shared monitor view retains its confirmed anchor after the dashboard's local
@@ -710,29 +726,84 @@ impl LotteryApp {
                 anyhow::ensure!(snapshot.anchor == 0 || snapshot.anchor == anchor,
                     "直播间主播身份已变化，请刷新勋章墙后重试");
             }
-            let current = snapshots.iter().find(|snapshot| snapshot.anchor == anchor).cloned();
+            let recent = api.recent_room(anchor, room);
+            anyhow::ensure!(!recent.is_some_and(|read| read.anchor != anchor),
+                "直播间主播身份已变化，请刷新勋章墙后重试");
+            let requested_room = (room > 0).then_some(room);
+            let current = snapshots.iter().find(|snapshot| snapshot.anchor == anchor
+                || (requested_room.is_some_and(|id| snapshot.id == id || snapshot.source == id)))
+                .cloned();
+            let resolved_room = current.as_ref().map(|snapshot| snapshot.id).filter(|id| *id > 0)
+                .or_else(|| recent.map(|read| read.room).filter(|id| *id > 0))
+                .or_else(|| (medal.link_room() > 0).then_some(medal.link_room()))
+                .or(requested_room)
+                .unwrap_or(0);
+            if resolved_room == 0 { return Ok(None); }
+            if let Some(snapshot) = snapshots.iter().find(|snapshot| snapshot.id == resolved_room || snapshot.source == resolved_room) {
+                anyhow::ensure!(snapshot.anchor == 0 || snapshot.anchor == anchor,
+                    "直播间主播身份已变化，请刷新勋章墙后重试");
+            }
             let canonical = current.as_ref().map(|snapshot| snapshot.id)
                 .filter(|&room| room > 0)
                 .or_else(|| recent.map(|read| read.room))
-                .unwrap_or_else(|| medal.link_room());
+                .or_else(|| (medal.link_room() > 0).then_some(medal.link_room()))
+                .unwrap_or(resolved_room);
             let seed = crate::model::RoomSnapshot {
-                source: room, id: canonical, anchor, name: medal.name.clone(),
+                source: if room > 0 { room } else { resolved_room }, id: canonical, anchor, name: medal.name.clone(),
                 title: medal.room_title.clone(), live: medal.live, ..Default::default()
             };
-            let mut snapshot = current_room_snapshot(&seed, &snapshots, &self.config.rooms).unwrap_or(seed);
-            if snapshot.id == 0 { snapshot.id = canonical; }
-            if snapshot.anchor == 0 { snapshot.anchor = anchor; }
-            if snapshot.name.is_empty() { snapshot.name = medal.name; }
-            Ok(snapshot)
+            Ok(Some(medal_room_snapshot(&seed, &snapshots, &self.config.rooms)))
         })();
         match result {
-            Ok(snapshot) => {
+            Ok(Some(snapshot)) => {
                 let source = snapshot.source;
+                // Preserve a resolved room beyond the recent-read TTL so the detail's add
+                // action still works even when this medal originally had no room number.
+                let medal_room = self.medal_panel.update(cx, |panel, _| panel.cache_detail_room(uid, anchor, snapshot.id)).unwrap_or(room);
                 let connection = room_filter::RoomFilter::default()
                     .rows(std::slice::from_ref(&snapshot), self.runner.is_some(), "")
                     .first().map_or(Connection::Pending, |row| row.connection);
                 self.show_room_detail(snapshot, self.ui_preferences.room_labels.get(&source).cloned(),
-                    connection, Some((uid, anchor, room)), self.begin_data_read(cx, self.ui_suspended), window, cx);
+                    connection, Some((uid, anchor, medal_room)), self.begin_data_read(cx, self.ui_suspended), window, cx);
+            }
+            Ok(None) => {
+                let api = match self.account_client.api() {
+                    Ok(api) if !api.expired() && api.local_medal_uid() == Some(uid) => api,
+                    Ok(_) => { self.report(Err(anyhow::anyhow!("当前登录账号与勋章墙不一致或已过期，请刷新勋章墙后重试")), "", cx); return; }
+                    Err(error) => { self.report(Err(error), "", cx); return; }
+                };
+                self.medal_detail_generation = self.medal_detail_generation.wrapping_add(1);
+                let token = (uid, anchor, self.medal_detail_generation);
+                self.pending_medal_room_lookup = Some(token);
+                let task = cx.background_executor().spawn(async move {
+                    (|| -> anyhow::Result<u64> {
+                        let api = api.for_medals(Default::default())?;
+                        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+                        let result = runtime.block_on(crate::medal::lookup_link_room(&api, anchor));
+                        runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+                        result
+                    })()
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let result = task.await;
+                    let _ = cx.update(|window, cx| weak.update(cx, |ui, cx| {
+                        if ui.pending_medal_room_lookup != Some(token) { return; }
+                        ui.pending_medal_room_lookup = None;
+                        let valid = !ui.exiting && !ui.preview && !ui.ui_suspended && ui.page == Page::Medals && !window.has_active_dialog(cx)
+                            && ui.account_client.current().is_some_and(|api| !api.expired() && api.local_medal_uid() == Some(uid))
+                            && ui.medal_panel.read(cx).room_detail_medal(uid, anchor, 0).is_some();
+                        if !valid { return; }
+                        match result {
+                            Ok(room) if room > 0 => {
+                                let room = ui.medal_panel.update(cx, |panel, _| panel.cache_detail_room(uid, anchor, room));
+                                if let Some(room) = room { ui.open_medal_room_detail(uid, anchor, room, window, cx); }
+                            }
+                            Ok(_) => ui.report(Err(anyhow::anyhow!("查询未返回有效房间号，请刷新勋章墙后重试")), "", cx),
+                            Err(error) => ui.report(Err(error), "", cx),
+                        }
+                    }));
+                }).detach();
+                cx.notify();
             }
             Err(error) => self.report(Err(error), "", cx),
         }
@@ -750,6 +821,8 @@ impl LotteryApp {
         let entering_medals = self.page != page && page == Page::Medals;
         let entering_account = self.page != page && page == Page::Account;
         if self.page != page {
+            self.pending_medal_detail = None;
+            self.pending_medal_room_lookup = None;
             if self.page == Page::Account { self.sign_in = None; }
             // 全屏只属于当前工作台，跨页后再返回应能直接使用侧栏和监控按钮。
             self.expanded_panel = None;
