@@ -856,6 +856,13 @@
 - 隐藏窗口回归：单独运行 `cargo test --locked hidden_room_detail_real_click_scroll_escape_and_close -- --ignored --test-threads=1 --nocapture`，退出 0，**1 通过**，验证两列不重叠、工作台详情打开/滚动/关闭、键盘激活、提醒独立操作，以及分组编辑入口；见 [窗口测试日志](../target/room-stream-hidden.log)。未用真实账号手动走完整的勋章墙加入流程；其余忽略用例未在本批运行。
 - 发布边界：本批为源码变更，不制作 Release EXE 或安装包，不提交 Git、不建标签、不发布。
 
+## 2026-12-24：人气红包封面获取优化（0.11.2 → 0.11.3）
+
+- 范围与分类：红包图片请求从完全禁止重定向改为仅允许 HTTPS `hdslb.com` 官方域名内最多三次跳转，并对请求错误最多重试三次；仍限制响应大小、图片格式和来源域名，失败时继续使用内置红包封面。属于兼容的用户可见可靠性修复，按 PATCH 升版。
+- 版本同步：Cargo.toml、Cargo.lock 本包版本、CHANGELOG 首个版本标题及 README 当前版本示例同步为 `0.11.3`。
+- 验证：首次测试使用系统临时目录时因拒绝访问（`os error 5`）有 5 项失败；将 `TEMP`/`TMP` 指向工作区 `target/tmp` 后重跑，`cargo test --locked prize_image -- --test-threads=1` 退出 0，**10 passed、0 failed、1 ignored**，覆盖封面生成、自修复和图片缓存路径。`git diff --check` 通过。
+- 发布边界：未进行真实 CDN 重定向网络验收、Windows Toast 视觉验收、Release 构建或安装包验证；未提交 Git、创建标签或发布。
+
 ## 2026-12-23：后台任务通知文案精简（0.11.0 → 0.11.1）
 
 - 范围与分类：仅在 Windows Toast 展示层精简点赞/弹幕任务通知：标题统一为“点赞”或“弹幕”，点赞进度去掉“位主播”，状态行去掉重复动作标题及开头的主播人数，删除固定副标题“查看当前处理进度”；保留处理结果、当前主播以及弹幕已尝试/计划条数。兼容现有任务、配置和数据，按用户可见兼容修复归类 PATCH，由 `0.11.0` 升至 `0.11.1`。
@@ -891,3 +898,10 @@
 - 定向回归退出 0：主播详情快照 2/2、版本/内置日志 2/2、开下播历史 5/5、Toast 12/12（另 2 项忽略）；日志分别为 [详情](../target/medal-detail-regressions.log)、[版本](../target/medal-version-regressions.log)、[历史](../target/medal-stream-history-regressions.log)、[Toast](../target/toast-tests-final.log)。
 - 最终 `cargo test --locked -- --test-threads=1` 退出 0，806 通过、0 失败、27 忽略；完整输出：[全量测试](../target/medal-ui-full-tests-final.log)。`git diff --check` 退出 0。首次全量的 Toast 失败和前述编译/链接失败仍作为过程证据保留，不用最终重跑覆盖。
 - 版本评估：兼容性 UI 修复按 PATCH；当前工作区已经处于 `0.11.2` 且同批已升版，本项不重复递增。Cargo、Cargo.lock 本包版本、CHANGELOG 首标题和 README 示例均保持 `0.11.2`；本次未构建或发布新的分发产物。
+
+## 2026-12-24：红包详情显示开始时间（0.11.3 → 0.12.0）
+
+- 范围与分类：新记录保存接口提供的红包开始时间，详情在开奖时间上方以系统本地时间显示；缺少字段的旧记录显示「未记录」，天选详情不变。兼容现有记录，按新增用户可见功能升 MINOR。
+- 版本同步：Cargo.toml、Cargo.lock 本包版本、CHANGELOG 首标题和 README 当前版本示例同步为 `0.12.0`，未升级依赖。`cargo metadata --locked --no-deps --format-version 1` 确认版本，`git diff --check` 通过。
+- 验证：直接运行 `cargo test --locked lottery_` 因缺少 `cl.exe` 中止。改用 `build.cmd --test` 两次进入项目编译，均被工作区并行的房间置顶改动调用私有 `save_room_label`（E0624）阻断；新增回归未运行。待并行改动修复后重跑，并实测红包详情弹窗。
+- 发布边界：未进行桌面视觉验收，未构建 Release EXE 或安装包，未提交、打标签或发布。

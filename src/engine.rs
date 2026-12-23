@@ -496,8 +496,10 @@ fn next_status(rooms:&[Room],busy:&HashSet<u64>,fallback:&HashSet<u64>,time:u64)
 fn freeze_lottery_time(value:&mut Value,time:u64) {
     let end=policy::end_at_at(value,time);
     let published=timing::published_at(value,time);
+    let start=crate::lottery_info::api_start_time(value);
     if let Some(object)=value.as_object_mut() {
         for key in ["current_time","current_timestamp","currentTime","time","start_time","last_time","startTime","lastTime","endTime"] {object.remove(key);}
+        if let Some(start)=start {object.insert("_start_at".into(),json!(start));}
         object.insert("end_time".into(),json!(end));
         object.insert("_published".into(),json!(published));
     }
@@ -2424,11 +2426,18 @@ mod live_time_tests;
         assert_eq!(next_status(&rooms,&busy,&fallback,24).unwrap().0,(51..=100).collect::<Vec<_>>());
     }
     #[test]fn queued_relative_times_are_frozen_at_discovery(){
-        let mut relative=json!({"id":3,"current_time":100,"end_time":160});
+        let mut relative=json!({"id":3,"current_time":100,"end_time":160,"start_time":90});
         freeze_lottery_time(&mut relative,1000);let frozen=num(&relative["end_time"]);
         assert_eq!(frozen,1060);assert!(relative.get("current_time").is_none());
         assert_eq!(policy::end_at(&relative),frozen);
+        assert!(relative.get("start_time").is_none());
+        let saved=crate::lottery_info::LotteryInfo::capture("red","",&relative);
+        assert_eq!(saved.red_start_at,Some(90));
         let mut unknown=json!({"last_time":60});freeze_lottery_time(&mut unknown,1000);assert_eq!(policy::end_at(&unknown),0);
+        let mut sparse=crate::lottery_info::LotteryInfo::capture("red","",&unknown);
+        assert_eq!(sparse.red_start_at,None);
+        sparse.fill_missing(&saved);
+        assert_eq!(sparse.red_start_at,Some(90));
     }
     #[test]fn full_work_queue_does_not_extend_later_lottery_deadlines(){
         let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();

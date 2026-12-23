@@ -28,6 +28,19 @@ fn cache_path(directory: &Path, source: &str) -> PathBuf {
     directory.join(format!("{CACHE_VERSION}-{:x}.png", md5::compute(source.as_bytes())))
 }
 
+fn official_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let url = attempt.url();
+        let official = url.scheme() == "https"
+            && url.host_str().is_some_and(|host| host == "hdslb.com" || host.ends_with(".hdslb.com"));
+        if attempt.previous().len() >= 3 || !official {
+            attempt.stop()
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
 fn valid_png(path: &Path) -> bool {
     let Ok(Some(bytes)) = crate::store::read_limited(path, MAX_BYTES) else { return false; };
     let Ok(mut reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format() else { return false; };
@@ -157,12 +170,35 @@ async fn fetch(directory: &Path, source: &str) -> Result<PathBuf> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .connect_timeout(Duration::from_secs(3))
-        .redirect(reqwest::redirect::Policy::none())
+        // B 站 CDN 的部分图片会先跳到同一官方域名的 HTTPS 地址；只允许
+        // 官方 HTTPS 域名内最多三次跳转，避免把图片地址变成开放重定向。
+        .redirect(official_redirect_policy())
         .retry(reqwest::retry::never())
         .pool_max_idle_per_host(1)
         .user_agent("BiliLotteryRust/0.6 prize-image-cache")
         .build()?;
-    let mut response = client.get(&normalized).send().await?.error_for_status()?;
+    let mut response = None;
+    let mut last_error = None;
+    for attempt in 0..3 {
+        match client
+            .get(&normalized)
+            .header(reqwest::header::ACCEPT, "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+            .send()
+            .await
+        {
+            Ok(result) => {
+                response = Some(result.error_for_status()?);
+                break;
+            }
+            Err(error) => {
+                last_error = Some(error);
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(120 * (attempt + 1) as u64)).await;
+                }
+            }
+        }
+    }
+    let mut response = response.ok_or_else(|| last_error.expect("image request must have an error"))?;
     ensure!(response.content_length().is_none_or(|size| size <= MAX_BYTES as u64), "奖品图片响应超过大小限制");
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
@@ -263,6 +299,20 @@ mod tests {
         let repaired = test_image(&directory).unwrap();
         assert!(valid_png(&repaired), "损坏的示例图应重新生成");
         assert!(fs::read(&repaired).unwrap().len() > 100);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn default_red_image_is_persisted_and_repairs_corrupt_cache() {
+        let directory = std::env::temp_dir().join(format!("bili-prize-default-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let target = default_red_image(&directory).expect("内置红包封面应可落盘");
+        assert!(valid_png(&target));
+        fs::write(&target, b"broken").unwrap();
+        let repaired = default_red_image(&directory).expect("损坏封面应可修复");
+        assert_eq!(repaired, target);
+        assert!(valid_png(&repaired));
         let _ = fs::remove_dir_all(directory);
     }
 

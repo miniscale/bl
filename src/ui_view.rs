@@ -247,15 +247,13 @@ fn open_room_detail(snapshot: crate::model::RoomSnapshot, label: Option<crate::u
         let width = (font * 62.).min(window.viewport_size().width * 0.92);
         let height = (window.viewport_size().height * 0.65).min(font * 26.);
         let left = dialog_scroll_area("room-detail-scroll", &scroll, height,
-                col().gap_1().p_3().child(
-                    div().mb_2().text_base().font_weight(FontWeight::SEMIBOLD).child(text(snapshot.name.clone()))
-                )
+                col().gap_1().p_3()
                 .child(room_detail_line("房间号", snapshot.id.to_string(), p))
-                .child(room_detail_line("主播", if snapshot.name.is_empty() { "—".to_owned() } else { snapshot.name.clone() }, p))
                 .child(room_detail_line("完整标题", title.to_owned(), p))
                 .child(room_detail_line("直播状态", live, p))
                 .child(room_detail_line("连接状态", connection.label(), p))
-                .child(room_detail_line("服务端开播时间", if snapshot.live == Some(1) { snapshot.live_time.as_deref().unwrap_or("未知") } else { "—" }, p))
+                .child(room_detail_line("开播时间", if snapshot.live == Some(1) { snapshot.live_time.as_deref().unwrap_or("未知") } else { "—" }, p))
+                .child(room_detail_line("置顶", if label.as_ref().is_some_and(|v| v.pinned) { "已置顶" } else { "未置顶" }, p))
                 .child(room_detail_line("开播时长", duration.as_deref().unwrap_or("未知"), p))
                 .child(room_detail_line("分组", group, p))
                 .child(room_detail_line("备注", note, p))
@@ -290,6 +288,15 @@ fn open_room_detail(snapshot: crate::model::RoomSnapshot, label: Option<crate::u
                             let _ = owner.update(cx, |ui, cx| ui.add_medal_room_to_monitor(uid, anchor, room, window, cx));
                         })));
                 }
+                let owner = owner.clone();
+                let pinned = label.as_ref().is_some_and(|v| v.pinned);
+                actions = actions.child(detail_action("置顶", Button::new("detail-toggle-pin").small()
+                    .label(if pinned { "取消置顶" } else { "快速置顶" })
+                    .on_click(move |_, window, cx| { let _ = owner.update(cx, |ui, cx| {
+                        let current = ui.ui_preferences.room_labels.get(&snapshot.source).cloned().unwrap_or_default();
+                        let _ = ui.save_room_label(snapshot.source, &current.group, &current.note, !current.pinned);
+                        ui.refresh(window, cx);
+                    }); })));
                 let owner = owner.clone();
                 actions = actions.child(detail_action("编辑分组、备注和置顶", Button::new("detail-edit-label").small()
                     .label("编辑分组、备注和置顶")

@@ -43,7 +43,7 @@ impl RecordRow {
             self.timing,
             row.detail
         );
-        for (label, value) in self.extra_fields() {
+        for (label, value) in self.extra_fields(false) {
             if label != "主播" && !value.is_empty() {
                 let _ = write!(line, "\n{label}：{value}");
             }
@@ -124,7 +124,7 @@ impl RecordRow {
         self.timing.clone()
     }
 
-    fn extra_fields(&self) -> Vec<(&'static str, String)> {
+    fn extra_fields(&self, include_start: bool) -> Vec<(&'static str, String)> {
         let info = &self.record.info;
         let mut fields = Vec::with_capacity(7);
         if self.record.kind == "red" {
@@ -138,6 +138,9 @@ impl RecordRow {
             fields.push(("奖品数量", info.awards.clone()));
         }
         fields.push(("主播", host_name(&info.host).to_owned()));
+        if include_start && self.record.kind == "red" {
+            fields.push(("开始时间", info.red_start_at.and_then(local_time).unwrap_or_default()));
+        }
         fields.push(("开奖时间", local_time(self.record.end).unwrap_or_default()));
         fields.push(("参与条件", info.requirement.clone()));
         // 旧记录没有参与方式，显示时省略该行，不用“未记录”占位。
@@ -147,9 +150,9 @@ impl RecordRow {
         fields
     }
 
-    /// 详情窗口使用记录快照，显示绝对开奖时间。
+    /// 详情窗口使用记录快照，显示绝对开奖时间及红包开始时间。
     pub fn detail_fields(&self) -> Vec<(&'static str, String)> {
-        let mut fields = self.extra_fields();
+        let mut fields = self.extra_fields(true);
         fields.insert(0, ("抽奖编号", self.record.id.to_string()));
         let reason = if self.record.status == "skipped" && !monitor_only(&self.record) {
             "跳过原因"
@@ -743,6 +746,7 @@ mod tests {
         assert!(legacy
             .detail_fields()
             .contains(&("开奖时间", "未记录".into())));
+        assert!(legacy.detail_fields().contains(&("开始时间", "未记录".into())));
         assert_eq!(local_time(u64::MAX), None);
         row.info = crate::lottery_info::LotteryInfo::capture(
             "red",
@@ -750,13 +754,17 @@ mod tests {
             &serde_json::json!({
                 "awards": [{"gift_name":"棒棒糖", "num":5}, {"gift_name":"人气票", "num":5}],
                 "total_price":2000, "sender_uinfo": {"base":{"name":"池塘"},"uid":12345678},
-                "join_requirement":2
+                "join_requirement":2, "startTime":"1760000000"
             }),
         );
         let restored: Record = serde_json::from_slice(&serde_json::to_vec(&row).unwrap()).unwrap();
         assert_eq!(restored, row);
         let new = record_row(&restored, 100);
         let fields = new.detail_fields();
+        let draw_index = fields.iter().position(|(label, _)| *label == "开奖时间").unwrap();
+        assert_eq!(fields[draw_index - 1], ("开始时间", local_time(1760000000).unwrap()));
+        let anchor = Record { kind: "anchor".into(), ..restored };
+        assert!(!record_row(&anchor, 100).detail_fields().iter().any(|(label, _)| *label == "开始时间"));
         assert!(!fields.iter().any(|(label, _)| *label == "直播间"));
         for (key, value) in [
             ("主播", "白云"),

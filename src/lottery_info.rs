@@ -86,6 +86,16 @@ pub struct LotteryInfo {
     /// 本人零号礼物行缺少奖名且红包类型未确认时保留原数值，供后到的 rp_type 纠正单位。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_prize_count: Option<u64>,
+    /// 接口给出的红包开始时间（Unix 秒），不以本地发现时间代替。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub red_start_at: Option<u64>,
+}
+
+pub(crate) fn api_start_time(v: &Value) -> Option<u64> {
+    ["start_time", "startTime"]
+        .into_iter()
+        .map(|key| num(&v[key]))
+        .find(|&seconds| seconds > 0)
 }
 
 // 去掉首尾空白和控制字符后按字符数截取，省略号另占一个字符。日志分段还需为它留出空间。
@@ -270,6 +280,8 @@ impl LotteryInfo {
             ..Self::default()
         };
         if kind == "red" {
+            info.red_start_at = api_start_time(v)
+                .or_else(|| v["_start_at"].as_u64().filter(|&seconds| seconds > 0));
             info.sender = bounded(
                 first(&[
                     &v["sender_name"],
@@ -370,6 +382,9 @@ impl LotteryInfo {
         }
         if self.total_price.is_none() {
             self.total_price = other.total_price;
+        }
+        if self.red_start_at.is_none() {
+            self.red_start_at = other.red_start_at;
         }
         if self.requirement.is_empty() {
             self.requirement.clone_from(&other.requirement);

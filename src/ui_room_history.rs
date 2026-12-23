@@ -213,7 +213,6 @@ pub(super) fn panel(
                 .child(div().w(rems(4.)).flex_shrink_0().font_weight(FontWeight::SEMIBOLD)
                     .text_color(if event.live { p.green } else { p.muted }).child(text(label)))
                 .child(div().flex_1().min_w_0().child(text(if timestamp.is_empty() { "时间未知".to_owned() } else { timestamp })))
-                .child(text("本机观测").text_xs().text_color(p.muted))
         })));
     let recent = times.map(|times| {
         let live = crate::model::local_timestamp(times.last_live).to_string();
@@ -226,15 +225,11 @@ pub(super) fn panel(
             .child(text("开播 / 下播历史").font_weight(FontWeight::SEMIBOLD))
             .child(text(status).text_xs().text_color(p.muted)))
         .when_some(recent, |panel, (live, offline)| panel.child(
-            col().gap_1().rounded_lg().bg(p.soft).p_2()
-                .child(row().gap_2().text_sm()
-                    .child(text("最近开播").w(rems(5.)).flex_shrink_0().text_color(p.muted))
-                    .child(text(live).min_w_0()))
-                .child(row().gap_2().text_sm()
-                    .child(text("最近下播").w(rems(5.)).flex_shrink_0().text_color(p.muted))
-                    .child(text(offline).min_w_0()))
-                .child(text("最近一次本机观测；历史列表保留已记录的状态变化。")
-                    .text_xs().text_color(p.muted))
+            row().gap_2().rounded_lg().bg(p.soft).p_2().text_sm()
+                .child(text("开播").text_color(p.muted))
+                .child(text(live).min_w_0().flex_1())
+                .child(text("下播").text_color(p.muted))
+                .child(text(offline).min_w_0().flex_1())
         ))
         .child(scroll_area("room-stream-history", scroll, list).flex_1().min_h_0());
     if total > 0 || page > 0 {
