@@ -290,7 +290,7 @@ impl LotteryApp {
 
     // 再次确认房间仍在配置中；正式模式先保存 next，再替换内存，落盘失败保留旧标记与输入草稿。
     // 预览只改内存。新置顶时回到列表顶部，房间仍须满足当前筛选条件。编辑已置顶房间的备注会保留阅读位置。
-    fn save_room_label(&mut self, room: u64, group: &str, note: &str, pinned: bool) -> Result<()> {
+    pub(crate) fn save_room_label(&mut self, room: u64, group: &str, note: &str, pinned: bool) -> Result<()> {
         ensure!(self.config.rooms.contains(&room), "房间已移除");
         let mut next = self.ui_preferences.clone();
         set_label(&mut next, room, group, note, pinned)?;

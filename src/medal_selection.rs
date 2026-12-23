@@ -512,7 +512,13 @@ impl MedalPanel {
                         (bounds.extend(Edges { left: px(2.), bottom: px(1.), ..Default::default() }), window.rem_size() * 0.75)
                     };
                     for (index, &color) in colors.iter().enumerate() {
-                        let mask = ContentMask { bounds: border_segment(outer, index, colors.len()) };
+                        let mut segment = border_segment(outer, index, colors.len());
+                        // 左侧描边向外溢出 2px；首段裁剪也向左扩展，保留完整外沿。
+                        if index == 0 {
+                            segment.origin.x -= px(2.);
+                            segment.size.width += px(2.);
+                        }
+                        let mask = ContentMask { bounds: segment };
                         window.with_content_mask(Some(mask), |window| {
                             window.paint_quad(outline(outer, color, Default::default())
                                 .corner_radii(radius).border_widths(px(2.)));

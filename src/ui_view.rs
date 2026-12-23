@@ -288,11 +288,11 @@ fn open_room_detail(snapshot: crate::model::RoomSnapshot, label: Option<crate::u
                             let _ = owner.update(cx, |ui, cx| ui.add_medal_room_to_monitor(uid, anchor, room, window, cx));
                         })));
                 }
-                let owner = owner.clone();
+                let pin_owner = owner.clone();
                 let pinned = label.as_ref().is_some_and(|v| v.pinned);
                 actions = actions.child(detail_action("置顶", Button::new("detail-toggle-pin").small()
                     .label(if pinned { "取消置顶" } else { "快速置顶" })
-                    .on_click(move |_, window, cx| { let _ = owner.update(cx, |ui, cx| {
+                    .on_click(move |_, window, cx| { let _ = pin_owner.update(cx, |ui, cx| {
                         let current = ui.ui_preferences.room_labels.get(&snapshot.source).cloned().unwrap_or_default();
                         let _ = ui.save_room_label(snapshot.source, &current.group, &current.note, !current.pinned);
                         ui.refresh(window, cx);
