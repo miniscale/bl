@@ -913,6 +913,7 @@ pub struct HistoryReader {
     summary: Option<Summary>,
     #[cfg(test)] aggregations: usize,
     #[cfg(test)] offset_rows: usize,
+    #[cfg(test)] forward_only: bool,
 }
 #[cfg(test)]
 // 仅测试使用的一次性入口；实际界面复用 HistoryReader，保留连接与翻页缓存。
@@ -979,9 +980,9 @@ pub fn page(&mut self,dir:&Path,query:&Query,time:u64)->Result<History> {
     // 读取器允许调用方只取一条，配置页的最小页长只约束用户设置。
     let limit=query.limit.clamp(1,crate::model::MAX_HISTORY_PAGE_SIZE as usize);
     result.page=query.page.min((result.total-1)/limit);
-    // 同页长的相邻页使用首尾键；跨页跳转或页长变化使用 LIMIT/OFFSET，并将超界页夹回末页。
+    // 相邻页优先使用游标；没有可用游标时从较近的一端读取。
     let seek = s.cursor.filter(|c| c.limit == limit && c.page.abs_diff(result.page) == 1);
-    let backwards = seek.is_some_and(|c| c.page > result.page);
+    let mut backwards = seek.is_some_and(|c| c.page > result.page);
     let membership=if fts {FTS_MATCHES} else if gram {GRAM_MATCHES} else {""};
     let filtered_format = format!("SELECT r.payload,p.updated,p.seq
         FROM lottery_search p INDEXED BY search_recent CROSS JOIN lottery_records r ON r.seq=p.seq{filter}{membership}");
@@ -999,11 +1000,21 @@ pub fn page(&mut self,dir:&Path,query:&Query,time:u64)->Result<History> {
             SELECT * FROM filtered WHERE updated=?{first} AND seq{seq_op}?{second}
             UNION ALL SELECT * FROM filtered WHERE updated{time_op}?{third}{order} LIMIT ?{fourth}")
     } else {
-        let offset = result.page * limit;
+        let start = result.page * limit;
+        // 反向扫描时只取末页实际长度，否则会带入上一页的记录。
+        let len = limit.min(result.total - start);
+        let tail = result.total - start - len;
+        backwards = tail < start;
+        #[cfg(test)] { backwards &= !self.forward_only; }
+        let (offset, order) = if backwards {
+            (tail, " ORDER BY p.updated ASC,p.seq DESC")
+        } else {
+            (start, HISTORY_ORDER)
+        };
         #[cfg(test)] { self.offset_rows += offset; }
         let first=args.len()+1;let second=first+1;
-        args.extend([Value::Integer(limit as i64), Value::Integer(offset as i64)]);
-        format!("{filtered_format}{HISTORY_ORDER} LIMIT ?{first} OFFSET ?{second}")
+        args.extend([Value::Integer(len as i64), Value::Integer(offset as i64)]);
+        format!("{filtered_format}{order} LIMIT ?{first} OFFSET ?{second}")
     };
     let mut next = None;
     result.rows = select_records(&tx, &sql, params_from_iter(&args), |row| {
@@ -1686,10 +1697,41 @@ mod tests {
             let result = reader.page(&dir.0, &query, 100)?;
             assert_eq!(result.rows, rows[page*20..(page+1)*20]);
         }
+        assert_eq!(reader.offset_rows, 49_000);
+        let nearest_steps = ROW_STEPS.get();
+        reader.forward_only = true;
+        reader.offset_rows = 0;
+        ROW_STEPS.set(0);
+        for page in 0..100 {
+            reader.summary.as_mut().unwrap().cursor = None;
+            query.page = page;
+            let result = reader.page(&dir.0, &query, 100)?;
+            assert_eq!(result.rows, rows[page*20..(page+1)*20]);
+        }
         assert_eq!(reader.offset_rows, 99_000);
         let offset_steps = ROW_STEPS.get();
-        eprintln!("2,000 records, 100 pages: seek {seek_steps} VS offset {offset_steps} SQLite VM steps");
+        eprintln!("2,000 records, 100 pages: seek {seek_steps}, nearest {nearest_steps}, forward {offset_steps} SQLite VM steps");
+        assert!(nearest_steps < offset_steps);
         assert!(seek_steps < offset_steps);
+        Ok(())
+    }
+
+    #[test]
+    fn history_tail_handles_ties_refresh_and_adjacent_seeks() -> Result<()> {
+        let dir = Sandbox::new();
+        let mut db = open(&dir.0)?;
+        let rows = (1..=11).map(|id| Record { updated: 42, ..row(id, "ended") }).collect::<Vec<_>>();
+        save(&mut db, &rows)?;
+        let mut reader = HistoryReader::default();
+        for (page, expected, cost) in [(usize::MAX, 3usize, 0usize), (2, 2, 0), (2, 2, 2),
+                                       (3, 3, 0), (0, 0, 0), (2, 2, 2), (1, 1, 0)] {
+            let q = Query { page, limit: 3, ..Default::default() };
+            let before = reader.offset_rows;
+            let actual = reader.page(&dir.0, &q, 100)?;
+            assert_eq!(actual.page, expected);
+            assert_eq!(actual.rows, rows[expected*3..((expected+1)*3).min(rows.len())]);
+            assert_eq!(reader.offset_rows - before, cost);
+        }
         Ok(())
     }
 
@@ -1722,17 +1764,17 @@ mod tests {
         check(&mut reader, &q, at+2, 13, 0)?;
         q.page = 2;
         q.limit = 3;
-        check(&mut reader, &q, at+2, 13, 6)?;
+        check(&mut reader, &q, at+2, 13, 4)?;
         q.page = 1;
         q.status = Some("ended");
         check(&mut reader, &q, at+2, 11, 3)?;
         save(&mut db, &[row(14, "ended")])?;
         q.page = 2;
-        check(&mut reader, &q, at+2, 12, 6)?;
+        check(&mut reader, &q, at+2, 12, 3)?;
         q.page = 0;
         check(&mut reader, &q, at+2, 12, 0)?;
         q.page = usize::MAX;
-        check(&mut reader, &q, at+2, 12, 9)?;
+        check(&mut reader, &q, at+2, 12, 0)?;
         Ok(())
     }
 

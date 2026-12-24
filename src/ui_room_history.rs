@@ -150,6 +150,22 @@ fn merge_times(current: Option<crate::model::StreamTimes>, stored: Option<crate:
     }
 }
 
+fn pair_sessions(rows: impl IntoIterator<Item = crate::model::StreamEvent>) -> Vec<(Option<u64>, Option<u64>, i64)> {
+    let mut sessions: Vec<(Option<u64>, Option<u64>, i64)> = Vec::new();
+    let mut chronological: std::collections::VecDeque<_> = rows.into_iter().collect();
+    while let Some(event) = chronological.pop_back() {
+        if event.live {
+            sessions.push((Some(event.observed_at), None, event.seq));
+        } else if let Some(session) = sessions.iter_mut().rev().find(|session| session.1.is_none()) {
+            session.1 = Some(event.observed_at);
+        } else {
+            sessions.push((None, Some(event.observed_at), event.seq));
+        }
+    }
+    sessions.reverse();
+    sessions
+}
+
 pub(super) fn summary_panel(
     state: &Rc<RefCell<RoomHistoryState>>,
     owner: Option<WeakEntity<LotteryApp>>,
@@ -205,15 +221,15 @@ pub(super) fn panel(
         .when_some(empty_message, |list, message| list.child(
             div().p_3().text_sm().text_color(if error { p.danger } else { p.muted }).child(text(message))
         ))
-        .when(!rows.is_empty(), |list| list.children(rows.into_iter().map(|event| {
-            let label = if event.live { "开播" } else { "下播" };
-            let timestamp = crate::model::local_timestamp(Some(event.observed_at));
-            row().id(("room-stream-event", u64::try_from(event.seq).unwrap_or_default())).gap_3().px_2().py_2()
-                .border_b_1().border_color(p.line)
-                .child(div().w(rems(4.)).flex_shrink_0().font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if event.live { p.green } else { p.muted }).child(text(label)))
-                .child(div().flex_1().min_w_0().child(text(if timestamp.is_empty() { "时间未知".to_owned() } else { timestamp })))
-        })));
+        .when(!rows.is_empty(), |list| {
+            list.children(pair_sessions(rows).into_iter().map(|(live, offline, seq)| {
+                let stamp = |value| crate::model::local_timestamp(value).to_string();
+                row().id(("room-stream-event", u64::try_from(seq).unwrap_or_default())).gap_2().px_2().py_2()
+                    .border_b_1().border_color(p.line)
+                    .child(text(format!("开播 {}", if live.is_some() { stamp(live) } else { "—".into() })).flex_1().min_w_0())
+                    .child(text(format!("下播 {}", if offline.is_some() { stamp(offline) } else { "进行中/未记录".into() })).flex_1().min_w_0())
+            }))
+        });
     let recent = times.map(|times| {
         let live = crate::model::local_timestamp(times.last_live).to_string();
         let offline = crate::model::local_timestamp(times.last_offline).to_string();
@@ -261,7 +277,15 @@ pub(super) fn panel(
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_times, summary, SummaryState};
+    use super::{merge_times, pair_sessions, summary, SummaryState};
+
+    #[test]
+    fn pairs_each_offline_event_with_its_preceding_live_session() {
+        let e = |seq, live, observed_at| crate::model::StreamEvent { seq, anchor: 9, room: 8, live, observed_at };
+        // 最新场次在前；行标识跟随开播事件，不是展示序号。
+        assert_eq!(pair_sessions([e(41, false, 400), e(32, true, 300), e(24, false, 200), e(17, true, 100)]),
+            vec![(Some(300), Some(400), 32), (Some(100), Some(200), 17)]);
+    }
 
     #[test]
     fn summary_uses_shared_battery_units() {

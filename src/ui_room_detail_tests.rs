@@ -209,13 +209,13 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                     let columns = DETAIL_COLUMNS.with_borrow(Clone::clone);
                     assert_eq!(columns.len(), 2, "room details render a left detail column and a right history column: {columns:?}");
                     assert!(columns[0].right() < columns[1].left(), "history belongs to the right of room details: {columns:?}");
-                    for required in ["房间号=20001", "主播=离线验证主播", "直播状态=直播中", "连接状态=监听中", "服务端开播时间=2024-01-01 08:00:00", "分组=常看分组", "备注=本地备注信息用于展示", "开播提醒=已开启"] {
+                    for required in ["房间号=20001", "开播时间=2024-01-01 08:00:00", "置顶=未置顶", "直播状态=直播中", "连接状态=监听中", "分组=常看分组", "备注=本地备注信息用于展示", "开播提醒=已开启"] {
                         assert!(lines.iter().any(|line| line == required), "detail should paint {required:?}; lines={lines:?}");
                     }
                     assert!(!lines.iter().any(|line| line.starts_with("原始房间号=") || line.starts_with("规范房间号=")),
                         "details expose exactly one canonical room number, not the configuration alias: {lines:?}");
                     let actions = DETAIL_ACTIONS.with_borrow(Clone::clone);
-                    for required in ["开播提醒", "编辑分组、备注和置顶"] {
+                    for required in ["开播提醒", "置顶", "编辑分组、备注和置顶"] {
                         assert!(actions.iter().any(|(label, _)| label == required),
                             "details must expose the shared setting action {required:?}: {actions:?}");
                     }

@@ -499,26 +499,14 @@ impl MedalPanel {
             // 高亮开启后，普通勾选只由复选框表示，以免主题色与高亮混淆。
             return item.border_color(c.line);
         }
-        let cards = self.view_mode == ViewMode::Cards;
         // 各颜色绘制同一条完整轮廓，再用水平分区裁剪。圆角只出现在外侧，覆盖层不影响行高和框选边界。
         item.border_color(transparent_black()).child(
             canvas(
                 |_, _, _| (),
                 move |bounds, _, window, _| {
-                    let (outer, radius) = if cards {
-                        (bounds.dilate(px(1.)), window.rem_size() * 0.75)
-                    } else {
-                        // 列表的高亮轮廓跟随面板圆角；左/下侧扩展量保留描边外溢空间。
-                        (bounds.extend(Edges { left: px(2.), bottom: px(1.), ..Default::default() }), window.rem_size() * 0.75)
-                    };
+                    let (outer, radius) = (bounds, window.rem_size() * 0.75);
                     for (index, &color) in colors.iter().enumerate() {
-                        let mut segment = border_segment(outer, index, colors.len());
-                        // 左侧描边向外溢出 2px；首段裁剪也向左扩展，保留完整外沿。
-                        if index == 0 {
-                            segment.origin.x -= px(2.);
-                            segment.size.width += px(2.);
-                        }
-                        let mask = ContentMask { bounds: segment };
+                        let mask = ContentMask { bounds: border_segment(outer, index, colors.len()) };
                         window.with_content_mask(Some(mask), |window| {
                             window.paint_quad(outline(outer, color, Default::default())
                                 .corner_radii(radius).border_widths(px(2.)));
