@@ -1,10 +1,14 @@
 name: Build and Release
 
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
+    inputs:
+      target:
+        required: true
+        type: string
+      parent:
+        required: true
+        type: string
 
 # Build scripts never receive a repository write token.
 permissions:
@@ -15,37 +19,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  visibility:
-    name: Temporarily make repository public
+  validate:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 2
     permissions:
-      contents: read
-    outputs:
-      managed: ${{ steps.public.outputs.managed }}
+      actions: read
     env:
-      GH_REPO: ${{ github.repository }}
-
+      GH_TOKEN: ${{ github.token }}
+      PARENT: ${{ inputs.parent }}
+      TARGET: ${{ inputs.target }}
     steps:
-      - name: Make repository public when an admin token is configured
-        id: public
-        shell: pwsh
-        env:
-          VISIBILITY_TOKEN: ${{ secrets.GH_VISIBILITY_TOKEN }}
+      - name: Reject stale or unrelated dispatches
+        shell: bash
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:VISIBILITY_TOKEN)) {
-            "managed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-            Write-Warning 'GH_VISIBILITY_TOKEN is not configured; keeping the current repository visibility.'
-            exit 0
-          }
-          "managed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          $env:GH_TOKEN = $env:VISIBILITY_TOKEN
-          gh api --method PATCH "repos/$env:GH_REPO" -f visibility=public
-          if ($LASTEXITCODE -ne 0) { throw "Could not make $env:GH_REPO public." }
+          set -euo pipefail
+          [[ $PARENT =~ ^[1-9][0-9]*$ && $TARGET == "$GITHUB_SHA" ]]
+          api="repos/$GITHUB_REPOSITORY"
+          parent=$(gh api "$api/actions/runs/$PARENT" --jq '[.event,.path,.head_branch,.head_sha,.status]|join(":")')
+          [[ $parent == "push:.github/workflows/prepare.yml:main:$GITHUB_SHA:in_progress" ]]
+          [[ $(gh api "$api" --jq .visibility) == public ]]
 
   build:
     name: Windows x64 Build and Package
-    needs: visibility
+    needs: validate
     runs-on: windows-latest
     timeout-minutes: 90
     permissions:
@@ -61,6 +58,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       # Official ref: https://api.github.com/repos/dtolnay/rust-toolchain/git/ref/heads/stable
@@ -191,6 +189,7 @@ jobs:
             release-artifact/release-notes.md
             release-artifact/release-artifact-manifest.json
           if-no-files-found: error
+          retention-days: 1
 
   publish:
     name: Publish GitHub Release
@@ -352,24 +351,23 @@ jobs:
             throw "Unable to determine whether release $tag exists (HTTP $($releaseQuery.Status)); refusing to create or overwrite a release. Output: $($releaseQuery.Raw)"
           }
 
-  restore-private:
-    name: Restore private repository visibility
-    if: always() && needs.visibility.outputs.managed == 'true'
-    needs:
-      - visibility
-      - build
-      - publish
+  cleanup-handoff:
+    name: Remove published release handoff
+    needs: [build, publish]
+    if: success() && needs.publish.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: read
-    env:
-      GH_REPO: ${{ github.repository }}
-      GH_TOKEN: ${{ secrets.GH_VISIBILITY_TOKEN }}
-
+      actions: write
     steps:
-      - name: Make repository private
-        shell: pwsh
+      # Keep actions: write isolated from the build and publish jobs.
+      - name: Delete only this build's artifact by ID
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
         run: |
-          gh api --method PATCH "repos/$env:GH_REPO" -f visibility=private
-          if ($LASTEXITCODE -ne 0) { throw "Could not restore $env:GH_REPO to private visibility." }
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" --silent || {
+            echo '::warning::Artifact cleanup failed; the one-day retention policy still applies.'
+          }

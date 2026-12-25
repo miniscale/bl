@@ -1,0 +1,17 @@
+name: Build and Release
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        required: true
+        type: string
+      parent:
+        required: true
+        type: string
+permissions: {}
+jobs:
+  placeholder:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 1

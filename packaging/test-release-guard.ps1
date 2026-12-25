@@ -17,7 +17,7 @@ $runIndex = [Array]::IndexOf($workflowLines, '        run: |', $stepIndex)
 if ($runIndex -lt 0) { throw 'Release publish run block was not found.' }
 $runEnd = $workflowLines.Count
 for ($index = $runIndex + 1; $index -lt $workflowLines.Count; $index++) {
-  if ($workflowLines[$index] -match '^      - name:') {
+  if ($workflowLines[$index] -match '^ {0,9}\S') {
     $runEnd = $index
     break
   }

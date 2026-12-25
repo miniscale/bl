@@ -1,0 +1,98 @@
+name: Prepare release
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: prepare-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    env:
+      API: repos/${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify deployment before exposing any source
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(gh api "$API" --jq '[.default_branch,.visibility]|join(":")') == master:private ]] || {
+            echo '::error::Expected private repo with master default. If another build owns visibility, retry this latest push after it finishes.'; exit 1;
+          }
+          [[ $(gh api "$API/branches/main" --jq .commit.sha) == "$GITHUB_SHA" ]]
+          expected=$(gh api "$API/contents/packaging/master-release.yml?ref=$GITHUB_SHA" --jq .sha)
+          actual=$(gh api "$API/contents/.github/workflows/release.yml?ref=master" --jq .sha)
+          [[ -n $expected && $actual == "$expected" ]] || { echo '::error::Install the exact dispatch stub on master first.'; exit 1; }
+          [[ $(gh api "$API/actions/workflows/release.yml" --jq .state) == active ]]
+          echo 'ready=yes' >> "$GITHUB_OUTPUT"
+
+  dispatch:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 127
+    env:
+      API: repos/${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Open temporary public window
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ secrets.GH_VISIBILITY_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${GH_TOKEN:?Missing GH_VISIBILITY_TOKEN}"
+          [[ $(gh api "$API" --jq .visibility) == private ]]
+          gh api -X PATCH "$API" -f visibility=public --silent
+          [[ $(gh api "$API" --jq .visibility) == public ]]
+
+      - name: Dispatch and monitor the exact release run
+        timeout-minutes: 123
+        shell: bash
+        run: |
+          set -euo pipefail
+          run=$(gh api -X POST "$API/actions/workflows/release.yml/dispatches" \
+            -H 'X-GitHub-Api-Version: 2026-03-10' -f ref=main \
+            -f "inputs[target]=$GITHUB_SHA" -f "inputs[parent]=$GITHUB_RUN_ID" --jq .workflow_run_id)
+          [[ $run =~ ^[1-9][0-9]*$ ]]
+          echo "Worker: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
+          while (( SECONDS < 7200 )); do
+            result=$(gh api "$API/actions/runs/$run" --jq 'if .status == "completed" then .conclusion else "pending" end')
+            case "$result" in
+              success) exit 0 ;;
+              pending) sleep 30 ;;
+              *) echo "::error::Release run ended: $result"; exit 1 ;;
+            esac
+          done
+          gh api -X POST "$API/actions/runs/$run/cancel" --silent || true
+          echo '::error::Public window expired; closing it.'; exit 1
+
+  restore-private:
+    needs: [prepare, dispatch]
+    if: always() && needs.prepare.outputs.ready == 'yes' && needs.dispatch.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Restore and verify private visibility
+        env:
+          API: repos/${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GH_VISIBILITY_TOKEN }}
+        shell: bash
+        run: |
+          if [[ $(gh api "$API" --jq .visibility) == private ]]; then exit 0; fi
+          for i in 1 2 3; do
+            if gh api -X PATCH "$API" -f visibility=private --silent && [[ $(gh api "$API" --jq .visibility) == private ]]; then exit 0; fi
+            sleep 5
+          done
+          echo '::error::Restore private visibility manually now.'; exit 1
