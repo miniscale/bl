@@ -110,8 +110,16 @@ fn read_page(db: &Connection, filter: Option<Stage>, page: usize) -> Result<Clai
     let (select, from, stage) = query_parts(&tx)?;
     let from = format!("{from} AND (?1 IS NULL OR {stage}=?1)");
     let code = filter.map(|s| s as i64);
-    let total: usize =
-        tx.query_row(&format!("SELECT count(*) {from}"), [code], |row| row.get(0))?;
+    // 全部进度下每条中奖恰好对应一行，直接用状态索引计数，不逐条查跟进附表。
+    let total: usize = if let Some(code) = code {
+        tx.query_row(&format!("SELECT count(*) {from}"), [code], |row| row.get(0))?
+    } else {
+        tx.query_row(
+            "SELECT count(*) FROM lottery_records WHERE status='win'",
+            [],
+            |row| row.get(0),
+        )?
+    };
     let page = page.min(total.saturating_sub(1) / PAGE_SIZE);
     let mut stmt = tx.prepare(&format!(
         "{select} {from} ORDER BY r.updated DESC,r.seq LIMIT ?2 OFFSET ?3"
@@ -301,6 +309,11 @@ mod tests {
             note: "另一账号已到账".into(),
         };
         write(&mut db, &other, &other_draft)?;
+        let mixed = read_page(&db, None, usize::MAX)?;
+        assert_eq!((mixed.total, mixed.page, mixed.rows.len()), (2, 0, 2));
+        assert_eq!(mixed.rows[0].claim, Claim::default());
+        assert_eq!(mixed.rows[1].claim, other_draft);
+        assert_eq!(read_page(&db, Some(Stage::Done), 0)?.total, 1);
         let draft = Claim {
             stage: Stage::Waiting,
             note: "📦收".repeat(100),

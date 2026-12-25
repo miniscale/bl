@@ -431,6 +431,23 @@ fn merge_preserves_anchor_and_counts_consecutive_diagnostics_in_window() {
     );
 }
 
+#[test]
+fn merge_requires_equal_request_templates() {
+    let mut logs = LogBuffer::default();
+    let now = Instant::now();
+    for (id, template) in [(1, Some("GET ?a")), (2, Some("GET ?b")), (3, Some("GET ?b")), (4, None)] {
+        let request = super::RequestInfo { id, encoding: "GET", endpoint: None, kind: Poll, fields: 1, lookup: Default::default() };
+        logs.push_template(Start(Poll), "准备请求", id, now, Some(request), None, template.map(Arc::from));
+    }
+    assert_eq!(logs.len(), 3);
+    assert_eq!(logs[0].request_template.as_deref(), Some("GET ?a"));
+    assert_eq!(logs[1].request_template.as_deref(), Some("GET ?b"));
+    assert_eq!(logs[1].id, 2);
+    assert_eq!(logs[1].request.unwrap().id, 3);
+    assert!(logs[1].ends_with("×2"));
+    assert!(logs[2].request_template.is_none());
+}
+
 // 缩小容量后先淘汰网络诊断，重要行也受总额度约束；切回普通保留后恢复队首淘汰。
 #[test]
 fn priority_keeps_important_rows_under_load_and_respects_hot_limit_changes() {

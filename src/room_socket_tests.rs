@@ -9,6 +9,19 @@ const PERIOD: Duration = Duration::from_millis(100);
 type Events = mpsc::Receiver<(u64, u64, SocketEvent)>;
 type Peer = WebSocketStream<DuplexStream>;
 
+#[test]
+fn handshake_preserves_upgrade_headers_without_sending_credentials() {
+    let request = handshake_request("wss://first.bilibili.com/sub").unwrap();
+    assert_eq!(request.uri().path(), "/sub");
+    let headers = request.headers();
+    assert_eq!(headers["upgrade"], "websocket");
+    assert_eq!(headers["origin"], "https://live.bilibili.com");
+    assert_eq!(headers["user-agent"], concat!("BiliLotteryRust/", env!("CARGO_PKG_VERSION")));
+    assert!(headers.contains_key("sec-websocket-key"));
+    assert!(!headers.contains_key("cookie"));
+    assert!(!headers.contains_key("sec-ch-ua"));
+}
+
 // 固定房间和连接代次，接收辅助函数逐次断言这两个值，避免事件内容正确却投递到另一连接的假通过。
 fn mock_session() -> (Session, Events) {
     let (sender, receiver) = mpsc::channel(8);
@@ -155,7 +168,7 @@ fn reset_is_reported_once_and_retry_rotates_only_among_trusted_hosts() {
     let log = &state.logs[0];
     assert_eq!(log.event, LogEvent::Always);
     assert_eq!(log.matches("10054").count(), 1);
-    assert!(log.contains("弹幕接收") && log.contains("3 秒后") && log.contains("继续轮询"));
+    assert!(log.contains("弹幕接收") && log.contains("8 秒后") && log.contains("继续轮询"));
     assert!(!retry.ready());
     let info = json!({"host_list":[
         {"host":"first.bilibili.com"}, {"host":"first.bilibili.com","wss_port":443},
@@ -173,7 +186,7 @@ fn reset_is_reported_once_and_retry_rotates_only_among_trusted_hosts() {
 
 // 每轮都模拟连接已打开四个周期。只在最后一轮补上心跳回复，验证退避从上限回到下限。
 #[test]
-fn rapid_resets_back_off_until_heartbeat_is_stable() {
+fn normal_closes_back_off_until_heartbeat_is_stable() {
     let mut previous = 0;
     for expected in [3, 6, 12, 24, 48, 60, 60, 3] {
         let (mut session, _) = mock_session();
@@ -187,4 +200,24 @@ fn rapid_resets_back_off_until_heartbeat_is_stable() {
         assert_eq!(retry.delay, expected);
         previous = retry.delay;
     }
+}
+
+#[test]
+fn socket_reset_backs_off_separately_until_stable() {
+    let mut previous = 0;
+    for expected in [8, 16, 32, 64, 120, 120, 8] {
+        let (mut session, _) = mock_session();
+        session.opened = Some(Instant::now() - HEARTBEAT * 4);
+        if previous == 120 && expected == 8 { session.last_reply = Some(Instant::now()); }
+        let reset = WsError::Io(io::Error::from(io::ErrorKind::ConnectionReset));
+        let error = anyhow::Error::new(reset).context("socket receive");
+        let SocketEvent::Closed(retry, _) = session.closed(previous, Err(error)) else { panic!() };
+        assert_eq!(retry.delay, expected);
+        previous = retry.delay;
+    }
+    let (mut session, _) = mock_session();
+    session.opened = None;
+    let error = anyhow::Error::new(io::Error::from_raw_os_error(10054)).context("node lookup");
+    let SocketEvent::Closed(retry, _) = session.closed(0, Err(error)) else { panic!() };
+    assert_eq!(retry.delay, 30);
 }

@@ -3,7 +3,7 @@
 //! 只保留认证、心跳回复和抽奖相关事件。聊天消息只解析命令名，不保留完整消息树。
 //! 包数量、递归深度、累计解压量与输出事件数各自设限，避免嵌套压缩放大资源占用。
 use anyhow::{bail, ensure, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::io::Read;
 // 原始单批和每层输入最多 4 MiB，嵌套各层展开的字节还要累计扣减同一个预算。
@@ -32,7 +32,33 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<(u32, Value)>> {
 }
 // 非业务弹幕只取命令名，未出现 cmd 按空串处理；无效 JSON 仍使本批失败，不静默吞掉协议损坏。
 #[derive(Deserialize)]
-struct Command { #[serde(default)] cmd: String }
+struct Command { #[serde(default, deserialize_with = "is_lottery")] cmd: bool }
+// 直接匹配借用的命令名，普通聊天无需分配 String。非字符串仍须消费完整值，不能吞掉解析错误。
+fn is_lottery<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<bool, D::Error> {
+    use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+    struct Match;
+    impl<'de> Visitor<'de> for Match {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("JSON command") }
+        fn visit_str<E>(self, s: &str) -> Result<bool, E> {
+            Ok(s.contains("ANCHOR_LOT") || s.contains("RED_POCKET"))
+        }
+        fn visit_unit<E>(self) -> Result<bool, E> { Ok(false) }
+        fn visit_bool<E>(self, _: bool) -> Result<bool, E> { Ok(false) }
+        fn visit_i64<E>(self, _: i64) -> Result<bool, E> { Ok(false) }
+        fn visit_u64<E>(self, _: u64) -> Result<bool, E> { Ok(false) }
+        fn visit_f64<E>(self, _: f64) -> Result<bool, E> { Ok(false) }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(false)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(false)
+        }
+    }
+    deserializer.deserialize_any(Match)
+}
 fn parse(bytes: &[u8], depth: usize, budget: &mut usize, packets: &mut usize, out: &mut Vec<(u32, Value)>) -> Result<()> {
     // 深度从零开始；每层先验证尺寸，随后只在完整且合法的包头范围内切片。
     ensure!(depth <= 4 && bytes.len() <= MAX, "数据包超过限制");
@@ -66,7 +92,7 @@ fn parse(bytes: &[u8], depth: usize, budget: &mut usize, packets: &mut usize, ou
         else if op == 5 {
             // 先只反序列化命令名，命中抽奖或红包后才为整条消息构建 JSON 树。
             let command: Command = serde_json::from_slice(data)?;
-            if command.cmd.contains("ANCHOR_LOT") || command.cmd.contains("RED_POCKET") {
+            if command.cmd {
                 push_event(op, data, out)?;
             }
         }
@@ -88,6 +114,16 @@ fn push_event(op: u32, data: &[u8], out: &mut Vec<(u32, Value)>) -> Result<()> {
     use super::*;
     #[test] fn roundtrip() { let b = encode(5, br#"{"cmd":"ANCHOR_LOT_START"}"#); assert_eq!(decode(&b).unwrap()[0].1["cmd"], "ANCHOR_LOT_START"); }
     #[test] fn discard_chat() { assert!(decode(&encode(5, br#"{"cmd":"DANMU_MSG","info":[1,2]}"#)).unwrap().is_empty()); }
+    #[test] fn discard_non_string_command_without_failing_batch() {
+        for body in [br#"{"cmd":7}"#.as_slice(), br#"{"cmd":null}"#, br#"{}"#] {
+            assert!(decode(&encode(5, body)).unwrap().is_empty());
+        }
+        let mut batch = encode(5, br#"{"cmd":{"nested":[1]}}"#);
+        batch.extend(encode(5, br#"{"cmd":["RED_POCKET"]}"#));
+        batch.extend(encode(5, br#"{"cmd":"RED\u005fPOCKET"}"#));
+        assert_eq!(decode(&batch).unwrap().len(), 1);
+        assert!(decode(&encode(5, br#"{"cmd":}"#)).is_err());
+    }
     #[test] fn malformed() { let mut b = encode(5, b"{}"); b[3] = 255; assert!(decode(&b).is_err()); assert!(decode(&[0; 5]).is_err()); }
     // 心跳也占输出名额，这批数据会先触发事件数限制，不能单独验证协议包计数上限。
     #[test] fn packet_limit() { let b = encode(3, &[]).repeat(4097); assert!(decode(&b).is_err()); }

@@ -2,6 +2,7 @@
 //!
 //! 图片下载仅在后台派发通知时执行，来源限制为 Bilibili 官方图片域，
 //! 有界读取、解码为小尺寸 PNG 并原子落盘；相同地址后续直接命中缓存。
+use crate::medal_avatar::{is_https_cdn_url, IMAGE_ACCEPT};
 use anyhow::{ensure, Context, Result};
 use image::{ImageFormat, ImageReader};
 use std::{
@@ -30,15 +31,17 @@ fn cache_path(directory: &Path, source: &str) -> PathBuf {
 
 fn official_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
-        let url = attempt.url();
-        let official = url.scheme() == "https"
-            && url.host_str().is_some_and(|host| host == "hdslb.com" || host.ends_with(".hdslb.com"));
-        if attempt.previous().len() >= 3 || !official {
-            attempt.stop()
-        } else {
+        if can_follow_image_redirect(attempt.url(), attempt.previous().len()) {
             attempt.follow()
+        } else {
+            attempt.stop()
         }
     })
+}
+
+fn can_follow_image_redirect(url: &url::Url, previous: usize) -> bool {
+    // reqwest 将当前请求也列入历史，首次跳转时 previous 为 1。
+    previous < 3 && is_https_cdn_url(url)
 }
 
 fn valid_png(path: &Path) -> bool {
@@ -171,40 +174,14 @@ async fn fetch(directory: &Path, source: &str) -> Result<PathBuf> {
         .timeout(Duration::from_secs(5))
         .connect_timeout(Duration::from_secs(3))
         // B 站 CDN 的部分图片会先跳到同一官方域名的 HTTPS 地址；只允许
-        // 官方 HTTPS 域名内最多三次跳转，避免把图片地址变成开放重定向。
+        // 官方 HTTPS 域名内最多两次跳转；不把上一跳的地址和查询串放入 Referer。
         .redirect(official_redirect_policy())
+        .referer(false)
         .retry(reqwest::retry::never())
         .pool_max_idle_per_host(1)
-        .user_agent("BiliLotteryRust/0.6 prize-image-cache")
+        .user_agent(concat!("BiliLotteryRust/", env!("CARGO_PKG_VERSION")))
         .build()?;
-    let mut response = None;
-    let mut last_error = None;
-    for attempt in 0..3 {
-        match client
-            .get(&normalized)
-            .header(reqwest::header::ACCEPT, "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-            .send()
-            .await
-        {
-            Ok(result) => {
-                response = Some(result.error_for_status()?);
-                break;
-            }
-            Err(error) => {
-                last_error = Some(error);
-                if attempt < 2 {
-                    tokio::time::sleep(Duration::from_millis(120 * (attempt + 1) as u64)).await;
-                }
-            }
-        }
-    }
-    let mut response = response.ok_or_else(|| last_error.expect("image request must have an error"))?;
-    ensure!(response.content_length().is_none_or(|size| size <= MAX_BYTES as u64), "奖品图片响应超过大小限制");
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(bytes.len().saturating_add(chunk.len()) <= MAX_BYTES, "奖品图片响应超过大小限制");
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = download(&client, &normalized).await?;
     let png = normalized_png(&bytes)?;
     fs::create_dir_all(directory).context("创建奖品图片缓存目录失败")?;
     // Windows 上 rename 不能覆盖损坏的旧缓存；有效新图片已经下载并解码后才移除旧文件。
@@ -212,6 +189,29 @@ async fn fetch(directory: &Path, source: &str) -> Result<PathBuf> {
     crate::store::atomic_write(&target, &png)?;
     prune_cache(directory, &target);
     Ok(target)
+}
+
+async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
+    let mut attempt = 1;
+    let mut response = loop {
+        match client.get(url).header(reqwest::header::ACCEPT, IMAGE_ACCEPT).send().await {
+            Ok(result) => break result,
+            // 仅重试连接/超时错误；收到 HTTP 响应（包括限流、未跟随的跳转）后不再尝试。
+            Err(error) if attempt < 3 && (error.is_connect() || error.is_timeout()) => {
+                tokio::time::sleep(Duration::from_millis(120 * attempt)).await;
+                attempt += 1;
+            }
+            Err(error) => return Err(error.without_url().into()),
+        }
+    };
+    ensure!(response.status().is_success(), "奖品图片请求失败（HTTP {}）", response.status().as_u16());
+    ensure!(response.content_length().is_none_or(|size| size <= MAX_BYTES as u64), "奖品图片响应超过大小限制");
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(bytes.len().saturating_add(chunk.len()) <= MAX_BYTES, "奖品图片响应超过大小限制");
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 async fn cached_image_async(directory: &Path, source: &str) -> Option<PathBuf> {
@@ -247,6 +247,10 @@ pub fn cached_image(directory: &Path, source: &str) -> Option<PathBuf> {
     runtime.shutdown_background();
     result
 }
+
+#[cfg(test)]
+#[path = "prize_image_request_tests.rs"]
+mod request_tests;
 
 #[cfg(test)]
 mod tests {

@@ -107,14 +107,40 @@ impl LotteryApp {
         self.backup_sync.busy=true;
         let task=cx.background_executor().spawn(async move{
             let dir=store::dir();let _safety=crate::database::backup(&dir)?;let loaded=bundle::capture(&dir,&options)?;let path=bundle::write(&dir,&loaded)?;
-            let traffic=remote.map(|config|webdav_sync::upload_bundle(&config,&loaded)).transpose()?;
-            Ok::<_,anyhow::Error>((path,traffic))
+            Ok::<_,anyhow::Error>((path,loaded))
         });
-        cx.spawn(async move|weak,cx|{let result=task.await;let _=weak.update(cx,|ui,cx|{
-            ui.backup_sync.busy=false;
-            match result {Ok((path,traffic))=>{ui.backup_sync.last_path=path.to_string_lossy().into_owned();ui.backup_sync.message=format!("可选备份包已保存：{}{}",path.display(),traffic.map(|t|format!("；WebDAV对象{}个，上传{}字节，下载{}字节",t.objects,t.uploaded,t.downloaded)).unwrap_or_default());ui.backup_sync.failed=false;},Err(e)=>{ui.backup_sync.message=format!("可选备份失败；已生成的本地副本保留：{e:#}");ui.backup_sync.failed=true;}}
-            cx.notify();
-        });}).detach();cx.notify();
+        cx.spawn(async move|weak,cx|{
+            let (path,loaded)=match task.await {
+                Ok(local)=>local,
+                Err(e)=>{
+                    let _=weak.update(cx,|ui,cx|{
+                        ui.backup_sync.busy=false;
+                        ui.backup_sync.message=format!("可选备份失败；已生成的本地副本保留：{e:#}");
+                        ui.backup_sync.failed=true;
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let _=weak.update(cx,|ui,cx|{
+                ui.backup_sync.last_path=path.to_string_lossy().into_owned();
+                ui.backup_sync.message=format!("可选备份包已保存：{}",path.display());
+                ui.backup_sync.failed=false;
+                ui.backup_sync.busy=remote.is_some();
+                cx.notify();
+            });
+            let Some(config)=remote else{return;};
+            let upload=cx.background_executor().spawn(async move{webdav_sync::upload_bundle(&config,&loaded)}).await;
+            let _=weak.update(cx,|ui,cx|{
+                ui.backup_sync.busy=false;
+                ui.backup_sync.failed=upload.is_err();
+                ui.backup_sync.message=match upload {
+                    Ok(t)=>format!("可选备份包已保存：{}；WebDAV对象{}个，上传{}字节，下载{}字节",path.display(),t.objects,t.uploaded,t.downloaded),
+                    Err(e)=>format!("WebDAV 上传失败：{e:#}；本地备份包已保存：{}",path.display()),
+                };
+                cx.notify();
+            });
+        }).detach();cx.notify();
     }
     fn preview_backup_bundle(&mut self,remote:bool,cx:&mut Context<Self>){
         if self.sync_disabled(cx){return;}
@@ -156,7 +182,7 @@ impl LotteryApp {
                 ui.shared.lock().unwrap().configure_logs(Arc::new(config.clone()));
                 ui.account_client.set_gaps(&config);ui.config=config;
                 ui.ui_preferences=Preferences::load(&store::dir())?;ui.sync_form(window,cx);ui.sync_json(window,cx);
-                Theme::change(theme_mode(&ui.config,window.appearance()),Some(window),cx);apply_theme(&ui.config,cx);window.set_rem_size(px(ui.config.ui_font_size as f32*16./14.));
+                Theme::change(theme_mode(&ui.config,window.appearance()),Some(window),cx);apply_theme(&ui.config,cx);window.set_rem_size(px(crate::ui_layout::rem_size(ui.config.ui_font_size)));
                 ui.medal_panel.update(cx,|p,cx|p.reset(window,cx))?;Ok(())
             })();
             if let Err(e)=reload{ui.backup_sync.message=format!("数据处理已结束，但界面重载失败：{e:#}。监控保持暂停；请重启后核对，不要再次应用。");ui.backup_sync.failed=true;ui.backup_sync.poisoned=true;cx.notify();return;}

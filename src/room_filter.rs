@@ -63,6 +63,27 @@ pub(super) struct RoomRow {
     pub connection: Connection,
 }
 
+/// 按配置顺序原位更新，仅复制变化的快照。后台暂时缺行时清除包括 UID 和开播时间在内的旧状态。
+pub(super) fn sync_rooms(rows: &mut Vec<RoomSnapshot>, ids: &[u64], rooms: &[RoomSnapshot]) -> bool {
+    let mut changed = rows.len() != ids.len();
+    rows.resize_with(ids.len(), RoomSnapshot::default);
+    let ordered = ids.iter().copied().eq(rooms.iter().map(|room| room.source));
+    let index = (!ordered).then(|| rooms.iter().map(|room| (room.source, room))
+        .collect::<std::collections::HashMap<_, _>>());
+    for (i, (row, &id)) in rows.iter_mut().zip(ids).enumerate() {
+        let pending = RoomSnapshot { source: id, id, ..Default::default() };
+        let next = match &index {
+            None => &rooms[i],
+            Some(index) => index.get(&id).copied().unwrap_or(&pending),
+        };
+        if row != next {
+            row.clone_from(next);
+            changed = true;
+        }
+    }
+    changed
+}
+
 impl RoomFilter {
     pub(super) fn active(self, search: &str) -> bool {
         self != Self::default() || !search.trim().is_empty()
@@ -81,20 +102,20 @@ impl RoomFilter {
     // 无筛选直接返回配置数量，避免后台快照尚未追上配置时出现“房间数忽多忽少”。
     pub(super) fn count_configured(
         self,
-        ids: &[u64],
+        ids: impl Iterator<Item = u64>,
         rooms: &[RoomSnapshot],
         running: bool,
         search: &str,
     ) -> usize {
         if !self.active(search) {
-            return ids.len();
+            return ids.count();
         }
         let by_id: std::collections::HashMap<_, _> =
             rooms.iter().map(|room| (room.source, room)).collect();
         let matches = self.matcher(running, search);
-        ids.iter()
+        ids
             .enumerate()
-            .filter_map(|(index, &id)| {
+            .filter_map(|(index, id)| {
                 let pending = RoomSnapshot {
                     source: id,
                     id,
@@ -174,6 +195,28 @@ mod tests {
             connected,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn sync_only_replaces_changed_rows_and_clears_missing_metadata() {
+        let mut rooms = sample();
+        rooms[0].name = "主播".into();
+        rooms[4].anchor = 42;
+        rooms[4].live_time = Some("10:00".into());
+        let ids = rooms.each_ref().map(|room| room.source);
+        let mut rows = vec![];
+        assert!(sync_rooms(&mut rows, &ids, &rooms));
+        let name = rows[0].name.as_ptr();
+        rooms[1].connected = true;
+        assert!(sync_rooms(&mut rows, &ids, &rooms));
+        assert_eq!(name, rows[0].name.as_ptr());
+        assert_eq!(rows, rooms);
+        assert!(sync_rooms(&mut rows, &ids, &rooms[..4]));
+        assert_eq!(rows[4], RoomSnapshot { source: 1004, id: 1004, ..Default::default() });
+        rooms.swap(0, 1);
+        assert!(!sync_rooms(&mut rows, &ids, &rooms[..4]));
+        assert!(sync_rooms(&mut rows, &[], &rooms));
+        assert!(rows.is_empty());
     }
 
     #[test]
@@ -257,7 +300,7 @@ mod tests {
                      expected| {
             assert_eq!(filter.rows(dashboard, running, search).len(), expected);
             assert_eq!(
-                filter.count_configured(&ids, rooms, running, search),
+                filter.count_configured(ids.iter().copied(), rooms, running, search),
                 expected
             );
         };

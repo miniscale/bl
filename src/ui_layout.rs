@@ -68,7 +68,20 @@ impl Palette {
     }
 }
 
-/// 按 14 号字折算，保证侧栏、表头和实际内容使用同一宽度基准。
+const BASE_FONT_SIZE: f32 = 14.;
+const BASE_REM_SIZE: f32 = 16.;
+
+/// 使用已应用的配置字号，将布局基准尺寸缩放到逻辑像素。
+pub(crate) fn font_scale(font_size: u64) -> f32 {
+    font_size as f32 / BASE_FONT_SIZE
+}
+
+/// 保留窗口原有的先乘后除顺序。
+pub(crate) fn rem_size(font_size: u64) -> f32 {
+    font_size as f32 * BASE_REM_SIZE / BASE_FONT_SIZE
+}
+
+/// 按基准字号折算，保证侧栏、表头和实际内容使用同一宽度基准。
 pub fn sidebar_width(collapsed: bool) -> f32 {
     if collapsed { 64. } else { 188. }
 }
@@ -485,10 +498,21 @@ mod tests {
     }
 
     #[test]
+    fn font_metrics_match_original_formulas_for_all_supported_sizes() {
+        let default_size = crate::model::Config::default().ui_font_size;
+        assert_eq!(font_scale(default_size), 1.);
+        assert_eq!(rem_size(default_size), 16.);
+        for size in crate::model::MIN_UI_FONT_SIZE..=crate::model::MAX_UI_FONT_SIZE {
+            assert_eq!(font_scale(size), size as f32 / 14.);
+            assert_eq!(rem_size(size), size as f32 * 16. / 14.);
+        }
+    }
+
+    #[test]
     fn page_width_tracks_sidebar_and_scaled_fonts() {
         assert_eq!(content_width(1200., 1., false), 972.);
         assert_eq!(content_width(1200., 1., true), 1096.);
-        let scale = crate::model::MAX_UI_FONT_SIZE as f32 / 14.;
+        let scale = font_scale(crate::model::MAX_UI_FONT_SIZE);
         let minimum = crate::model::MIN_WINDOW_WIDTH as f32;
         let width = content_width(minimum, scale, false);
         assert!((510.0..530.0).contains(&width));
@@ -502,7 +526,7 @@ mod tests {
         assert_eq!(record_grid(948., 1., 8.), (3, 932. / 3.));
         assert_eq!(record_grid(948., 1., 24.), (2, 462.));
         assert_eq!(record_grid(708., 1., 8.), (2, 350.));
-        assert_eq!(record_grid(636., crate::model::MAX_UI_FONT_SIZE as f32 / 14., 8.).0, 1);
+        assert_eq!(record_grid(636., font_scale(crate::model::MAX_UI_FONT_SIZE), 8.).0, 1);
         assert_eq!(record_grid(1668., 1., 8.).0, 5);
         assert_eq!(record_grid(0., 1., 8.), (1, 0.));
     }

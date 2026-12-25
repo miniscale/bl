@@ -240,7 +240,59 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          Set-StrictMode -Version Latest
+
+          function Invoke-GhApiWithStatus {
+            param([Parameter(Mandatory)][string]$Endpoint)
+            $rawLines = @(& gh api $Endpoint --include 2>&1 | ForEach-Object { $_.ToString() })
+            $exitCode = $LASTEXITCODE
+            $raw = $rawLines -join "`n"
+            $statusMatches = [regex]::Matches($raw, '(?m)^HTTP/[^ ]+\s+(\d{3})\b')
+            if ($statusMatches.Count -eq 0) {
+              throw "gh api query failed (exit $exitCode) for $Endpoint. Output: $raw"
+            }
+            $status = [int]$statusMatches[$statusMatches.Count - 1].Groups[1].Value
+            if ($exitCode -ne 0 -and $status -ge 200 -and $status -lt 300) {
+              throw "gh api query failed (exit $exitCode) for $Endpoint. Output: $raw"
+            }
+            $bodyStart = $raw.IndexOf('{')
+            $body = if ($bodyStart -ge 0) { $raw.Substring($bodyStart) } else { '' }
+            [pscustomobject]@{ Status = $status; Body = $body; Raw = $raw }
+          }
+
+          function Get-TagFinalCommit {
+            param([Parameter(Mandatory)][string]$Tag, [switch]$AllowMissing)
+            $ref = Invoke-GhApiWithStatus "repos/$env:GH_REPO/git/ref/tags/$Tag"
+            if ($ref.Status -eq 404 -and $AllowMissing) { return $null }
+            if ($ref.Status -eq 404) { throw "Tag $Tag does not exist while the release exists; refusing to overwrite assets." }
+            if ($ref.Status -lt 200 -or $ref.Status -ge 300) {
+              throw "Unable to query tag $Tag (HTTP $($ref.Status)); refusing to overwrite assets. Output: $($ref.Raw)"
+            }
+            try { $object = $ref.Body | ConvertFrom-Json -ErrorAction Stop } catch { throw "Invalid tag query response for $Tag. Output: $($ref.Raw)" }
+            for ($depth = 0; $depth -lt 8; $depth++) {
+              if ($object.object.type -eq 'commit') {
+                if ($object.object.sha -notmatch '^[0-9a-fA-F]{40}$') { throw "Tag $Tag resolved to an invalid commit SHA." }
+                return $object.object.sha.ToLowerInvariant()
+              }
+              if ($object.object.type -ne 'tag' -or $object.object.sha -notmatch '^[0-9a-fA-F]{40}$') {
+                throw "Tag $Tag resolved to unsupported object type '$($object.object.type)'; refusing to overwrite assets."
+              }
+              $annotated = Invoke-GhApiWithStatus "repos/$env:GH_REPO/git/tags/$($object.object.sha)"
+              if ($annotated.Status -eq 404) { throw "Annotated tag object $($object.object.sha) was not found for $Tag; refusing to overwrite assets." }
+              if ($annotated.Status -lt 200 -or $annotated.Status -ge 300) {
+                throw "Unable to query annotated tag object $($object.object.sha) (HTTP $($annotated.Status)); refusing to overwrite assets. Output: $($annotated.Raw)"
+              }
+              try { $object = $annotated.Body | ConvertFrom-Json -ErrorAction Stop } catch { throw "Invalid annotated tag response for $Tag. Output: $($annotated.Raw)" }
+              if ($object.object.type -eq 'commit') {
+                if ($object.object.sha -notmatch '^[0-9a-fA-F]{40}$') { throw "Tag $Tag resolved to an invalid commit SHA." }
+                return $object.object.sha.ToLowerInvariant()
+              }
+            }
+            throw "Tag $Tag has too many nested annotated tag objects; refusing to overwrite assets."
+          }
+
           $version = $env:VERSION
+          $targetSha = ([string]$env:TARGET_SHA).ToLowerInvariant()
           $tag = "v$version"
           $assets = @(
             "release/bili-lottery-desktop-$version-windows-x64-setup.exe",
@@ -248,15 +300,25 @@ jobs:
             "release/bili-lottery-desktop-$version-windows-x64-SHA256SUMS.txt"
           )
           $notes = 'release/release-notes.md'
-          gh release view $tag --repo $env:GH_REPO *> $null
-          if ($LASTEXITCODE -eq 0) {
-            Write-Host "Release $tag already exists; updating assets and notes."
+          $releaseQuery = Invoke-GhApiWithStatus "repos/$env:GH_REPO/releases/tags/$tag"
+          if ($releaseQuery.Status -eq 200) {
+            $tagCommit = Get-TagFinalCommit $tag
+            if ($tagCommit -cne $targetSha) {
+              throw "Release $tag already exists at tag commit $tagCommit, but this run targets $targetSha; refusing to overwrite assets."
+            }
+            Write-Host "Release $tag exists at the current tag commit; updating assets and notes."
             gh release upload $tag @assets --repo $env:GH_REPO --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)." }
             gh release edit $tag --repo $env:GH_REPO --notes-file $notes
             if ($LASTEXITCODE -ne 0) { throw "gh release edit failed ($LASTEXITCODE)." }
-          } else {
+          } elseif ($releaseQuery.Status -eq 404) {
+            $tagCommit = Get-TagFinalCommit $tag -AllowMissing
+            if ($tagCommit -and $tagCommit -cne $targetSha) {
+              throw "Tag $tag points to $tagCommit, but this run targets $targetSha; refusing to create release."
+            }
             Write-Host "Creating release $tag at $env:TARGET_SHA."
             gh release create $tag @assets --repo $env:GH_REPO --title "v$version" --notes-file $notes --target $env:TARGET_SHA
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)." }
+          } else {
+            throw "Unable to determine whether release $tag exists (HTTP $($releaseQuery.Status)); refusing to create or overwrite a release. Output: $($releaseQuery.Raw)"
           }

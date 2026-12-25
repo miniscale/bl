@@ -148,7 +148,10 @@ impl<'a> Remote<'a>{
             let (published,_)=self.get(SYNC_NAME,MAX_MANIFEST,false).await?.context("同步清单发布后缺失")?;
             let check:SyncManifest=serde_json::from_slice(&published).map_err(|_|anyhow::anyhow!("发布后同步清单无效"))?;
             check.validate()?;
-            if check.component.hash==manifest.component.hash{return Ok(accumulated);}
+            if check.component.hash==manifest.component.hash {
+                ensure!(check.component==manifest.component,"发布后同步清单的组件元数据不一致");
+                return Ok(accumulated);
+            }
             // 正常的后续并发写可能已经包含另一设备数据，下一轮重读并合并。
         }
         anyhow::bail!("三次条件发布均遇到并发修改；远端未被无条件覆盖，请稍后重试")

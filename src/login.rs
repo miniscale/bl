@@ -2,7 +2,7 @@
 use crate::api::{num, Api};
 use anyhow::{bail, ensure, Context, Result};
 use qrcode::QrCode;
-use reqwest::header::{HeaderMap, SET_COOKIE};
+use reqwest::header::{HeaderMap, ACCEPT, SET_COOKIE};
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -92,11 +92,14 @@ pub async fn verify(api: &Api) -> Result<String> {
 
 // 不传播带查询串的 HTTP 错误，也不记录登录回复、跳转地址或二维码内容。
 async fn passport(req: reqwest::RequestBuilder) -> Result<(Value, HeaderMap)> {
-    let mut res = req.send().await.map_err(|_| anyhow::anyhow!("无法连接 B 站登录服务，请检查网络"))?;
+    let mut res = req.header(ACCEPT, "application/json").send().await
+        .map_err(|_| anyhow::anyhow!("无法连接 B 站登录服务，请检查网络"))?;
     ensure!(res.status().is_success(), "B 站登录服务暂不可用，请稍后重试");
+    const MAX_BYTES: usize = 64 * 1024;
+    ensure!(res.content_length().is_none_or(|size| size <= MAX_BYTES as u64), "登录响应过大");
     let mut bytes = Vec::new();
     while let Some(chunk) = res.chunk().await.map_err(|_| anyhow::anyhow!("登录响应中断"))? {
-        ensure!(bytes.len() + chunk.len() <= 65536, "登录响应过大");
+        ensure!(bytes.len().saturating_add(chunk.len()) <= MAX_BYTES, "登录响应过大");
         bytes.extend_from_slice(&chunk);
     }
     let mut body: Value = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("无法识别登录响应"))?;
@@ -144,7 +147,8 @@ fn session_fields<'a>(fields: impl Iterator<Item = (&'a str, &'a str)>) -> Resul
 
 // 二维码生成后每两秒查询一次，轮询最多三分钟；外层 select 可在界面取消时丢弃整个流程。
 async fn scan(tx: &UnboundedSender<Step>) -> Result<()> {
-    let client = Api::client_builder().https_only(true).build().context("无法初始化登录服务")?;
+    let client = Api::client_builder().user_agent(concat!("BiliLotteryRust/", env!("CARGO_PKG_VERSION")))
+        .https_only(true).build().context("无法初始化登录服务")?;
     let (data, _) = passport(client.get(GENERATE)).await?;
     let (code, key) = challenge(&data)?;
     let _ = tx.send(Step::Scan(Arc::new(code)));
@@ -178,6 +182,10 @@ async fn confirm(tx: &UnboundedSender<Step>, session: String) -> Result<()> {
     let _ = tx.send(Step::Ready(Candidate { label, session }));
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "login_request_tests.rs"]
+mod request_tests;
 
 #[cfg(test)]
 mod tests {

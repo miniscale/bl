@@ -132,9 +132,9 @@ fn avatar_cache_reuses_disk_across_loaders_without_second_request() {
             stream.read_exact(&mut byte).unwrap();
             request.push(byte[0]);
         }
-        assert!(!String::from_utf8_lossy(&request)
-            .to_lowercase()
-            .contains("cookie:"));
+        let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+        assert!(!request.contains("\r\ncookie:"));
+        assert!(request.contains(&format!("\r\naccept: {IMAGE_ACCEPT}\r\n")));
         observed.fetch_add(1, Ordering::Relaxed);
         write!(
             stream,

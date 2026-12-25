@@ -1,5 +1,10 @@
 # 项目协作要求
 
+## Windows 编译与测试
+
+- 从项目根目录运行 `.\build.cmd --test`，自动加载 MSVC、Windows SDK，并使用项目内的临时目录。
+- 单独检查用 `cmd /d /c "call .\msvc-env.cmd && cargo check --locked"`。不要省略 `.\`，也不要把加载环境和 Cargo 分到两个进程。
+
 ## 版本号与更新日志
 
 - 开始修改前阅读 [版本管理规则](VERSIONING.md)，交付前必须评估本次变更是否触发升版。

@@ -63,6 +63,7 @@ pub struct MedalPanel {
     search: Entity<InputState>,
     search_cache: RefCell<SearchCache>,
     message: Entity<InputState>,
+    danmaku_offline: Entity<InputState>,
     scroll: crate::ui_scroll::LazyRows,
     avatars: Option<AvatarCache>,
     wall_updates: Option<Task<()>>,
@@ -103,6 +104,8 @@ thread_local! {
 enum CacheChange {
     Selection,
     Options { auto_like: bool, sync_details: bool },
+    Danmaku { enabled: bool, offline_seconds: u64 },
+    DisableDanmaku,
     ClearObservations,
     RoomLinks,
     StreamTimes,
@@ -202,6 +205,8 @@ fn sync_snapshot_at(shared: &SharedMedals, view: &mut MedalState, valid: bool, s
         view.paused = state.paused;
         view.account.clone_from(&state.account);
         view.last_message.clone_from(&state.last_message);
+        view.auto_danmaku_enabled = state.auto_danmaku_enabled;
+        view.auto_danmaku_offline_seconds = state.auto_danmaku_offline_seconds;
         view.cache_read_failed = state.cache_read_failed;
         view.revision = state.revision;
         return SnapshotUpdate::Progress;
@@ -235,6 +240,8 @@ fn sync_snapshot_at(shared: &SharedMedals, view: &mut MedalState, valid: bool, s
     if view.selected != state.selected { view.selected.clone_from(&state.selected); }
     view.saved_selection.clone_from(&state.saved_selection);
     view.last_message.clone_from(&state.last_message);
+    view.auto_danmaku_enabled = state.auto_danmaku_enabled;
+    view.auto_danmaku_offline_seconds = state.auto_danmaku_offline_seconds;
     view.refreshed_at = state.refreshed_at;
     view.cached_at = state.cached_at;
     view.sync_details = state.sync_details;
@@ -257,6 +264,8 @@ impl CacheChange {
     fn success(self) -> &'static str {
         match self {
             Self::Selection => "已保存该账号的主播选择",
+            Self::Danmaku { .. } => "已保存本账号的任务弹幕和离线时长",
+            Self::DisableDanmaku => "已关闭本账号的自动弹幕",
             Self::Options { .. } => "已保存当前账号的勋章墙设置，下次进入或刷新时生效",
             Self::ClearObservations => "已清除本账号的本地观测。勾选主播后点「查询任务」可重新获取进度。",
             Self::RoomLinks => "直播间房间号已保存",
@@ -269,14 +278,23 @@ impl CacheChange {
         match self {
             Self::RoomLinks | Self::StreamTimes => {} // 实时查询已更新共享状态，直接持久化最新快照。
             Self::Selection => {
-                // 保存空名单也要留下明确记录，同时关掉依赖非空名单的自动点赞。
+                // 保存空名单仍留下明确记录，并关闭依赖名单的自动任务。
                 next.saved_selection = Some(Arc::new(next.selected.clone()));
                 next.auto_like = next.auto_like_enabled();
+                if next.selected.is_empty() { next.auto_danmaku_enabled = false; }
             }
             Self::Options { auto_like, sync_details } => {
                 ensure!(!auto_like || next.saved_selection.as_ref().is_some_and(|ids| !ids.is_empty()), "请先勾选主播并保存选择");
                 (next.auto_like, next.sync_details) = (auto_like, sync_details);
             }
+            Self::Danmaku { enabled, offline_seconds } => {
+                ensure!(!enabled || next.saved_selection.as_ref().is_some_and(|ids| !ids.is_empty()), "请先勾选主播并保存选择");
+                if enabled { medal::validate_message(&next.last_message)?; }
+                ensure!(offline_seconds >= 60, "离线时长至少为 1 分钟");
+                next.auto_danmaku_enabled = enabled;
+                next.auto_danmaku_offline_seconds = offline_seconds;
+            }
+            Self::DisableDanmaku => next.auto_danmaku_enabled = false,
             Self::ClearObservations => {
                 // 使任务日期失效后，旧进度不再参与展示或跳过判断。墙上返回的今日获取量与勾选名单仍保留。
                 next.clear_observations();
@@ -315,10 +333,21 @@ fn publish_saved(state: &SharedMedals, change: CacheChange, result: Result<Medal
         CacheChange::Selection => {
             current.saved_selection = next.saved_selection;
             current.auto_like = next.auto_like;
+            current.auto_danmaku_enabled = next.auto_danmaku_enabled;
         }
         CacheChange::Options { .. } => {
             current.auto_like = next.auto_like;
             current.sync_details = next.sync_details;
+        }
+        CacheChange::DisableDanmaku => current.auto_danmaku_enabled = false,
+        CacheChange::Danmaku { .. } => {
+            if next.auto_danmaku_enabled && !current.auto_danmaku_enabled {
+                // 开关只保存偏好，不把本次点击当成启动或跨天事件。
+                current.auto_danmaku_checked_day = medal::beijing_day(crate::model::now());
+            }
+            current.auto_danmaku_enabled = next.auto_danmaku_enabled;
+            current.auto_danmaku_offline_seconds = next.auto_danmaku_offline_seconds;
+            current.last_message = next.last_message;
         }
         CacheChange::ClearObservations => current.clear_observations(),
         CacheChange::RoomLinks | CacheChange::StreamTimes => return Ok(change.success()),
@@ -401,6 +430,8 @@ impl MedalPanel {
         });
         let message =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入任务弹幕，最多20字"));
+        let danmaku_offline =
+            cx.new(|cx| InputState::new(window, cx).placeholder("离线阈值（分钟）").default_value("60"));
         let subscription = cx.subscribe_in(&search, window, |panel, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
                 panel.filter_changed(cx);
@@ -432,6 +463,7 @@ impl MedalPanel {
             search,
             search_cache: Default::default(),
             message,
+            danmaku_offline,
             scroll: Default::default(),
             avatars: None,
             wall_updates: None,
@@ -544,6 +576,7 @@ impl MedalPanel {
         *self.state.lock().unwrap() = self.view.clone();
         self.message
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.danmaku_offline.update(cx, |input, cx| input.set_value("60", window, cx));
         self.filter_changed(cx);
         Ok(())
     }
@@ -605,6 +638,7 @@ impl MedalPanel {
                 }
             }
         }
+        self.tick_automatic(cx);
         if self.times_dirty && crate::model::now() >= self.times_retry_at && !self.busy() {
             self.times_dirty = false;
             let snapshot = self.state.lock().unwrap().clone();
@@ -628,6 +662,9 @@ impl MedalPanel {
                 && self.message.read(cx).value().is_empty()) {
                 self.message.update(cx, |input, cx| {
                     input.set_value(self.view.last_message.clone(), window, cx)
+                });
+                self.danmaku_offline.update(cx, |input, cx| {
+                    input.set_value((self.view.auto_danmaku_offline_seconds / 60).max(1).to_string(), window, cx)
                 });
                 self.message_uid = self.view.uid;
             }
@@ -751,10 +788,58 @@ impl MedalPanel {
         self.view.batch_timer = state.batch_timer;
         cx.notify();
     }
+    fn tick_automatic(&mut self, cx: &mut Context<Self>) {
+        if self.preview || self.closing || self.busy() { return; }
+        let now = crate::model::now();
+        let day = medal::beijing_day(now);
+        let Some(api) = self.account.current() else {
+            if !self.last_refresh_attempt.is_some_and(|last| now.checked_sub(last).is_some_and(|age| age < 30)) {
+                self.last_refresh_attempt = Some(now);
+                match self.account.saved_api() {
+                    Ok(Some(api)) if !api.expired() => { self.start(Action::Refresh, None, cx); }
+                    Err(error) => { self.logs.lock().unwrap().log(format!("勋章墙 · 无法加载自动任务账号：{error:#}")); }
+                    _ => {}
+                }
+            }
+            return;
+        };
+        if api.expired() || api.cooldown_seconds() > 0 { return; }
+        let mut state = self.state.lock().unwrap();
+        let same_account = state.uid != 0 && api.local_medal_uid().is_none_or(|uid| uid == state.uid);
+        let todays_wall = state.refreshed_at != 0 && medal::beijing_day(state.refreshed_at) == day;
+        let danmaku_due = state.auto_danmaku_enabled && state.auto_danmaku_checked_day != day;
+        if !same_account || state.refreshed_at == 0 || state.cache_read_failed || (danmaku_due && !todays_wall) {
+            drop(state);
+            if !self.last_refresh_attempt.is_some_and(|last| now.checked_sub(last).is_some_and(|age| age < 30)) {
+                self.start(Action::Refresh, None, cx);
+            }
+            return;
+        }
+        if danmaku_due {
+            if let Some((message, anchors)) = state.auto_danmaku_plan(day, now) {
+                let targets = TaskTargets::new(&state, day, anchors);
+                drop(state);
+                if self.start(Action::AutoDanmaku(message), Some(targets), cx) {
+                    self.state.lock().unwrap().auto_danmaku_checked_day = day;
+                }
+                return;
+            }
+            state.auto_danmaku_checked_day = day;
+        }
+        let anchors = state.take_auto_likes(day);
+        if !anchors.is_empty() {
+            let targets = TaskTargets::new(&state, day, anchors.clone());
+            drop(state);
+            if !self.start(Action::AutoLike, Some(targets), cx) {
+                self.state.lock().unwrap().auto_like_pending.extend(anchors);
+            }
+        }
+    }
+
     fn start(&mut self, action: Action, targets: Option<TaskTargets>, cx: &mut Context<Self>) -> bool {
         let result = (|| -> Result<()> {
             ensure!(!self.closing, "程序正在退出，不能启动新的勋章任务");
-            ensure!(!self.preview && (targets.is_none() || !self.suspended), "当前页面不能执行勋章任务");
+            ensure!(!self.preview && (targets.is_none() || !self.suspended || action.is_automatic()), "当前页面不能执行勋章任务");
             ensure!(!self.busy(), "已有勋章任务正在执行");
             let refresh = action.is_refresh();
             if refresh || matches!(action, Action::LikeSaved | Action::Like) {
@@ -861,6 +946,14 @@ impl MedalPanel {
     fn set_options(&mut self, auto_like: bool, sync_details: bool, cx: &mut Context<Self>) {
         if !self.preview { self.save_change(CacheChange::Options { auto_like, sync_details }, cx); }
     }
+    fn save_danmaku_options(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.preview { return; }
+        let Some(offline_seconds) = self.danmaku_offline.read(cx).value().trim().parse::<u64>().ok()
+            .filter(|&minutes| minutes > 0).and_then(|minutes| minutes.checked_mul(60)) else {
+            return self.feedback(Err(anyhow::anyhow!("离线阈值必须是正整数分钟")), "", cx);
+        };
+        self.save_change(CacheChange::Danmaku { enabled, offline_seconds }, cx);
+    }
     /// 清除本地储存值、获得记录和备注，使任务进度待查。此操作不会向服务端提交变更。
     fn clear_observations(&mut self, cx: &mut Context<Self>) {
         self.save_change(CacheChange::ClearObservations, cx);
@@ -873,10 +966,13 @@ impl MedalPanel {
             (state.refreshed_at > 0 && state.uid == self.view.uid && state.revision == self.view.revision)
                 .then(|| state.clone())
         };
-        let Some(snapshot) = snapshot else {
+        let Some(mut snapshot) = snapshot else {
             self.feedback(Err(anyhow::anyhow!("请等待勋章墙更新完成后重试")), "", cx);
             return;
         };
+        if matches!(change, CacheChange::Danmaku { .. }) {
+            snapshot.last_message = self.message.read(cx).value().trim().to_owned();
+        }
         self.selection.cancel_drag();
         if self.preview {
             let result = publish_saved(&self.state, change, change.save(snapshot, |_| Ok(()))).map(|_| ());
@@ -1882,9 +1978,9 @@ impl MedalPanel {
         let mut bar = row().flex_wrap().gap_2().items_center().text_sm();
         bar = bar.child(label("自动任务设置").text_xs().text_color(c.muted));
         let auto_like = Checkbox::new("medal-auto-like")
-            .label("进入时自动点赞已保存的直播主播")
+            .label("进入或查到开播时自动点赞")
             .checked(self.view.auto_like_enabled())
-            .tooltip("仅使用本账号已保存的名单。今日全部完成后跳过自动点赞，次日按北京时间重新判断。30 秒内重复进入不触发。")
+            .tooltip("仅对本账号已保存的主播生效。查询到最新开播状态或进入勋章墙时，跳过今日已完成的点赞。30 秒内重复进入不触发。")
             .disabled(locked || self.preview || saved == 0)
             .on_change(cx.listener(|panel, value: &bool, _, cx| panel.set_options(*value, panel.view.sync_details, cx)));
         bar = bar.child(auto_like);
@@ -1895,6 +1991,28 @@ impl MedalPanel {
             .disabled(locked || self.preview)
             .on_change(cx.listener(|panel, value: &bool, _, cx| panel.set_options(panel.view.auto_like, *value, cx)));
         bar = bar.child(sync);
+        let danmaku = Checkbox::new("medal-auto-danmaku")
+            .label("自动弹幕")
+            .checked(self.view.auto_danmaku_enabled)
+            .tooltip("开启即保存上方弹幕和时长。下次启动及北京时间跨天时检查已保存名单，按任务缺口自动发送，无需逐次确认。关闭不保存草稿。")
+            .disabled(locked || self.preview || (saved == 0 && !self.view.auto_danmaku_enabled))
+            .on_change(cx.listener(|panel, value: &bool, _, cx| {
+                if *value { panel.save_danmaku_options(true, cx); }
+                else { panel.save_change(CacheChange::DisableDanmaku, cx); }
+            }));
+        let settings = row().items_center().gap_1().child(danmaku).child(label("离线满"))
+            .child(div().w(px(68.)).child(Input::new(&self.danmaku_offline).small()
+                .aria_label("自动弹幕离线时长（分钟）").disabled(locked || self.preview)))
+            .child(label("分钟"));
+        let save = Button::new("medal-save-danmaku")
+            .small()
+            .label("保存弹幕设置")
+            .tooltip("保存当前弹幕内容、离线阈值和自动弹幕开关；关闭自动弹幕也允许保存。")
+            .disabled(locked || self.preview)
+            .on_click(cx.listener(|panel, _, _, cx| {
+                panel.save_danmaku_options(panel.view.auto_danmaku_enabled, cx);
+            }));
+        bar = bar.child(settings.child(save));
         measured_group("header-auto", bar)
     }
 
@@ -2568,6 +2686,38 @@ mod tests {
         assert_eq!(task(10, 10, true), ("10/10 · 已完成".into(), 1.));
         assert_eq!(task(2, 10, true), ("2/10 · 已完成".into(), 1.));
         assert_eq!(progress_ratio(1, 0), 0.);
+    }
+
+    #[test]
+    fn auto_danmaku_validates_and_publishes_only_saved_settings() {
+        use super::{CacheChange, SharedMedals, publish_saved};
+        let state = SharedMedals::default();
+        let mut snapshot = state.lock().unwrap().clone();
+        assert_eq!(snapshot.auto_danmaku_offline_seconds, 3600);
+        let change = CacheChange::Danmaku { enabled: true, offline_seconds: 900 };
+        snapshot.last_message = "晚上好".into();
+        assert!(change.save(snapshot.clone(), |_| panic!("未保存名单不能开启")).is_err());
+        snapshot.saved_selection = Some(std::sync::Arc::new([7].into()));
+        *state.lock().unwrap() = snapshot.clone();
+        snapshot.last_message = "  ".into();
+        assert!(change.save(snapshot.clone(), |_| panic!("空弹幕不能开启")).is_err());
+        snapshot.last_message = "早上好".into();
+        let failed = change.save(snapshot.clone(), |_| anyhow::bail!("写入失败"));
+        assert!(publish_saved(&state, change, failed).is_err());
+        assert_eq!(state.lock().unwrap().last_message, "晚上好");
+        let saved = change.save(snapshot, |_| Ok(()));
+        publish_saved(&state, change, saved).unwrap();
+        let mut next = state.lock().unwrap().clone();
+        assert!(next.auto_danmaku_enabled);
+        assert_eq!(next.auto_danmaku_offline_seconds, 900);
+        assert_eq!(next.last_message, "早上好");
+        next.saved_selection = None;
+        next.last_message.clear();
+        let disable = CacheChange::DisableDanmaku;
+        publish_saved(&state, disable, disable.save(next, |_| Ok(()))).unwrap();
+        let current = state.lock().unwrap();
+        assert!(!current.auto_danmaku_enabled);
+        assert_eq!(current.last_message, "早上好");
     }
 
     #[test]

@@ -50,14 +50,10 @@ pub(crate) fn valid_hash(value: &str) -> bool {
 }
 /// JSON 对象递归按键排序；数组顺序由各组件的业务键排序决定。
 pub(crate) fn canonical<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    fn sorted(value: Value) -> Value {
-        match value {
-            Value::Object(map) => Value::Object(map.into_iter().map(|(k,v)| (k,sorted(v))).collect::<BTreeMap<_,_>>().into_iter().collect()),
-            Value::Array(values) => Value::Array(values.into_iter().map(sorted).collect()),
-            other => other,
-        }
-    }
-    let bytes = serde_json::to_vec(&sorted(serde_json::to_value(value)?))?;
+    let mut json = serde_json::to_value(value)?;
+    // 默认有序映射无需再建树；启用 preserve_order 时原位递归排序。
+    json.sort_all_objects();
+    let bytes = serde_json::to_vec(&json)?;
     ensure!(bytes.len() <= MAX_COMPONENT, "单个备份组件超过32 MiB限制"); Ok(bytes)
 }
 pub(crate) fn compress(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -124,7 +120,7 @@ impl Loaded {
             let v = self.values.get(&c.kind).context("备份组件缺失")?;
             ensure!(hash(&canonical(v)?)? == c.hash, "备份预览后内容已变化");
             match c.kind.as_str() {
-                "records" => { let data: crate::database::sync::Data = serde_json::from_value(v.clone()).map_err(|_| anyhow::anyhow!("记录组件格式无效"))?; data.validate()?; }
+                "records" => { let data = crate::database::sync::Data::deserialize(v).map_err(|_| anyhow::anyhow!("记录组件格式无效"))?; data.validate()?; }
                 "medals" => { crate::database::sync::validate_medals(v)?; }
                 "configuration" => { safe_config(v)?; }
                 "preferences" => { let _: crate::ui_layout::Preferences = serde_json::from_value(v.clone()).map_err(|_| anyhow::anyhow!("界面偏好格式无效"))?; }
@@ -178,6 +174,7 @@ pub(crate) fn write(dir: &Path, loaded: &Loaded) -> Result<PathBuf> {
 pub(crate) fn read(path: &Path) -> Result<Loaded> {
     let bytes = crate::store::read_limited(path, MAX_PACKAGE)?.context("备份包不存在")?;
     let package: Package = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("备份包格式无效"))?;
+    drop(bytes);
     package.manifest.validate()?;
     ensure!(package.objects.len() == package.manifest.components.len(), "备份对象数量不匹配");
     let mut values = BTreeMap::new();
@@ -186,9 +183,11 @@ pub(crate) fn read(path: &Path) -> Result<Loaded> {
         ensure!(encoded.len() <= (MAX_COMPONENT + 2)/3*4 + 4, "备份对象超限");
         let compressed = base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|_| anyhow::anyhow!("备份对象编码无效"))?;
         let plain = c.verify(&compressed)?;
+        drop(compressed);
         let value = serde_json::from_slice(&plain).map_err(|_| anyhow::anyhow!("备份组件JSON无效"))?;
         values.insert(c.kind.clone(), value);
     }
+    drop(package.objects);
     let loaded = Loaded { manifest: package.manifest, values }; loaded.validate()?; Ok(loaded)
 }
 
@@ -231,7 +230,7 @@ pub(crate) fn apply(dir: &Path, loaded: &Loaded) -> Result<crate::database::sync
     let journal = Recovery { version: FORMAT, rollback: rollback.file_name().context("回滚副本无文件名")?.to_string_lossy().into_owned(), originals };
     crate::store::atomic_write(&dir.join("bundle-recovery.json"), &serde_json::to_vec(&journal)?)?;
     let result: Result<crate::database::sync::Summary> = (|| {
-        let records = loaded.values.get("records").map(|v| serde_json::from_value(v.clone())).transpose()?;
+        let records = loaded.values.get("records").map(crate::database::sync::Data::deserialize).transpose()?;
         let summary = crate::database::sync::apply_components(dir, records.as_ref(), loaded.values.get("medals"))?;
         for (index,(name, bytes)) in files.into_iter().enumerate() {
             #[cfg(test)]

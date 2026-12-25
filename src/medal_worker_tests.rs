@@ -60,6 +60,50 @@ fn worker(endpoint:String) -> Worker {
 const ROOM:&str="/room/v1/Room/getRoomInfoOld";
 const DETAIL:&str="/xlive/app-ucenter/v1/fansMedal/GetActivatedMedalInfo";
 
+#[test]
+fn auto_danmaku_uses_saved_scope_and_resets_attempts_at_beijing_midnight() {
+    let midnight = 40 * 86400 - 8 * 3600;
+    let day = beijing_day(midnight);
+    assert_eq!(beijing_day(midnight - 1), day - 1);
+    let offline = |anchor, last_offline| Medal { anchor, live: Some(0),
+        stream_times: crate::model::StreamTimes { last_offline, ..Default::default() }, ..Default::default() };
+    let mut state = MedalState { uid: 7, auto_danmaku_enabled: true, last_message: "晚上好".into(),
+        saved_selection: Some(Arc::new([1, 2, 3, 4, 5, 7, 8].into())),
+        auto_danmaku_attempt_day: day - 1, auto_danmaku_attempted: [1].into(),
+        medals: vec![offline(1, Some(midnight - 3600)), offline(2, Some(midnight - 3599)),
+            offline(3, None), offline(4, Some(midnight - 5000)), offline(5, Some(midnight - 5000)),
+            offline(6, Some(midnight - 5000)), offline(7, Some(midnight + 1)), offline(8, Some(midnight - 5000))],
+        ..Default::default() };
+    state.medals[3].stream_times.last_live = Some(midnight - 200);
+    state.medals[4].live = Some(1);
+    state.medals[7].task_day = day;
+    state.medals[7].tasks.danmaku = Some(Progress { current: 1, target: 1, done: true });
+    assert_eq!(state.auto_danmaku_plan(day, midnight).unwrap().1, [1].into());
+    state.auto_danmaku_offline_seconds = 1800;
+    assert_eq!(state.auto_danmaku_plan(day, midnight).unwrap().1, [1, 2].into());
+    state.auto_danmaku_attempt_day = day;
+    assert_eq!(state.auto_danmaku_plan(day, midnight).unwrap().1, [2].into());
+}
+
+#[test]
+fn monitor_auto_like_queues_only_new_saved_live_observations() {
+    let (endpoint, server) = server(vec![]);
+    let api = worker(endpoint).api;
+    let at = Instant::now();
+    let row = |anchor, room| Medal { anchor, room, live: Some(0), live_at: Some(at - Duration::from_secs(1)), ..Default::default() };
+    let day = beijing_day(now());
+    let mut state = MedalState { uid: 7, refreshed_at: now(), auto_like: true,
+        saved_selection: Some(Arc::new([9, 11].into())), medals: vec![row(9, 8), row(10, 20), row(11, 21)], ..Default::default() };
+    state.medals[2].task_day = day;
+    state.medals[2].tasks.like = Some(Progress { current: 1, target: 1, done: true });
+    for (room, anchor) in [(8, 9), (20, 10), (21, 11)] { api.record_room(room, anchor, 1, at); }
+    state.merge_monitor(&api);
+    assert_eq!(state.take_auto_likes(day), [9].into());
+    state.merge_monitor(&api);
+    assert!(state.take_auto_likes(day).is_empty());
+    assert!(server.join().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn stream_history_medal_wall_and_single_room_persist_without_monitor() -> Result<()> {
     let cache = TestCache::new();
@@ -750,6 +794,72 @@ async fn completed_legacy_tasks_require_no_wall_or_individual_reads() {
         assert_eq!((s.total,s.done,s.skipped,s.already_done,s.sent,s.failed), (1,1,1,1,0,0));
         assert!(state.medals[0].note.contains("本地跳过"));
     }
+}
+
+#[tokio::test]
+async fn danmaku_preview_only_rechecks_before_sending_and_never_revives_pending_writes() {
+    let (endpoint, server) = server(vec![
+        (WALL, json!({"code":0,"data":{"list":[{"target_id":9,"room_id":11,"live_status":2}]}})),
+        danmaku_detail(3),
+    ]);
+    let mut worker = worker(endpoint);
+    {
+        let mut state = worker.state.lock().unwrap();
+        let row = &mut state.medals[0];
+        row.room = 10;
+        row.apply_detail(&danmaku_detail(0).1["data"], worker.day).unwrap();
+    }
+    worker.count_sent(9, &Ok(()));
+    assert!(worker.state.lock().unwrap().medals[0].danmaku_preview_only);
+    worker.refresh(7).await.unwrap();
+    let row = worker.state.lock().unwrap().medals[0].clone();
+    assert!(row.danmaku_preview_only && row.daily_tasks(worker.day).is_none());
+    assert!(!worker.send(&row, "比心", true).await.unwrap());
+    assert_eq!(server.join().unwrap().len(), 2);
+    assert!(!worker.state.lock().unwrap().medals[0].danmaku_preview_only);
+    worker.count_write(9, &Err(anyhow::anyhow!("unknown")), true);
+    worker.count_sent(9, &Ok(()));
+    assert!(!worker.state.lock().unwrap().medals[0].danmaku_preview_only);
+}
+
+#[tokio::test]
+async fn auto_danmaku_checks_official_deficit_and_remembers_attempt_on_restart() -> Result<()> {
+    let (endpoint, mock) = server(vec![nav(7), danmaku_detail(2),
+        (ROOM, json!({"code":0,"data":{"roomid":8,"liveStatus":0}})),
+        ("/msg/send", json!({"code":0})), danmaku_detail(3),
+        (WALL, json!({"code":0,"data":{"list":[{"target_id":9,"room_id":8,"live_status":0}]}}))]);
+    let mut runner = worker(endpoint.clone());
+    let (message, targets) = {
+        let mut state = runner.state.lock().unwrap();
+        state.auto_danmaku_enabled = true;
+        state.auto_danmaku_offline_seconds = 900;
+        state.last_message = "晚上好".into();
+        state.saved_selection = Some(Arc::new([9].into()));
+        state.refreshed_at = now();
+        let row = &mut state.medals[0];
+        row.room = 8;
+        row.live = Some(0);
+        row.live_at = Some(Instant::now());
+        row.stream_times.last_offline = Some(now() - 901);
+        state.auto_danmaku_plan(runner.day, now()).unwrap()
+    };
+    runner.run(Action::AutoDanmaku(message), 7, targets).await?;
+    assert_eq!(mock.join().unwrap().len(), 6);
+    let snapshot = runner.state.lock().unwrap().clone();
+    assert_eq!(snapshot.stats.accepted, 1);
+    save_cache_to(&snapshot, &runner.cache_dir)?;
+    let mut restarted = worker(endpoint);
+    restarted.cache_dir = runner.cache_dir.clone();
+    restarted.restore_cache(7);
+    let mut state = restarted.state.lock().unwrap();
+    assert!(state.auto_danmaku_enabled);
+    assert_eq!(state.auto_danmaku_offline_seconds, 900);
+    assert_eq!(state.auto_danmaku_attempted, [9].into());
+    state.clear_observations();
+    state.medals[0].live = Some(0);
+    assert!(state.auto_danmaku_plan(runner.day, now()).is_none());
+    assert!(state.auto_danmaku_plan(runner.day + 1, now() + 86400).is_some());
+    Ok(())
 }
 
 #[tokio::test]

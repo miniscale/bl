@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [switch]$SkipBuild,
     [switch]$PortableOnly,
@@ -23,6 +23,66 @@ function Get-PackageVersion {
     $version = ($versionOutput | Out-String).Trim()
     if (-not $version) { throw 'Cargo version resolver returned an empty package version.' }
     return $version
+}
+
+function Publish-PackageArtifacts {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Dist,
+        [Parameter(Mandatory = $true)][string]$Stage,
+        [Parameter(Mandatory = $true)][string[]]$Names,
+        [int]$FailMoveAt = 0
+    )
+
+    $backupDir = Join-Path $Stage '.rollback'
+    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+    $backups = @{}
+    $published = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in $Names) {
+        if ([IO.Path]::GetFileName($name) -ne $name) { throw "Invalid artifact name: $name" }
+        if (-not (Test-Path -LiteralPath (Join-Path $Stage $name) -PathType Leaf)) {
+            throw "Staged artifact is missing: $name"
+        }
+    }
+
+    try {
+        $moveIndex = 0
+        foreach ($name in $Names) {
+            $source = Join-Path $Stage $name
+            $destination = Join-Path $Dist $name
+            if (Test-Path -LiteralPath $destination) {
+                $backup = Join-Path $backupDir $name
+                Move-Item -LiteralPath $destination -Destination $backup
+                $backups[$name] = $backup
+            }
+            $moveIndex++
+            if ($FailMoveAt -eq $moveIndex) {
+                throw "Injected artifact move failure at item $moveIndex."
+            }
+            Move-Item -LiteralPath $source -Destination $destination -Force
+            $published.Add($name)
+        }
+    } catch {
+        $failure = $_
+        $rollbackErrors = [System.Collections.Generic.List[string]]::new()
+        $publishedNames = $published.ToArray()
+        for ($index = $publishedNames.Length - 1; $index -ge 0; $index--) {
+            $name = $publishedNames[$index]
+            try { Remove-Item -LiteralPath (Join-Path $Dist $name) -Force -ErrorAction Stop }
+            catch { $rollbackErrors.Add("remove $name`: $_") }
+        }
+        foreach ($name in $Names) {
+            if ($backups.ContainsKey($name)) {
+                try { Move-Item -LiteralPath $backups[$name] -Destination (Join-Path $Dist $name) -Force -ErrorAction Stop }
+                catch { $rollbackErrors.Add("restore $name`: $_") }
+            }
+        }
+        if ($rollbackErrors.Count) {
+            [IO.File]::WriteAllText((Join-Path $Stage '.rollback-incomplete'), ($rollbackErrors -join [Environment]::NewLine))
+            throw "Artifact publication failed: $failure. Rollback incomplete: $($rollbackErrors -join '; ')"
+        }
+        throw $failure
+    }
 }
 
 try {
@@ -109,12 +169,10 @@ try {
     $hashName = "bili-lottery-desktop-$version-windows-x64$(if ($PortableOnly) { '-portable' })-SHA256SUMS.txt"
     [IO.File]::WriteAllLines((Join-Path $stage $hashName), [string[]]$hashLines, [Text.UTF8Encoding]::new($false))
     $artifacts += $hashName
-    # 所有编译步骤通过后才发布，失败保留上一套产物。
+    # 先备份旧文件；若批次任一移动失败，助手会撤销本批并还原旧产物。
+    Publish-PackageArtifacts -Dist $dist -Stage $stage -Names $artifacts
     foreach ($name in $artifacts) {
-        $source = Join-Path $stage $name
         $destination = Join-Path $dist $name
-        # 源和目标均由固定 dist 及已校验的版本号组成。
-        Move-Item -LiteralPath $source -Destination $destination -Force
         Write-Host "Packaged: $destination"
     }
     if ($SkipBuild) { Write-Warning 'Packaged the existing dist EXE without rebuilding. Confirm its version and freshness before release.' }
@@ -122,7 +180,7 @@ try {
     Write-Error -ErrorAction Continue $_
     exit 1
 } finally {
-    if ($stage -and (Test-Path -LiteralPath $stage)) {
+    if ($stage -and (Test-Path -LiteralPath $stage) -and -not (Test-Path -LiteralPath (Join-Path $stage '.rollback-incomplete'))) {
         $resolvedStage = (Resolve-Path -LiteralPath $stage).Path
         if ((Split-Path -Parent $resolvedStage) -eq $dist -and (Split-Path -Leaf $resolvedStage) -match '^\.package-[a-f0-9]{32}$') {
             Remove-Item -LiteralPath $resolvedStage -Recurse -Force

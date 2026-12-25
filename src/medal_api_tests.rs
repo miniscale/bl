@@ -27,7 +27,7 @@ pub(super) fn mock(body: &'static str, headers: &'static str) -> (String, std::t
 }
 
 #[test]
-fn medal_like_headers_are_scoped_to_target_write() {
+fn api_headers_match_page_method_and_trace_scope() {
     // 通过真实回环 HTTP 请求检查最终头部，包含勋章路径和普通 GET/POST 对照，避免全局替换 Referer。
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     for (method, base, path, referer) in [
@@ -38,6 +38,7 @@ fn medal_like_headers_are_scoped_to_target_write() {
         ("GET", LIVE, "/room/v1/Room/room_init", "https://live.bilibili.com/"),
         ("GET", MAIN, NAV, "https://live.bilibili.com/"),
         ("POST", MAIN, "/x/relation/modify", "https://live.bilibili.com/"),
+        ("POST", LIVE, "/msg/send", "https://live.bilibili.com/"),
     ] {
         let (endpoint, server) = mock(r#"{"code":0,"data":{}}"#, "");
         // 此处只检查目标写入头部，完整指纹夹具使单请求服务无需额外处理 SPI。
@@ -45,6 +46,7 @@ fn medal_like_headers_are_scoped_to_target_write() {
         runtime.block_on(async {
             match path {
                 MEDAL_LIKE => api.like_medal(7, 8, 9, 150).await,
+                "/msg/send" => api.medal_danmaku(8, "晚上好").await,
                 "/xlive/rdata-interface/v1/heartbeat/webHeartBeat" => api.medal_heartbeat(8).await,
                 "/xlive/app-ucenter/v1/fansMedal/GetActivatedMedalInfo" => api.medal_detail(9).await.map(|_| ()),
                 "/xlive/web-ucenter/user/MedalWall" => api.medal_wall(7).await.map(|_| ()),
@@ -62,26 +64,32 @@ fn medal_like_headers_are_scoped_to_target_write() {
             let (name, value) = line.split_once(':').unwrap();
             (name, value.trim())
         }).collect();
-        for (name, expected) in [
+        let mut expected_headers = vec![
             ("Referer", referer),
-            ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/99.0.4844.84 Safari/537.36 HBPC/12.1.4.300"),
+            ("User-Agent", USER_AGENT),
             ("DNT", "1"),
-            ("sec-ch-ua", "\" Not A;Brand\";v=\"99\", \"Chromium\";v=\"99\""),
-            ("sec-ch-ua-mobile", "?0"),
-            ("sec-ch-ua-platform", "\"Windows\""),
-        ] {
+        ];
+        if base == TRACE {
+            expected_headers.extend([
+                ("Accept", "*/*"),
+                ("sec-ch-ua", "\" Not A;Brand\";v=\"99\", \"Chromium\";v=\"99\""),
+                ("sec-ch-ua-mobile", "?0"), ("sec-ch-ua-platform", "\"Windows\""),
+            ]);
+            assert!(!headers.iter().any(|(key, _)| key.eq_ignore_ascii_case("Accept-Language")));
+        } else {
+            expected_headers.extend([("Accept", "application/json, text/plain, */*"), ("Accept-Language", "zh-CN,zh;q=0.9")]);
+            assert!(!headers.iter().any(|(key, _)| key.to_ascii_lowercase().starts_with("sec-ch-")));
+        }
+        if method == "POST" {
+            expected_headers.push(("Origin", referer.trim_end_matches('/')));
+        } else {
+            assert!(!headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("Origin")), "{method} {path}: unexpected Origin");
+        }
+        for (name, expected) in expected_headers {
             let values: Vec<_> = headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| *value).collect();
             assert_eq!(values, vec![expected], "{method} {path}: {name}");
         }
         if method == "POST" && path == MEDAL_LIKE {
-            for (name, expected) in [
-                ("Origin", "https://t.bilibili.com"),
-                ("Accept", "application/json, text/plain, */*"),
-                ("Accept-Language", "zh-CN,zh;q=0.9"),
-            ] {
-                let values: Vec<_> = headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| *value).collect();
-                assert_eq!(values, vec![expected], "{method} {path}: {name}");
-            }
             let cookies: Vec<_> = headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case("Cookie")).map(|(_, value)| *value).collect();
             assert_eq!(cookies.len(), 1, "{method} {path}: Cookie");
             assert_eq!(cookie_value(cookies[0], "DedeUserID"), Some("7"), "{method} {path}: DedeUserID");
@@ -89,10 +97,25 @@ fn medal_like_headers_are_scoped_to_target_write() {
             assert_eq!(cookie_value(cookies[0], "buvid3"), Some("mock"), "{method} {path}: buvid3");
             assert_eq!(cookie_value(cookies[0], "buvid4"), Some("fixture-buvid4"), "{method} {path}: buvid4");
             assert!(headers.iter().any(|(key, value)| key.eq_ignore_ascii_case("Content-Type") && value.starts_with("application/x-www-form-urlencoded")), "{method} {path}: expected form Content-Type");
-        } else {
-            assert!(!headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("Origin")), "{method} {path}: unexpected Origin");
         }
     }
+}
+
+#[test]
+fn danmu_info_signs_room_and_web_location_together() {
+    let (endpoint, server) = mock(r#"{"code":0,"data":{}}"#, "");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let api = Api::new(String::new(), Default::default()).unwrap().with_test_endpoint(endpoint);
+    rt.block_on(async {
+        assert!(api.danmu_info(0).await.unwrap_err().to_string().contains("房间号无效"));
+        *api.key.lock().await = Some((now(), "fixture".into()));
+        api.danmu_info(42).await.unwrap();
+    });
+    let request = server.join().unwrap();
+    let target = request.split_whitespace().nth(1).unwrap();
+    let query = target.strip_prefix("/xlive/web-room/v1/index/getDanmuInfo?").unwrap();
+    let ts = url::form_urlencoded::parse(query.as_bytes()).find(|(key, _)| key == "wts").unwrap().1.parse().unwrap();
+    assert_eq!(query, sign_query(&[("id", "42".into()), ("type", "0".into()), ("web_location", "444.8".into())], "fixture", ts));
 }
 
 #[test]

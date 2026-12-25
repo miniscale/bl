@@ -19,13 +19,22 @@ use tokio::{
 use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{
-        client::IntoClientRequest, protocol::WebSocketConfig, Error as WsError, Message,
+        client::IntoClientRequest, http::{header::{ORIGIN, USER_AGENT}, Request},
+        protocol::WebSocketConfig, Error as WsError, Message,
     },
     WebSocketStream,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const HEARTBEAT: Duration = Duration::from_secs(30);
+
+fn handshake_request(url: &str) -> Result<Request<()>> {
+    let mut request = url.into_client_request()?;
+    let headers = request.headers_mut();
+    headers.insert(ORIGIN, "https://live.bilibili.com".parse()?);
+    headers.insert(USER_AGENT, concat!("BiliLotteryRust/", env!("CARGO_PKG_VERSION")).parse()?);
+    Ok(request)
+}
 
 /// `Open` 表示已通过认证。`Closed` 总是携带重试计划，正常关闭时没有错误说明。
 pub(super) enum SocketEvent {
@@ -150,10 +159,7 @@ impl Session {
         let key = text(&info["token"]);
         ensure!(!key.is_empty(), "缺少弹幕认证信息");
         let url = choose_url(&info, self.url.as_deref())?;
-        let mut request = url.as_str().into_client_request()?;
-        request
-            .headers_mut()
-            .insert("Origin", "https://live.bilibili.com".parse()?);
+        let request = handshake_request(&url)?;
         self.url = Some(url);
         self.stage = "弹幕握手";
         let limits = WebSocketConfig::default()
@@ -269,13 +275,14 @@ impl Session {
                     )
             }
         };
-        // 正常关闭、操作超时、已认证后的错误和指定的连接错误至少等 3 秒。
-        // 其余失败至少等 30 秒。退避即使重置也要满足下限，连续失败最多等 60 秒。
-        let retry = SocketRetry::new(delay.clamp(if transient { 3 } else { 30 }, 60), self.url);
-        let reason = result.err().map(|e| {
-            let io_error = e
-                .chain()
-                .find_map(|cause| cause.downcast_ref::<io::Error>());
+        let error = result.as_ref().err();
+        let io_error = error.and_then(|e| e.chain().find_map(|cause| cause.downcast_ref::<io::Error>()));
+        // 仅对 WebSocket 自身的重置延长退避，节点 HTTP 查询仍沿用准备阶段的策略。
+        let reset = error.is_some_and(|e| matches!(e.downcast_ref::<WsError>(), Some(WsError::Io(io))
+            if io.raw_os_error() == Some(10054) || io.kind() == io::ErrorKind::ConnectionReset));
+        let delay = if reset { delay.clamp(8, 120) } else { delay.clamp(if transient { 3 } else { 30 }, 60) };
+        let retry = SocketRetry::new(delay, self.url);
+        let reason = error.map(|e| {
             let detail = match io_error {
                 Some(io) if io.raw_os_error() == Some(10054) => "连接被重置（10054）".into(),
                 Some(io) if io.kind() == io::ErrorKind::ConnectionReset => "连接被重置".into(),

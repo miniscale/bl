@@ -12,6 +12,7 @@ use tokio::sync::Mutex;
 pub const LIVE: &str = "https://api.live.bilibili.com";
 pub const MAIN: &str = "https://api.bilibili.com";
 const TRACE: &str = "https://live-trace.bilibili.com";
+pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/99.0.4844.84 Safari/537.36 HBPC/12.1.4.300";
 const NAV: &str = "/x/web-interface/nav";
 const BUVID3: &str = "/x/frontend/finger/spi";
 const MEDAL_LIKE: &str = "/xlive/app-ucenter/v1/like_info_v3/like/likeReportV3";
@@ -257,12 +258,28 @@ pub struct Api {
     #[cfg(test)]
     test_endpoint: Option<String>,
 }
+// 请求和诊断共用静态头；Cookie 只在发送时添加，表单类型与边界由 reqwest 设置。
+fn api_headers(base: &str, post: bool, referer: &'static str) -> Vec<(&'static str, &'static str)> {
+    let mut headers = vec![("Referer", referer), ("DNT", "1")];
+    if base == TRACE {
+        // 保持已有心跳请求不变。
+        headers.extend([
+            ("sec-ch-ua", r#"" Not A;Brand";v="99", "Chromium";v="99""#),
+            ("sec-ch-ua-mobile", "?0"), ("sec-ch-ua-platform", r#""Windows""#),
+        ]);
+    } else {
+        headers.extend([("Accept", "application/json, text/plain, */*"), ("Accept-Language", "zh-CN,zh;q=0.9")]);
+        if post { headers.push(("Origin", referer.trim_end_matches('/'))); }
+    }
+    headers
+}
+
 impl Api {
     pub(crate) fn client_builder() -> reqwest::ClientBuilder {
         // 禁止重定向和自动重试，避免凭据发送到重定向目标或重复提交写操作。
         reqwest::Client::builder().timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(8))
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/99.0.4844.84 Safari/537.36 HBPC/12.1.4.300")
+            .user_agent(USER_AGENT)
             .redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
             .pool_max_idle_per_host(2)
     }
@@ -535,7 +552,7 @@ impl Api {
         let url = format!("{base}{path}");
         #[cfg(test)]
         let url = self.test_endpoint.as_ref().map(|base|format!("{base}{path}")).unwrap_or(url);
-        // 按目标页面选择静态 Referer。点赞 POST 需要浏览器请求中的基础跨源头；其余接口不添加 Origin。
+        // 仅使用固定页面地址；普通 POST 的 Origin 与 Referer 同源。
         let referer = if matches!(path, MEDAL_LIKE | "/xlive/rdata-interface/v1/heartbeat/webHeartBeat"
             | "/xlive/app-ucenter/v1/fansMedal/GetActivatedMedalInfo" | "/xlive/web-ucenter/user/MedalWall") {
             "https://t.bilibili.com/"
@@ -556,19 +573,8 @@ impl Api {
                 if path == "/msg/send" { req.query(&[("web_location", "0.0")]) } else { req }
             }
         };
-        let req = req.header("Cookie", self.cookie_header(base))
-            .header("Referer", referer)
-            .header("DNT", "1")
-            .header("sec-ch-ua", "\" Not A;Brand\";v=\"99\", \"Chromium\";v=\"99\"")
-            .header("sec-ch-ua-mobile", "?0")
-            .header("sec-ch-ua-platform", "\"Windows\"");
-        let req = if post && path == MEDAL_LIKE {
-            req.header("Origin", "https://t.bilibili.com")
-                .header("Accept", "application/json, text/plain, */*")
-                .header("Accept-Language", "zh-CN,zh;q=0.9")
-        } else {
-            req
-        };
+        let req = api_headers(base, post, referer).into_iter()
+            .fold(req.header("Cookie", self.cookie_header(base)), |req, (name, value)| req.header(name, value));
         self.diagnostic(request, LogEvent::Start(kind), Some(&template), |_| format!("{} {action} · 准备请求", if post { "POST" } else { "GET" }));
         // 准备日志也可能等锁。写完再读一遍实时开关和截止时间，避免用排队前的判断放行。
         if post { self.check_write()?; } else { self.guard()?; }
@@ -870,7 +876,8 @@ impl Api {
         Ok(sign_query(params, &cache.as_ref().unwrap().1, now()))
     }
     pub async fn danmu_info(&self, room: u64) -> Result<Value> {
-        let query = self.signed(&[("id", room.to_string()), ("type", "0".into())]).await?;
+        ensure!(room > 0, "房间号无效");
+        let query = self.signed(&[("id", room.to_string()), ("type", "0".into()), ("web_location", "444.8".into())]).await?;
         let decoded: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
         let refs: Vec<(&str, String)> = decoded.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
         self.get(LIVE, "/xlive/web-room/v1/index/getDanmuInfo", &refs).await
@@ -927,7 +934,7 @@ fn diagnostic_parameter(path: &str, name: &str) -> bool {
         "/room/v1/Room/room_init" => &["id"],
         "/room/v1/Room/getRoomInfoOld" => &["mid", "id"],
         "/xlive/web-room/v1/index/getRoomBaseInfo" => &["room_ids", "req_biz"],
-        "/xlive/web-room/v1/index/getDanmuInfo" => &["id", "type"],
+        "/xlive/web-room/v1/index/getDanmuInfo" => &["id", "type", "web_location"],
         "/xlive/web-ucenter/user/MedalWall" => &["target_id"],
         "/xlive/app-ucenter/v1/fansMedal/GetActivatedMedalInfo" => &["csrf", "platform", "target_id", "scene", "web_location"],
         MEDAL_LIKE => &["csrf", "click_time", "room_id", "anchor_id", "uid"],
@@ -990,36 +997,27 @@ fn safe_request_template_with_redaction(base: &str, path: &str, encoding: Encodi
     };
     if matches!(encoding, Encoding::SignedForm(_)) && query.is_empty() { return REQUEST_TEMPLATE_OMITTED.into(); }
     let referer = if referer == "https://t.bilibili.com/" { "https://t.bilibili.com/" } else { "https://live.bilibili.com/" };
-    let user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/99.0.4844.84 Safari/537.36 HBPC/12.1.4.300";
-    let mut out = format!("{method} {base}{endpoint}{query}\n请求头（应用设置/客户端默认）:\nUser-Agent: {user_agent}\nAccept: */*（客户端默认）\nCookie: [已隐藏]\nReferer: {referer}\nDNT: 1\nsec-ch-ua: \" Not A;Brand\";v=\"99\", \"Chromium\";v=\"99\"\nsec-ch-ua-mobile: ?0\nsec-ch-ua-platform: \"Windows\"");
+    let mut headers = api_headers(base, method == "POST", referer);
+    headers.push(("User-Agent", USER_AGENT));
+    headers.push(("Cookie", REDACTED_VALUE));
+    let mut out = format!("{method} {base}{endpoint}{query}\n请求头（应用设置/客户端默认）:");
+    for (name, value) in &mut headers {
+        if *name == "Accept-Language" { *value = REDACTED_VALUE; }
+        out.push_str(&format!("\n{name}: {value}"));
+    }
+    if base == TRACE { out.push_str("\nAccept: */*（客户端默认）"); }
     match encoding {
         Encoding::Form | Encoding::SignedForm(_) => out.push_str("\nContent-Type: application/x-www-form-urlencoded"),
         Encoding::Multipart => out.push_str("\nContent-Type: multipart/form-data; boundary=[自动生成，已隐藏]"),
         Encoding::Query => {}
     }
-    if path == MEDAL_LIKE && method == "POST" {
-        out.push_str("\nOrigin: https://t.bilibili.com\nAccept: application/json, text/plain, */*\nAccept-Language: [已隐藏]");
-    }
     out.push_str("\n\ncURL（字段值与凭据已隐藏，不能直接重放）:\ncurl.exe --request ");
     out.push_str(method);
     push_curl_arg(&mut out, &format!("{base}{endpoint}{query}"));
     if method == "GET" { out.push_str(" --get"); }
-    let headers = [
-        ("User-Agent", user_agent), ("Referer", referer), ("DNT", "1"),
-        ("sec-ch-ua", r#"" Not A;Brand";v="99", "Chromium";v="99""#),
-        ("sec-ch-ua-mobile", "?0"), ("sec-ch-ua-platform", r#""Windows""#),
-    ];
     for (name, value) in headers {
         out.push_str(" --header");
         push_curl_arg(&mut out, &format!("{name}: {value}"));
-    }
-    out.push_str(" --header");
-    push_curl_arg(&mut out, "Cookie: [已隐藏]");
-    if path == MEDAL_LIKE && method == "POST" {
-        for (name, value) in [("Origin", "https://t.bilibili.com"), ("Accept", "application/json, text/plain, */*"), ("Accept-Language", REDACTED_VALUE)] {
-            out.push_str(" --header");
-            push_curl_arg(&mut out, &format!("{name}: {value}"));
-        }
     }
     for (key, value) in params {
         let safe_key = if diagnostic_parameter(path, key) { key.as_str() } else { REDACTED_FIELD };
@@ -1172,6 +1170,9 @@ mod request_template_tests {
         assert!(template.contains("csrf=[已隐藏]"));
         assert!(template.contains("[字段名已隐藏]=[已隐藏]"));
         assert!(template.contains("Cookie: [已隐藏]"));
+        assert_eq!(template.matches("Accept: application/json, text/plain, */*").count(), 2);
+        assert_eq!(template.matches("Origin: https://live.bilibili.com").count(), 2);
+        assert!(!template.contains("Accept: */*") && !template.contains("sec-ch-ua"));
         assert!(template.len() <= REQUEST_TEMPLATE_MAX_BYTES);
         let curl = template.lines().find(|line| line.starts_with("curl.exe ")).unwrap();
         assert!(!curl.contains('\r') && !curl.contains('\n'));
@@ -1182,6 +1183,7 @@ mod request_template_tests {
             &[("target_id".into(), "sentinel-uid".into())], "https://live.bilibili.com/");
         assert!(get.lines().any(|line| line.starts_with("curl.exe --request GET ") && line.contains(" --get ")));
         assert!(get.contains("target_id=[已隐藏]") && !get.contains("sentinel-uid"));
+        assert!(!get.contains("Origin:") && !get.contains("zh-CN"));
     }
 
     #[test]

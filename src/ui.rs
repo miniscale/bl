@@ -28,7 +28,7 @@ use gpui_kit::{
 };
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     path::Path,
     rc::Rc,
     sync::{Arc, Mutex},
@@ -1044,7 +1044,7 @@ impl LotteryApp {
             _subscriptions: subscriptions,
             _timer: timer,
         };
-        window.set_rem_size(px(ui.config.ui_font_size as f32 * 16. / 14.));
+        window.set_rem_size(px(crate::ui_layout::rem_size(ui.config.ui_font_size)));
         ui.workspace_focus.focus(window, cx);
         if ui.restore.pending() {ui.restore_ledger(cx);}
         ui.refresh(window, cx);
@@ -1330,7 +1330,7 @@ impl LotteryApp {
                 cx,
             );
             apply_theme(&self.config, cx);
-            window.set_rem_size(px(self.config.ui_font_size as f32 * 16. / 14.));
+            window.set_rem_size(px(crate::ui_layout::rem_size(self.config.ui_font_size)));
         }
         if resized {
             if window.is_maximized() {
@@ -2242,54 +2242,15 @@ impl LotteryApp {
         if refresh_rooms && self.page != Page::Dashboard {
             // 切页会释放房间列表，侧栏只保留筛选后的数量。
             self.last_rooms_revision = Some(room_revision);
-            let matching: Vec<_> = self.config.rooms.iter().copied().filter(|&id| self.ui_preferences.matches_group(id)).collect();
+            let matching = self.config.rooms.iter().copied().filter(|&id| self.ui_preferences.matches_group(id));
             let count = self.ui_preferences.room_filter.count_configured(
-                &matching, &state.rooms, running, &self.ui_preferences.room_search,
+                matching, &state.rooms, running, &self.ui_preferences.room_search,
             );
             changed |= self.sidebar_room_count != count;
             self.sidebar_room_count = count;
         } else if refresh_rooms {
             self.last_rooms_revision = Some(room_revision);
-            // 配置房间号决定行顺序与删除身份；缺少后台状态时保留一行“待确认”占位。
-            let room_index: HashMap<_, _> =
-                state.rooms.iter().map(|room| (room.source, room)).collect();
-            let rooms = self
-                .config
-                .rooms
-                .iter()
-                .map(|id| room_index.get(id).copied());
-            let same_rooms = self.rooms.len() == self.config.rooms.len()
-                && self
-                    .rooms
-                    .iter()
-                    .zip(rooms.clone())
-                    .zip(&self.config.rooms)
-                    .all(|((old, next), id)| {
-                        next.map_or_else(
-                            || {
-                                old.source == *id
-                                    && old.id == *id
-                                    && old.name.is_empty()
-                                    && old.title.is_empty()
-                                    && old.live.is_none()
-                                    && !old.connected
-                            },
-                            |next| old == next,
-                        )
-                    });
-            if !same_rooms {
-                self.rooms = rooms
-                    .zip(&self.config.rooms)
-                    .map(|(room, id)| {
-                        room.cloned().unwrap_or_else(|| RoomSnapshot {
-                            source: *id,
-                            id: *id,
-                            ..Default::default()
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                changed = true;
-            }
+            changed |= crate::room_filter::sync_rooms(&mut self.rooms, &self.config.rooms, &state.rooms);
         }
         let page = match self.page {
             Page::Pending => RecordPage::Pending(self.pending_filter),

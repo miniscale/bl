@@ -382,6 +382,7 @@ thread_local! {
     static ROW_QUERIES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
     static ROW_STEPS:std::cell::Cell<i64>=const {std::cell::Cell::new(0)};
     static HOST_QUERIES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+    static PRUNE_TABLE_QUERIES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
 }
 fn select_rows(db:&Connection,sql:&str,args:impl rusqlite::Params)->Result<Vec<Record>> {
     select_records(db,sql,args,|_| Ok(()))
@@ -550,18 +551,27 @@ pub fn maintenance(db:&mut Connection,history_days:u64,log_days:u64,time:u64)->R
             let payloads=stmt.query_map([cutoff],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             payloads.into_iter().map(|payload|serde_json::from_str(&payload).map_err(Into::into)).collect::<Result<_>>()?
         };
+        // 表结构在当前事务中稳定；没有候选记录时仍跳过关联表检查。
+        let has_table = |name: &str| -> Result<bool> {
+            if candidates.is_empty() { return Ok(false); }
+            #[cfg(test)]
+            PRUNE_TABLE_QUERIES.set(PRUNE_TABLE_QUERIES.get() + 1);
+            sync::table(&tx, name)
+        };
+        let claims = has_table("lottery_claims")?;
+        let variants = has_table("sync_variants")?;
+        let conflicts = has_table("sync_conflicts")?;
         for row in &candidates {
             let key=sync::Key::of(row);
             let (uid,room,lot)=(key.uid.to_string(),key.room.to_string(),key.lot.to_string());
             tx.execute("INSERT OR IGNORE INTO history_suppressions VALUES(?,?,?,?)",params![uid,room,key.kind,lot])?;
-            for table in ["lottery_claims","sync_variants","sync_conflicts"] {
-                let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",[table],|r|r.get(0))?;
-                if exists {
-                    let serialized=serde_json::to_string(&key)?;
-                    if table=="lottery_claims" {tx.execute("DELETE FROM lottery_claims WHERE uid=? AND room=? AND kind=? AND lot=?",params![uid,room,key.kind,lot])?;}
-                    else if table=="sync_variants" {tx.execute("DELETE FROM sync_variants WHERE key=?",[&serialized])?;}
-                    else {tx.execute("DELETE FROM sync_conflicts WHERE key=?",[&serialized])?;}
-                }
+            if claims {
+                tx.execute("DELETE FROM lottery_claims WHERE uid=? AND room=? AND kind=? AND lot=?",params![uid,room,key.kind,lot])?;
+            }
+            if variants || conflicts {
+                let serialized=serde_json::to_string(&key)?;
+                if variants {tx.execute("DELETE FROM sync_variants WHERE key=?",[&serialized])?;}
+                if conflicts {tx.execute("DELETE FROM sync_conflicts WHERE key=?",[&serialized])?;}
             }
         }
         if sync::table(&tx,"sync_choices")? {
@@ -765,6 +775,15 @@ pub struct Query {
     pub limit: usize,
 }
 impl Query {
+    fn effective_status(&self) -> Option<&'static str> {
+        if self.wins { Some("win") } else { self.status }
+    }
+
+    // 单状态等值条件固定索引首列，余下的 (updated DESC, seq) 仍支持双向游标。
+    fn order_index(&self) -> &'static str {
+        if self.effective_status().is_some() { "search_status" } else { "search_recent" }
+    }
+
     pub fn filtered(&self) -> bool {
         self.room.is_some() || self.wins || self.status.is_some() || self.kind.is_some() || self.days != 0 || !self.search.is_empty()
     }
@@ -845,7 +864,7 @@ impl HistoryFilter {
             let ended=ended_filter();
             sql.push_str(&ended.replace("status", "p.status").replace("ends", "p.ends").replace("updated", "p.updated"));
         }
-        if let Some(status) = if query.wins { Some("win") } else { query.status } {
+        if let Some(status) = query.effective_status() {
             let index=args.len()+1;
             sql.push_str(&format!(" AND p.status=?{index}"));
             args.push(status.to_owned().into());
@@ -984,8 +1003,9 @@ pub fn page(&mut self,dir:&Path,query:&Query,time:u64)->Result<History> {
     let seek = s.cursor.filter(|c| c.limit == limit && c.page.abs_diff(result.page) == 1);
     let mut backwards = seek.is_some_and(|c| c.page > result.page);
     let membership=if fts {FTS_MATCHES} else if gram {GRAM_MATCHES} else {""};
+    let index = query.order_index();
     let filtered_format = format!("SELECT r.payload,p.updated,p.seq
-        FROM lottery_search p INDEXED BY search_recent CROSS JOIN lottery_records r ON r.seq=p.seq{filter}{membership}");
+        FROM lottery_search p INDEXED BY {index} CROSS JOIN lottery_records r ON r.seq=p.seq{filter}{membership}");
     let sql = if let Some(cursor) = seek {
         // 混合升降序不能直接对元组做大小比较。拆开同秒和跨秒两段，分别按索引定位。
         let ((updated, seq), seq_op, time_op, order) = if backwards {
@@ -1049,11 +1069,12 @@ pub fn export_history(dir: &Path, query: &Query, time: u64) -> Result<(PathBuf, 
 
 // 忽略分页参数导出全部匹配行，以固定排序逐行写入带 BOM 的 CSV，文本转义复用日志导出规则。
 fn stream_history_csv(db: &Connection, query: &Query, time: u64, mut out: impl Write) -> Result<usize> {
-    use crate::log_db::csv_cell;
+    use crate::csv_export::csv_cell;
     let HistoryFilter { sql, args, fts, gram, .. } = HistoryFilter::new(query, timestamp(time))?;
     let membership=if fts {FTS_MATCHES} else if gram {GRAM_MATCHES} else {""};
+    let index = query.order_index();
     let mut stmt = db.prepare(&format!("SELECT r.payload,p.battery
-        FROM lottery_search p INDEXED BY search_recent CROSS JOIN lottery_records r ON r.seq=p.seq{sql}{membership}{HISTORY_ORDER}"))?;
+        FROM lottery_search p INDEXED BY {index} CROSS JOIN lottery_records r ON r.seq=p.seq{sql}{membership}{HISTORY_ORDER}"))?;
     let mut rows = stmt.query(params_from_iter(&args))?;
     let zone = jiff::tz::TimeZone::try_system().context("无法读取系统时区")?;
     let local = |seconds: u64| {
@@ -1663,6 +1684,31 @@ mod tests {
     }
 
     #[test]
+    fn sparse_status_pages_skip_newer_unrelated_rows() -> Result<()> {
+        let dir = Sandbox::new();
+        let mut db = open(&dir.0)?;
+        let wins = (1..=6).map(|id| row(id, "win")).collect::<Vec<_>>();
+        save(&mut db, &wins)?;
+        let mut reader = HistoryReader::default();
+        let mut query = Query { wins: true, status: Some("lose"), limit: 2, ..Default::default() };
+        ROW_STEPS.set(0);
+        assert_eq!(reader.page(&dir.0, &query, 100)?.rows, [wins[5].clone(), wins[4].clone()]);
+        let baseline = ROW_STEPS.get();
+        save(&mut db, &(7..=506).map(|id| row(id, "lose")).collect::<Vec<_>>())?;
+        query.wins = false;
+        query.status = Some("win");
+        ROW_STEPS.set(0);
+        let first = reader.page(&dir.0, &query, 100)?;
+        assert_eq!(first.total, 6);
+        assert!(ROW_STEPS.get() <= baseline * 2);
+        query.page = 1;
+        assert_eq!(reader.page(&dir.0, &query, 100)?.rows, [wins[3].clone(), wins[2].clone()]);
+        query.page = 0;
+        assert_eq!(reader.page(&dir.0, &query, 100)?.rows, first.rows);
+        Ok(())
+    }
+
+    #[test]
     fn adjacent_history_pages_seek_in_both_directions_and_match_offsets() -> Result<()> {
         let dir = Sandbox::new();
         let mut db = open(&dir.0)?;
@@ -2218,6 +2264,37 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn maintenance_checks_optional_tables_once_per_batch_and_rolls_back() -> Result<()> {
+        let dir = Sandbox::new();
+        let mut db = open(&dir.0)?;
+        let rows = (1..=64).map(|id| row(id, "ended")).collect::<Vec<_>>();
+        save(&mut db, &rows)?;
+        PRUNE_TABLE_QUERIES.set(0);
+        assert_eq!(maintenance(&mut db, 1, 0, 2 * 86400)?, rows.len());
+        assert_eq!(PRUNE_TABLE_QUERIES.get(), 3);
+        assert_eq!(maintenance(&mut db, 1, 0, 2 * 86400)?, 0);
+        assert_eq!(PRUNE_TABLE_QUERIES.get(), 3);
+
+        // 下一次事务必须重新识别新增的可选表。删除失败时，抑制记录也必须回滚。
+        let next = row(65, "ended");
+        save(&mut db, std::slice::from_ref(&next))?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS lottery_claims(uid TEXT,room TEXT,kind TEXT,lot TEXT);
+            CREATE TRIGGER reject_claim_delete BEFORE DELETE ON lottery_claims
+            BEGIN SELECT RAISE(ABORT,'reject claim delete'); END;")?;
+        db.execute("INSERT INTO lottery_claims(uid,room,kind,lot) VALUES(?,?,?,?)",
+            params![next.uid.to_string(), next.room.to_string(), next.kind, next.id.to_string()])?;
+        assert!(maintenance(&mut db, 1, 0, 2 * 86400).unwrap_err().to_string().contains("reject claim delete"));
+        assert_eq!(PRUNE_TABLE_QUERIES.get(), 6);
+        assert_eq!(db.query_row("SELECT count(*) FROM history_suppressions", [], |r| r.get::<_, usize>(0))?, rows.len());
+        assert!(lookup(&db, next.uid, next.room, &next.kind, next.id)?.is_some());
+        db.execute_batch("DROP TRIGGER reject_claim_delete")?;
+        assert_eq!(maintenance(&mut db, 1, 0, 2 * 86400)?, 1);
+        assert_eq!(PRUNE_TABLE_QUERIES.get(), 9);
+        assert_eq!(db.query_row("SELECT count(*) FROM lottery_claims", [], |r| r.get::<_, usize>(0))?, 0);
+        Ok(())
+    }
+
     #[test]
     fn maintenance_key_indexes_delete_only_pruned_history_and_preserve_live_decisions() -> Result<()> {
         let dir=Sandbox::new();

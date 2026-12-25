@@ -142,26 +142,29 @@ impl Drop for Waiting {
 pub(super) fn reschedule(room: &mut Room, old: &Config, cfg: &Config, time: u64) {
     if !room.checked { return; }
     if !cfg.offline_red { room.red_active = false; }
-    // 从原到期时间减去旧周期，按原起点套用新周期。弹幕提示已将到期时间清零时保持立即查询。
-    let adjust = |due: &mut u64, before: u64, after: u64| {
-        if before != after && *due > time {
-            *due = due.saturating_sub(before).saturating_add(after).max(time);
+    // 只有普通状态周期和进入闲置时新建的计时器需要反推起点。提示、到期项和停用哨兵不改期。
+    let adjust = |due: &mut u64, poll: Option<PollCompletion>, before: u64, after: u64| {
+        if before != after && *due > time && *due != u64::MAX {
+            let start = poll.unwrap_or_else(|| PollCompletion { time: due.saturating_sub(before), failed: false });
+            *due = start.due(after).max(time);
         }
     };
+    // 状态请求失败后的固定 30 秒重试不随周期变化。
     if room.idle {
         if !cfg.idle_enabled {
             update_idle(room, cfg, time, false);
         } else {
-            for due in [&mut room.status_next, &mut room.next, &mut room.red_next] {
-                adjust(due, old.idle_poll_seconds, cfg.idle_poll_seconds);
-            }
+            let idle = |due: &mut u64, poll| adjust(due, poll, old.idle_poll_seconds, cfg.idle_poll_seconds);
+            if !room.status_retry { idle(&mut room.status_next, None); }
+            idle(&mut room.next, room.anchor_poll);
+            idle(&mut room.red_next, room.red_poll);
         }
         return;
     }
-    adjust(&mut room.status_next, poll_interval(old, room.live), poll_interval(cfg, room.live));
+    if !room.status_retry { adjust(&mut room.status_next, None, poll_interval(old, room.live), poll_interval(cfg, room.live)); }
     if room.live == 1 {
-        adjust(&mut room.next, old.poll_seconds, cfg.poll_seconds);
-        adjust(&mut room.red_next, old.red_poll_seconds, cfg.red_poll_seconds);
+        adjust(&mut room.next, room.anchor_poll, old.poll_seconds, cfg.poll_seconds);
+        adjust(&mut room.red_next, room.red_poll, old.red_poll_seconds, cfg.red_poll_seconds);
     } else if !cfg.offline_red {
         room.red_hint = false;
         room.red_next = u64::MAX;
@@ -169,7 +172,7 @@ pub(super) fn reschedule(room: &mut Room, old: &Config, cfg: &Config, time: u64)
         room.red_next = 0;
     } else {
         let (before, after) = (room.red_interval(old), room.red_interval(cfg));
-        adjust(&mut room.red_next, before, after);
+        adjust(&mut room.red_next, room.red_poll, before, after);
     }
 }
 
@@ -205,6 +208,9 @@ pub(super) fn update_idle(room: &mut Room, cfg: &Config, time: u64, running: boo
         && time.saturating_sub(room.last_red) >= cfg.idle_after_seconds;
     if room.idle == idle { return false; }
     room.idle = idle;
+    room.anchor_poll = None;
+    room.red_poll = None;
+    room.status_retry = false;
     let due = if idle { time.saturating_add(cfg.idle_poll_seconds) } else { 0 };
     room.next = due;
     room.red_next = due;
@@ -360,6 +366,38 @@ mod tests {
         assert_eq!(latest(&cfg, 157, 228), 198);
         assert_eq!(published_at(&json!({}), 200), 200);
         assert_eq!(published_at(&json!({"start_time":222}), 200), 200);
+    }
+
+    #[test]
+    fn interval_edits_recompute_failed_polls_from_completion_in_both_directions() {
+        let long = Config { poll_seconds: 60, red_poll_seconds: 60, ..Default::default() };
+        let short = Config { poll_seconds: 10, red_poll_seconds: 10, ..long.clone() };
+        for (old, new, expected) in [(&long, &short, 130), (&short, &long, 160)] {
+            let mut room = Room::new(7);
+            room.checked = true;
+            room.live = 1;
+            room.retry_status(100);
+            PollOutcome { anchor: Some(Err(anyhow::anyhow!("anchor"))), red: None }.schedule(&mut room, old, 100);
+            PollOutcome { anchor: None, red: Some(Err(anyhow::anyhow!("red"))) }.schedule(&mut room, old, 102);
+            reschedule(&mut room, old, new, 105);
+            assert_eq!((room.next, room.red_next, room.status_next), (expected, expected + 2, 130));
+            room.hint(false, 106);
+            reschedule(&mut room, new, old, expected + 2);
+            assert_eq!((room.next, room.red_next), (0, expected + 2));
+        }
+    }
+
+    #[test]
+    fn interval_edits_keep_disabled_red_and_clear_backoff_after_success() {
+        let old = Config { poll_seconds: 60, red_poll_seconds: 60, ..Default::default() };
+        let new = Config { poll_seconds: 10, red_poll_seconds: 10, ..old.clone() };
+        let mut room = Room::new(7);
+        room.checked = true;
+        room.live = 1;
+        PollOutcome { anchor: Some(Err(anyhow::anyhow!("anchor"))), red: None }.schedule(&mut room, &old, 100);
+        PollOutcome { anchor: Some(Ok(false)), red: None }.schedule(&mut room, &old, 160);
+        reschedule(&mut room, &old, &new, 165);
+        assert_eq!((room.next, room.red_next), (170, u64::MAX));
     }
 
     // 先只改无关设置，再缩短红包周期和增加天选周期，验证已等待时长、紧急提示与离线开关互不覆盖。

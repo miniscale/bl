@@ -1,5 +1,6 @@
 //! 独立日志库。连接仅供归档线程使用，不访问参与账本。
 use crate::{
+    csv_export::csv_cell,
     log_archive::{Deleted, Filter, Page, Row, CATEGORIES},
     model::Config,
 };
@@ -13,6 +14,14 @@ use std::{
 };
 
 const MIB: u64 = 1024 * 1024;
+// 同一数字生成迁移目标和打包标记；标记用于运行时错误，避免发布优化移除。
+macro_rules! log_schema {
+    ($version:literal) => {
+        const LOG_SCHEMA_VERSION: i64 = $version;
+        const LOG_SCHEMA_MARKER: &str = concat!("BILI_LOG_SCHEMA=", stringify!($version), ";");
+    };
+}
+log_schema!(4);
 // (run,id) 是同次运行内的合并键；seq 使用单调增长的数据库序号，不能拿行编号代替删除边界。
 // 时间与类别索引服务范围检索，run 索引用于仅查看上次非空运行的历史。
 const SCHEMA: &str = "
@@ -249,7 +258,7 @@ fn schema_version(db: &Connection) -> Result<i64> {
         ensure!(empty, "日志库包含未知表结构");
         return Ok(0);
     }
-    ensure!(app == 0x424c4f47 && matches!(version, 1 | 2 | 3 | 4), "日志库来源或版本不匹配");
+    ensure!(app == 0x424c4f47 && (1..=LOG_SCHEMA_VERSION).contains(&version), "日志库来源或版本不匹配：{}", LOG_SCHEMA_MARKER);
     Ok(version)
 }
 
@@ -321,6 +330,7 @@ impl LogDb {
         if version < 4 {
             tx.execute_batch(REQUEST_TEMPLATE_SCHEMA)?;
         }
+        ensure!(schema_version(&tx)? == LOG_SCHEMA_VERSION, "日志库迁移未达到声明的 schema 版本");
         tx.execute_batch(REQUEST_TEMPLATE_INDEX)?;
         // 空会话不计入历史。固定运行号，删除上次日志后也不会误选更早的会话。
         let previous = tx.query_row("SELECT coalesce(max(run),0) FROM logs", [], |r| r.get(0))?;
@@ -714,20 +724,18 @@ impl LogDb {
     }
 }
 
-// 双引号负责保留分隔符和换行。对可能被表格软件解释成公式的内容，另加单引号前缀。
-// 检查时跳过前导空白、控制字符和 BOM，并覆盖全角运算符；输出仍保留原文本的这些字符。
-pub(crate) fn csv_cell(value: &str) -> String {
-    let first =
-        value.trim_start_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{feff}');
-    let dangerous = first.starts_with(['=', '+', '-', '@', '＝', '＋', '－', '＠'])
-        || value.starts_with(['\t', '\r', '\n']);
-    let prefix = if dangerous { "'" } else { "" };
-    format!("\"{prefix}{}\"", value.replace('"', "\"\""))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_matches_packaging_marker() -> Result<()> {
+        let dir = Temp::new()?;
+        let db = LogDb::open(&dir.0)?;
+        let actual = schema_version(&db.db)?;
+        assert_eq!(LOG_SCHEMA_MARKER, format!("BILI_LOG_SCHEMA={actual};"));
+        Ok(())
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Temp(PathBuf);

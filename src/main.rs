@@ -15,6 +15,7 @@ mod api;
 mod app_info;
 mod backup_bundle;
 mod codec;
+mod csv_export;
 mod database;
 mod duration_format;
 mod engine;
@@ -49,25 +50,49 @@ mod ui_scroll;
 mod ui_layout;
 mod ui;
 
+use std::process::ExitCode;
+
 // 先建立用户数据目录的进程独占，再将窗口与后台任务的生命周期交给界面事件循环。
-fn main() {
+fn main() -> ExitCode {
+    let dir = store::dir();
+    run_startup(
+        instance::InstanceGuard::acquire(&dir),
+        || backup_bundle::recover_pending(&dir),
+        ui::run,
+        startup_message,
+    )
+}
+
+fn run_startup<G>(
+    lock: anyhow::Result<Option<G>>,
+    recover: impl FnOnce() -> anyhow::Result<bool>,
+    run_ui: impl FnOnce() -> anyhow::Result<()>,
+    notify: impl FnOnce(&str, bool),
+) -> ExitCode {
     // 保留具名守卫直到事件循环结束。若改为 let _，临时句柄会在此语句结束时释放。
     // 目录已被其他实例占用时显示提示，无法建立独占锁时显示错误。两种情况都在读取配置和账本前退出。
-    let _instance = match instance::InstanceGuard::acquire(&store::dir()) {
+    let _instance = match lock {
         Ok(Some(guard)) => guard,
-        Ok(None) => { startup_message("已有助手实例正在使用此用户数据目录，请返回已打开的窗口。", false); return; }
-        Err(error) => { startup_message(&format!("无法启动：{error:#}"), true); return; }
+        Ok(None) => {
+            notify("已有助手实例正在使用此用户数据目录，请返回已打开的窗口。", false);
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            notify(&format!("无法启动：{error:#}"), true);
+            return ExitCode::FAILURE;
+        }
     };
     // 跨文件导入中断时必须先恢复一致状态，不能先打开配置、日志或任何业务数据库。
-    if let Err(error) = backup_bundle::recover_pending(&store::dir()) {
-        startup_message(&format!("未完成的备份导入无法回滚，已阻止启动：{error:#}"), true);
-        return;
+    if let Err(error) = recover() {
+        notify(&format!("未完成的备份导入无法回滚，已阻止启动：{error:#}"), true);
+        return ExitCode::FAILURE;
     }
     // 启动失败或事件循环退出后返回；上抛的配置、托盘初始化或建窗错误在这里呈现。
-    if let Err(error) = ui::run() {
-        let message = format!("无法启动：{error:#}");
-        startup_message(&message, true);
+    if let Err(error) = run_ui() {
+        notify(&format!("无法启动：{error:#}"), true);
+        return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
 }
 
 // 启动阶段同时输出诊断文本和原生提示，图形子系统构建也能向用户反馈失败原因。
@@ -81,4 +106,59 @@ fn startup_message(message: &str, error: bool) {
             let title: Vec<u16> = "B站直播抽奖助手".encode_utf16().chain(Some(0)).collect();
             MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | if error {MB_ICONERROR} else {MB_ICONINFORMATION});
         }
+}
+
+#[cfg(test)]
+mod startup_exit_tests {
+    use super::{run_startup, ExitCode};
+    use anyhow::anyhow;
+
+    #[test]
+    fn lock_error_and_existing_instance_stop_before_recovery() {
+        for (lock, expected, is_error) in [
+            (Err(anyhow!("lock")), ExitCode::FAILURE, true),
+            (Ok(None::<()>), ExitCode::SUCCESS, false),
+        ] {
+            let mut notice = None;
+            let code = run_startup(
+                lock,
+                || panic!("recovery without lock"),
+                || panic!("UI without lock"),
+                |_, error| notice = Some(error),
+            );
+            assert_eq!(code, expected);
+            assert_eq!(notice, Some(is_error));
+        }
+    }
+
+    #[test]
+    fn rollback_failure_blocks_ui() {
+        let code = run_startup(
+            Ok(Some(())),
+            || Err(anyhow!("rollback")),
+            || panic!("UI after rollback failure"),
+            |message, error| assert!(error && message.contains("rollback")),
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn ui_failure_is_not_a_normal_close() {
+        for recovered in [false, true] {
+            let failed = run_startup(
+                Ok(Some(())),
+                || Ok(recovered),
+                || Err(anyhow!("window")),
+                |message, error| assert!(error && message.contains("window")),
+            );
+            assert_eq!(failed, ExitCode::FAILURE);
+            let closed = run_startup(
+                Ok(Some(())),
+                || Ok(recovered),
+                || Ok(()),
+                |_, _| panic!("unexpected startup message"),
+            );
+            assert_eq!(closed, ExitCode::SUCCESS);
+        }
+    }
 }

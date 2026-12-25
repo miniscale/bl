@@ -23,6 +23,17 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 // 队列可暂存更多来源，但最多同时轮询四个加载任务；同一主播还会经过跨运行时的异步锁。
 const MAX_IN_FLIGHT: usize = 4;
 const CACHE_VERSION: &str = "v1";
+// 仅声明当前构建的图片解码器支持的格式。
+pub(crate) const IMAGE_ACCEPT: &str = "image/webp,image/png,image/jpeg,image/gif";
+
+fn is_public_cdn_url(url: &url::Url) -> bool {
+    url.username().is_empty() && url.password().is_none() && url.port().is_none()
+        && url.host_str().is_some_and(|host| host == "hdslb.com" || host.ends_with(".hdslb.com"))
+}
+
+pub(crate) fn is_https_cdn_url(url: &url::Url) -> bool {
+    url.scheme() == "https" && is_public_cdn_url(url)
+}
 
 /// 仅允许官方图片域及其子域，统一为 HTTPS，拒绝账号信息与非默认端口并去掉片段。
 pub fn normalize_url(value: &str) -> Option<String> {
@@ -37,13 +48,7 @@ pub fn normalize_url(value: &str) -> Option<String> {
         value.to_string()
     };
     let mut url = url::Url::parse(&value).ok()?;
-    let host = url.host_str()?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-        || !(host == "hdslb.com" || host.ends_with(".hdslb.com"))
-    {
+    if !matches!(url.scheme(), "http" | "https") || !is_public_cdn_url(&url) {
         return None;
     }
     url.set_scheme("https").ok()?;
@@ -169,13 +174,14 @@ fn public_client() -> reqwest::Result<reqwest::Client> {
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .pool_max_idle_per_host(2)
-        .user_agent("BiliLotteryRust/0.1 avatar-cache")
+        .user_agent(concat!("BiliLotteryRust/", env!("CARGO_PKG_VERSION")))
         .build()
 }
 
-async fn get_limited(client: &reqwest::Client, source: &str, limit: usize, stop: &AtomicBool) -> Result<Vec<u8>> {
+async fn get_limited(client: &reqwest::Client, source: &str, accept: &str, limit: usize, stop: &AtomicBool) -> Result<Vec<u8>> {
     ensure!(!stop.load(Ordering::Relaxed), "头像加载已停止");
-    let mut response = client.get(source).send().await?.error_for_status()?;
+    let mut response = client.get(source).header(reqwest::header::ACCEPT, accept).send().await?;
+    ensure!(response.status().is_success(), "头像请求失败（HTTP {}）", response.status().as_u16());
     // 已声明长度的超大响应可以直接拒绝。没有长度或实际内容与声明不符时，逐块累计也能限制缓冲区大小。
     ensure!(
         response
@@ -282,7 +288,7 @@ async fn fetch_locked(directory: &Path, source: &AvatarSource, client: &reqwest:
         // 旧通知头像只记录了主播和房间号。首次取得有效地址时，把这张图归入该地址对应的版本。
         fs::rename(legacy, &path)?;
     } else {
-        let bytes = get_limited(client, &source.url, MAX_BYTES, stop).await?;
+        let bytes = get_limited(client, &source.url, IMAGE_ACCEPT, MAX_BYTES, stop).await?;
         let png = normalized_png(&bytes)?;
         fs::create_dir_all(&dir).context("创建头像缓存目录失败")?;
         crate::store::atomic_write(&path, &png)?;
@@ -359,7 +365,7 @@ pub fn live_profile(dir: &Path, room: u64, anchor: u64) -> (String, Option<PathB
             let client = public_client().ok()?;
             let stop = AtomicBool::new(false);
             let endpoint = format!("{}/live_user/v1/UserInfo/get_anchor_in_room?roomid={room}", crate::api::LIVE);
-            let bytes = get_limited(&client, &endpoint, 64 * 1024, &stop).await.ok()?;
+            let bytes = get_limited(&client, &endpoint, "application/json", 64 * 1024, &stop).await.ok()?;
             let (uname, face) = anchor_profile(&bytes, anchor).ok()?;
             name = uname;
             fetch_locked(&directory, &AvatarSource { anchor, url: face? }, &client, &stop).await.ok()

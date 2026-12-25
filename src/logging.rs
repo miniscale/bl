@@ -375,7 +375,8 @@ impl LogBuffer {
                 (None, None) => true,
                 _ => false,
             };
-            old.event == event && same_source && old.response == response && now.duration_since(old.last) <= Duration::from_secs(30)
+            old.event == event && same_source && now.duration_since(old.last) <= Duration::from_secs(30)
+                && old.request_template == request_template && old.response == response
                 && split_log_line(&old.line[..old.body_len]).map(|(_, text)| text)
                     == split_log_line(&line).map(|(_, text)| text)
         }) {

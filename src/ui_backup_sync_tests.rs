@@ -70,9 +70,46 @@ fn hidden_backup_sync_options_package_preview_merge_conflicts_and_close(){
                         assert!(app.read(cx).data_directory_gate(cx).blocks_exit());
                     })?;
                     for _ in 0..800{if cx.update(|cx|!app.read(cx).backup_sync.busy){break;}cx.background_executor().timer(Duration::from_millis(20)).await;}
-                    handle.update(cx,|_,window,cx|{
+                    let path=handle.update(cx,|_,window,cx|{
                         assert!(!app.read(cx).backup_sync.busy && !app.read(cx).backup_sync.failed,"{}",app.read(cx).backup_sync.message);
                         let path=app.read(cx).backup_sync.last_path.clone();let loaded=crate::backup_bundle::read(std::path::Path::new(&path)).unwrap();assert!(loaded.values.contains_key("preferences"));
+                        // A 含偏好，B 不含；回环服务拒绝错误凭据，不能让预览回退到 A。
+                        app.update(cx,|ui,cx|{
+                            ui.backup_sync.local.update(cx,|s,cx|s.set_value("",window,cx));
+                            ui.backup_sync.draft.preferences=false;
+                            ui.save_backup_options(cx);
+                            ui.webdav.password.update(cx,|s,cx|s.set_value("invalid-password",window,cx));
+                            ui.save_webdav(cx);
+                        });
+                        let b=target("upload",&app,window,cx);click(b.center(),window,cx);
+                        assert!(app.read(cx).backup_sync.busy);
+                        path
+                    })?;
+                    for _ in 0..800{if cx.update(|cx|!app.read(cx).backup_sync.busy){break;}cx.background_executor().timer(Duration::from_millis(20)).await;}
+                    let expected=handle.update(cx,|_,window,cx|{
+                        let state=&app.read(cx).backup_sync;
+                        assert!(!state.busy && state.failed,"{}",state.message);
+                        assert_ne!(state.last_path,path);
+                        assert!(state.message.contains("上传失败") && state.message.contains("认证失败") && state.message.contains(&state.last_path),"{}",state.message);
+                        let package=crate::backup_bundle::read(std::path::Path::new(&state.last_path)).unwrap();
+                        assert!(!package.values.contains_key("preferences"));
+                        assert!(state.local.read(cx).value().as_str().is_empty());
+                        let b=target("preview",&app,window,cx);click(b.center(),window,cx);
+                        assert!(app.read(cx).backup_sync.busy);
+                        package.values
+                    })?;
+                    for _ in 0..800{if cx.update(|cx|!app.read(cx).backup_sync.busy){break;}cx.background_executor().timer(Duration::from_millis(20)).await;}
+                    handle.update(cx,|_,window,cx|{
+                        let state=&app.read(cx).backup_sync;
+                        assert!(!state.busy && !state.failed,"{}",state.message);
+                        assert!(matches!(&state.prepared,Some(Plan::Bundle(pkg)) if pkg.values==expected),"空路径必须预览 B");
+                        let b=target("cancel",&app,window,cx);click(b.center(),window,cx);
+                        app.update(cx,|ui,cx|{
+                            ui.webdav.password.update(cx,|s,cx|s.set_value(config.password.clone(),window,cx));
+                            ui.save_webdav(cx);
+                            ui.backup_sync.draft.preferences=true;
+                            ui.save_backup_options(cx);
+                        });
                         app.update(cx,|ui,cx|ui.backup_sync.local.update(cx,|s,cx|s.set_value(format!("{path}x"),window,cx)));
                         let b=target("local",&app,window,cx);click(b.center(),window,cx);assert!(app.read(cx).backup_sync.local.read(cx).presentation().focus_handle().is_focused(window));
                         for key in ["end","backspace"]{window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent{keystroke:Keystroke::parse(key).unwrap(),is_held:false,prefer_character_input:false}),cx);draw(window,cx);}

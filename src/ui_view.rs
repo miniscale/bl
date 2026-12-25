@@ -636,7 +636,11 @@ impl Page {
 
 impl LotteryApp {
     fn content_width(&self, window: &Window) -> f32 {
-        ui_layout::content_width(f32::from(window.viewport_size().width), self.config.ui_font_size as f32 / 14., self.ui_preferences.sidebar_collapsed)
+        ui_layout::content_width(
+            f32::from(window.viewport_size().width),
+            ui_layout::font_scale(self.config.ui_font_size),
+            self.ui_preferences.sidebar_collapsed,
+        )
     }
 
     fn title_bar(&self, p: Palette) -> TitleBar {
@@ -883,7 +887,7 @@ impl LotteryApp {
     /// 收起时保留图标、计数、无障碍名称和提示；侧栏折叠偏好单独持久化。
     fn sidebar(&self, p: Palette, short: bool, room_count: usize, cx: &mut Context<Self>) -> Div {
         let collapsed = self.ui_preferences.sidebar_collapsed;
-        let scale = self.config.ui_font_size as f32 / 14.;
+        let scale = ui_layout::font_scale(self.config.ui_font_size);
         let pages = [
             (Page::Dashboard, IconName::LayoutDashboard, "工作台"),
             (Page::Pending, IconName::Hourglass, "待参与"),
@@ -915,8 +919,8 @@ impl LotteryApp {
                 .px(if collapsed { px(0.) } else { px(12. * scale) })
                 .h(px(if short { 32. } else if collapsed { 38. } else { 42. } * scale))
                 .rounded_lg()
-                .bg(if selected { p.accent } else { p.panel })
-                .text_color(if selected { cx.theme().primary_foreground } else { p.muted })
+                .bg(if selected { p.tint } else { p.panel })
+                .text_color(if selected { p.accent } else { p.muted })
                 .tooltip(page.help())
                 .tooltip_placement(gpui_kit::component::Placement::Right)
                 .when(collapsed, |button| button.tooltip_show_delay(Duration::from_millis(250)))
@@ -929,12 +933,12 @@ impl LotteryApp {
                         .when(collapsed, |row| row.justify_center())
                         .child(Icon::new(name).size_5())
                         .when(pending_edit, |r| r.child(div().absolute().right_0().top_1().size_2()
-                            .rounded_full().bg(if selected { cx.theme().primary_foreground } else { p.amber })))
+                            .rounded_full().bg(p.amber)))
                         .when(!collapsed, |row| {
                             row.gap_2().child(div().flex_1().min_w_0().text_base()
                                 .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD)).child(label))
                                 .children(count.map(|n| div().text_xs().px_1().min_w(rems(1.5)).text_center()
-                                    .rounded_full().bg(if selected { cx.theme().primary_foreground.opacity(0.16) } else { p.soft }).child(n.to_string())))
+                                    .rounded_full().bg(if selected { p.panel } else { p.soft }).child(n.to_string())))
                         })
                         .when(collapsed, |row| {
                             row.children(count.map(|n| {
@@ -1071,6 +1075,9 @@ impl LotteryApp {
     }
     fn header(&self, p: Palette, narrow: bool, cx: &mut Context<Self>) -> Div {
         let running = self.runner.is_some();
+        let status_color = if self.exiting || self.stopping || self.restore.pending() || self.resume_at.is_some() {
+            p.amber
+        } else if running { p.green } else { p.muted };
         let sidebar_action = if self.ui_preferences.sidebar_collapsed {
             "展开侧边栏"
         } else {
@@ -1078,8 +1085,7 @@ impl LotteryApp {
         };
         row()
             .w_full()
-            .justify_between()
-            .gap_2()
+            .gap(if narrow { rems(0.25) } else { rems(0.75) })
             .child(
                 Button::new("toggle-sidebar")
                     .ghost()
@@ -1094,14 +1100,11 @@ impl LotteryApp {
                     .on_click(cx.listener(|ui, _, _, cx| ui.toggle_sidebar(cx))),
             )
             .child(
-                col().gap_1().flex_1().min_w_0().child(
-                    div()
-                        .when(narrow, |title| title.text_lg())
-                        .when(!narrow, |title| title.text_xl())
-                        .whitespace_nowrap()
-                        .font_weight(FontWeight::BOLD)
-                        .child(text(self.page.title())),
-                ),
+                div().flex_1().min_w_0().truncate()
+                    .when(narrow, |title| title.text_lg())
+                    .when(!narrow, |title| title.text_xl())
+                    .font_weight(FontWeight::BOLD)
+                    .child(text(self.page.title())),
             )
             .child(self.inbox_button(p, cx))
             .when(self.page == Page::Dashboard, |header| header.child(
@@ -1135,9 +1138,9 @@ impl LotteryApp {
                     .disabled(self.exiting || self.stopping || self.json_dirty)
                     .on_click(cx.listener(|ui, _, window, cx| ui.toggle_theme(window, cx))),
             )
-            .child(row().gap_1().flex_shrink_0().text_xs().text_color(p.muted)
-                .child(div().size_2().rounded_full().bg(
-                    if self.exiting || self.stopping || self.restore.pending() { p.amber } else if running { p.green } else { p.muted }))
+            .child(row().gap_1().flex_shrink_0().text_xs().text_color(status_color)
+                .font_weight(FontWeight::MEDIUM).whitespace_nowrap()
+                .child(div().size_2().rounded_full().bg(status_color))
                 .child(text(
                 if self.exiting {
                     "正在退出"
@@ -2234,7 +2237,7 @@ impl LotteryApp {
         let entries = Self::page_entries(&self.panels, self.page, self.pending_filter).0;
         let len = entries.len();
         let mode = self.record_view_mode();
-        let scale = self.config.ui_font_size as f32 / 14.;
+        let scale = ui_layout::font_scale(self.config.ui_font_size);
         let width = (self.content_width(window) - 12.).max(0.) * scale;
         #[cfg(test)]
         let width = crate::ui_scroll::TEST_WIDTH.get().map(f32::from).unwrap_or(width);

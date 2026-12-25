@@ -6,6 +6,7 @@ use crate::webdav::tests::Sandbox;
 struct State {
     files:BTreeMap<String,(Vec<u8>,String)>,seq:usize,puts:Vec<(String,usize)>,
     force_status:Option<u16>,weak:bool,missing_etag:bool,ignore_conditions:bool,
+    corrupt_sync_size:bool,
     sync_gets:usize,barrier:Option<Arc<GetBarrier>>,wrong_auth:bool,events:Vec<&'static str>,
 }
 struct GetBarrier { state:Mutex<(usize,bool,bool)>,changed:Condvar }
@@ -87,6 +88,14 @@ fn serve(stream:TcpStream,state:Arc<Mutex<State>>){
     let mut barrier=None;
     let (code,data,tag)=if method=="GET" {
         let value=s.files.get(&path).cloned();
+        let mut value=value;
+        if path.ends_with(SYNC_NAME) && s.corrupt_sync_size {
+            if let Some((bytes,_))=&mut value {
+                let mut manifest:SyncManifest=serde_json::from_slice(bytes).unwrap();
+                manifest.component.compressed_size+=1;
+                *bytes=bundle::canonical(&manifest).unwrap();
+            }
+        }
         if path.ends_with(SYNC_NAME){s.sync_gets+=1;if s.sync_gets<=2{barrier=s.barrier.clone();}}
         match value{Some((bytes,tag))=>if headers.get("if-none-match")==Some(&tag){(304,Vec::new(),Some(tag))}else{(200,bytes,Some(tag))},None=>(404,Vec::new(),None)}
     }else if method=="PUT"{
@@ -144,6 +153,15 @@ fn webdav_sync_http_backup_roundtrip_keeps_compatibility_and_verifies_objects(){
     let name=format!("bili-backup-{}.json",bundle::hash(&bundle::canonical(&loaded.manifest).unwrap()).unwrap());
     let downloaded=download_bundle(&fixture.config,&name).unwrap();assert_eq!(bundle::canonical(&loaded.values).unwrap(),bundle::canonical(&downloaded.values).unwrap());
     assert!(!fixture.state.lock().unwrap().wrong_auth);
+}
+#[test]
+fn webdav_sync_rejects_published_manifest_with_same_hash_but_wrong_size(){
+    let fixture=Fixture::new();
+    fixture.state.lock().unwrap().corrupt_sync_size=true;
+    let dir=device(vec![row(7,1)]);
+    let error=prepare(&fixture.config,&dir.0).unwrap_err();
+    assert!(error.to_string().contains("组件元数据不一致"),"{error:#}");
+    assert_eq!(fixture.state.lock().unwrap().sync_gets,2);
 }
 #[test]
 fn webdav_sync_two_devices_real_412_interleaving_keeps_both_business_keys(){

@@ -224,14 +224,16 @@ fn backup_sync_key_indexes_migrate_old_schema_and_keep_large_retention_semantics
     // 6000 个过期键加一个新键：在磁盘临时 SQLite 上验证索引迁移、删除计划和保留语义，
     // 不把内存基准或单纯的 SQL 字符串检查当作端到端证据。
     let dir=setup();
-    let mut records:(Vec<_>)=(1..=6000).map(|id|row(7,id,"ended")).collect();
+    let mut records:Vec<_>=(1..=6000).map(|id|row(7,id,"ended")).collect();
     let mut current=row(7,6001,"ended");current.updated=100_000;current.end=100_001;records.push(current.clone());
     apply(&dir.0,&Data{records,..Default::default()}).unwrap();
 
     // 模拟没有新索引的既有同步表；维护入口本身必须无损补齐索引。
     let mut db=crate::database::open_existing(&dir.0).unwrap();
     db.execute_batch("DROP INDEX sync_variants_by_key; DROP INDEX sync_conflicts_by_key;").unwrap();
+    crate::database::PRUNE_TABLE_QUERIES.set(0);
     assert_eq!(crate::database::maintenance(&mut db,1,0,100_000).unwrap(),6000);
+    assert_eq!(crate::database::PRUNE_TABLE_QUERIES.get(),3);
     for (table,index) in [("sync_variants","sync_variants_by_key"),("sync_conflicts","sync_conflicts_by_key")] {
         let present:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?)",[index],|r|r.get(0)).unwrap();
         assert!(present,"{table} must gain {index} during the idempotent schema upgrade");

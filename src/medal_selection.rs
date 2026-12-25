@@ -93,8 +93,8 @@ impl DanmakuPreview {
                 completed += 1;
                 continue;
             }
-            // 未查询、隔日或提交后待复核都不能解释为“未完成”。只展示当日详情已确认的真实任务。
-            if row.task_day != day || !row.detail_verified {
+            // 点赞或房间变化后允许预览，发送前后台会复查。弹幕提交后待复核仍排除。
+            if row.task_day != day || !(row.detail_verified || row.danmaku_preview_only) {
                 unqueried += 1;
                 continue;
             }
@@ -214,7 +214,7 @@ impl MedalPanel {
                 .child(div().p_3().bg(c.soft).rounded_lg().text_color(c.ink).child(label(plan.message.clone())))
                 .child(label(format!("已排除任务完成 {} 位、直播中 {} 位、状态未知 {} 位", plan.completed, plan.live, plan.unknown)).text_xs().text_color(c.muted))
                 .child(label(format!("任务待查 {} 位、无弹幕任务 {} 位", plan.unqueried, plan.missing_task)).text_xs().text_color(c.muted))
-                .when(plan.unqueried > 0, |d| d.child(label("部分主播缺少当日已查询进度，请先点“查询任务”再重新预览。").text_sm().text_color(c.amber)))
+                .when(plan.unqueried > 0, |d| d.child(label("部分主播今日未查询或弹幕进度待复核，请点“查询任务”后重新预览。").text_sm().text_color(c.amber)))
                 .when(hidden > 0, |d| d.child(label(format!("候选中包含筛选外 {hidden} 位主播")).text_sm().text_color(c.amber)));
             let dialog = if count == 0 {
                 dialog.child(label("没有可选主播：仅展示任务范围内当日已查询、弹幕任务未完成且未开播或轮播的主播。未查询时请先点“查询任务”。"))
@@ -727,6 +727,21 @@ mod tests {
         let plan = DanmakuPreview::all_selected(&view, &[0], 8, "晚上好").unwrap();
         assert_eq!(plan.targets.anchors, BTreeSet::from([1, 2]));
         assert_eq!(plan.recipients.iter().map(|row| row.hidden).collect::<Vec<_>>(), [false, true]);
+    }
+
+    #[test]
+    fn danmaku_preview_keeps_queried_replay_after_like_but_not_pending_danmaku() {
+        let mut row = danmaku_candidate(9, Some(2), 8);
+        row.tasks.like = Some(Progress { current: 10, target: 10, done: true });
+        row.tasks.danmaku = Some(Progress { current: 0, target: 10, done: false });
+        row.detail_verified = false;
+        row.danmaku_preview_only = true;
+        let mut view = MedalState { medals: vec![row], selected: [9].into(), ..Default::default() };
+        let plan = |view: &MedalState, day| DanmakuPreview::all_selected(view, &[], day, "比心").unwrap();
+        assert_eq!(plan(&view, 8).recipients[0].progress, (0, 10));
+        assert_eq!(plan(&view, 9).unqueried, 1);
+        view.medals[0].danmaku_preview_only = false;
+        assert_eq!(plan(&view, 8).unqueried, 1);
     }
 
     #[test]
