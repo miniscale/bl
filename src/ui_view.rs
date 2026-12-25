@@ -192,9 +192,11 @@ fn room_detail_line(label: &'static str, value: impl Into<SharedString>, p: Pale
     #[cfg(test)]
     let sample = format!("{label}={value}");
     let line = row()
-        .items_start()
-        .gap_3()
+        .gap_2()
+        .px_2()
         .py_1()
+        .rounded_md()
+        .hover(|style| style.bg(p.soft))
         .child(
             div()
                 .w(rems(5.))
@@ -468,13 +470,30 @@ fn open_room_detail(
         let font = cx.theme().font_size;
         let width = (font * 62.).min(window.viewport_size().width * 0.92);
         let height = (window.viewport_size().height * 0.65).min(font * 26.);
-        let left = dialog_scroll_area(
+        let host = row()
+            .flex_shrink_0()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .bg(p.soft)
+            .child(icon(IconName::UserRound).text_color(p.blue))
+            .child(
+                text(crate::model::host_name(&snapshot.name).to_owned())
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .when(snapshot.anchor > 0, |header| {
+                header.child(badge(format!("UID {}", snapshot.anchor), p.blue, p))
+            });
+        let details = dialog_scroll_area(
             "room-detail-scroll",
             &scroll,
             height,
             col()
                 .gap_1()
-                .p_3()
+                .pr_2()
                 .child(number)
                 .child(room_detail_line("完整标题", title.to_owned(), p))
                 .child(room_detail_line("直播状态", live, p))
@@ -504,6 +523,13 @@ fn open_room_detail(
                     cx,
                 )),
         );
+        let left = col()
+            .gap_1()
+            .min_h_0()
+            .text_sm()
+            .text_color(p.ink)
+            .child(host)
+            .child(details.flex_1().min_h_0());
         let content = row()
             .items_stretch()
             .w_full()
@@ -522,7 +548,7 @@ fn open_room_detail(
                     &stream_scroll,
                     cx,
                 )
-                .w(width * 0.42)
+                .w(width * 0.44)
                 .flex_none(),
             );
         #[cfg(test)]

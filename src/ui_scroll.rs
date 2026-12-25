@@ -184,7 +184,7 @@ pub fn with_vertical_scrollbar(
 pub fn scroll_area(id: &'static str, scroll: &ScrollHandle, content: Div) -> Stateful<Div> {
     with_vertical_scrollbar(
         id,
-        "scrollbar",
+        format!("{id}-scrollbar"),
         scroll,
         content
             // 内容节点也必须随视口区分；弹窗覆盖页面时，底层页面和弹窗

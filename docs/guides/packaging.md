@@ -36,12 +36,16 @@ package.cmd -IsccPath "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 
 ## GitHub Actions 自动发布
 
-[`.github/workflows/release.yml`](../../.github/workflows/release.yml) 在推送到 `main` 分支后自动运行，也可以在 Actions 页面手动触发（`workflow_dispatch`）：
+首次部署时，先把 [调度入口模板](../../packaging/master-release.yml) 原样放入默认分支 `master` 的 `.github/workflows/release.yml`（保留空白 README），再提交并推送 `main` 的工作流文件。确认该仓库的 `GH_VISIBILITY_TOKEN` 仍有效，并具有仅限此仓库的 `Administration: read/write` 权限。
+
+推送到 `main` 后，[准备工作流](../../.github/workflows/prepare.yml) 检查调度入口和提交，再将仓库设为公开，使用内置 `GITHUB_TOKEN` 的 `actions: write` 权限调度一条新的 [构建发布运行](../../.github/workflows/release.yml)。构建校验触发来源和完整提交 SHA，不支持直接手动调度或重跑第二阶段。准备工作流持有并发锁、监控对应运行 ID，在结束、失败或监控超时后尝试恢复并确认私有；快速连续推送时以最新排队提交为准。
 
 1. 安装 Rust MSVC 工具链和 Inno Setup，读取 `Cargo.toml` 的 `[package].version` 作为版本号。
 2. 运行 `package.cmd`：先执行 `cargo test --locked` 与 Release 构建、管理员/DPI 清单校验，再生成便携 ZIP、安装版安装包与 SHA-256 校验文件。
 3. 上传工作流构建产物，并创建或更新标签为 `v<版本>` 的 GitHub Release，附上上述三个文件；发布说明取自 `CHANGELOG.md` 中对应版本的段落。
 
-版本号未变更时，后续提交会重新打包并覆盖同一 `v<版本>` Release 的资产与说明，不移动已有标签；升版并推送后创建新的 `v<新版本>` Release。发布使用工作流内置的 `GITHUB_TOKEN`（需要 `contents: write` 权限，已写在 workflow 中）。
+同一版本的 Release 只能由指向同一提交的运行更新；如果版本已绑定其他提交，发布会拒绝覆盖。中间 Artifact 保留一天，成功发布后由独立任务删除。发布使用该任务的内置 `GITHUB_TOKEN`（`contents: write`）。
+
+公开期间，即使 README 为空，所有公开分支和历史仍可访问。请勿强制取消负责恢复私有的准备运行；如果 runner 丢失、令牌失效或 GitHub API 不可用，需在仓库 Settings 中手动恢复私有。公开状态下创建的新运行是否使用免费计算额度，需结合账户账单验证；仓库恢复私有后，同仓库的 Release 也不再公开下载。
 
 注意：`package.cmd`、`packaging/`、`build.cmd`、`msvc-env.cmd`、`verify-admin-manifest.cmd` 必须一并提交到 GitHub，否则 Actions 中会直接失败。GitHub 托管运行器不会做人工安装/启动验证，且产物仍未签名。

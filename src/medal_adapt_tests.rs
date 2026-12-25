@@ -183,7 +183,7 @@ async fn refresh_syncs_only_selected_positive_free_rows_and_keeps_going_after_fa
 #[tokio::test]
 async fn detail_cooldown_leaves_remaining_hosts_unattempted() {
     // 与单个主播的普通查询错误区分开来。账号进入冷却后，后续主播没有发起请求，也不应留下失败提示。
-    let (endpoint, server) = server(vec![(DETAIL, json!({"code":-352}))]);
+    let (endpoint, server) = server(vec![(DETAIL, json!({"code":-412}))]);
     let worker = worker(endpoint);
     {
         let mut state = worker.state.lock().unwrap();
@@ -201,7 +201,7 @@ async fn detail_cooldown_leaves_remaining_hosts_unattempted() {
     assert_eq!(server.join().unwrap().len(), 1);
     let state = worker.state.lock().unwrap();
     assert!(state.status.contains("失败 1 / 未执行 1") && state.status.contains("冷却"));
-    assert!(state.medals[0].note.contains("-352") && state.medals[1].note.is_empty());
+    assert!(state.medals[0].note.contains("-412") && state.medals[1].note.is_empty());
 }
 
 #[tokio::test]

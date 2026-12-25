@@ -1635,6 +1635,12 @@ fn apply_entry_result(ledger:&mut LedgerEntry<'_>,v:&Value,view:&Shared,config:&
     }
     if let Some(change)=apply_draw(&mut row,v,view) {commit_result(ledger,row,change,view,config)?;}
     else if recovered {commit_joined(ledger,row,view)?;}
+    else if matches!(row.status.as_str(),"found"|"skipped") && lottery_result::draw_observed(&row.kind,v) {
+        // 保留跳过原因，不猜测开奖时间。
+        if row.status=="found" {row.detail="已收到获奖名单，活动已结束".into();}
+        row.status="ended".into();
+        ledger.put(row)?;
+    }
     else if row.info!=previous.info||row.end!=previous.end {ledger.put(row)?;}
     Ok(())
 }
@@ -2780,6 +2786,18 @@ mod live_time_tests;
         let joined=saved.find(1,2,"red",4).unwrap();
         assert_eq!(joined.status,"joined");
         assert_eq!(joined.display_title(),"亲密度红包");
+        restored.put(Record{kind:"red".into(),id:5,status:"found".into(),end:0,
+            detail:"弹幕发现，等待接口核实".into(),..sample_row()}).unwrap();
+        for invalid in [json!({"lot_id":5,"winners":[{}]}),json!({"lot_id":5,"room_id":9,"winners":[[8]]})] {
+            apply_result(&mut restored,1,2,"red",&invalid,&view,&cfg).unwrap();
+            assert_eq!(restored.find(1,2,"red",5).unwrap().status,"found");
+        }
+        let draw=json!({"lot_id":5,"award_num":7,"winners":[[2],[3],[4],[5],[6],[7],[8]]});
+        apply_result(&mut restored,1,2,"red",&draw,&view,&cfg).unwrap();
+        let saved=Ledger::load().unwrap();
+        let archived=saved.find(1,2,"red",5).unwrap();
+        assert_eq!(archived.status,"ended");
+        assert_eq!(crate::lottery_display::record_destination(archived,now()),crate::lottery_display::RecordPage::Ended);
         assert_eq!(view.lock().unwrap().notifications.len(),1);
         assert!(server.requests.lock().unwrap().is_empty());
     }

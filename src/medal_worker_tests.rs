@@ -1137,7 +1137,7 @@ fn like_limit_stops_batch_without_sync_or_failing_unattempted_hosts() {
     let (endpoint,thread) = server(vec![nav(7), (WALL,json!({"code":0,"data":{"list":[
         {"target_id":9,"live_status":1,"room_id":8}, {"target_id":10,"live_status":1,"room_id":11}
     ]}})), (DETAIL,json!({"code":0,"data":{"task_info":[{"jump_type":"like","sub_title":"0/300"}]}})),
-        ("webHeartBeat",json!({"code":0})), ("likeReportV3",json!({"code":-352}))]);
+        ("webHeartBeat",json!({"code":0})), ("likeReportV3",json!({"code":-412}))]);
     let mut worker = worker(endpoint);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(worker.run(Action::Like,7,[9,10].into())).unwrap();
@@ -1145,7 +1145,7 @@ fn like_limit_stops_batch_without_sync_or_failing_unattempted_hosts() {
     assert_eq!((state.stats.done,state.stats.failed,state.stats.sent),(1,1,1));
     assert_eq!((state.stats.accepted, state.stats.rejected), (0, 1));
     assert!(state.status.contains("保护性冷却"));
-    assert!(state.medals[0].note.contains("-352"));
+    assert!(state.medals[0].note.contains("-412"));
     assert!(state.status.contains("1 位未执行") && state.medals[1].note.is_empty());
     assert!(worker.logs.lock().unwrap().logs.iter().all(|line| !line.contains("进度刷新失败")));
     assert_eq!(thread.join().unwrap().len(),5);

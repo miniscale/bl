@@ -215,6 +215,9 @@ pub(super) fn summary_panel(
     let body = summary(&state.borrow().summary);
     let mut result = col()
         .gap_1()
+        .p_2()
+        .rounded_lg()
+        .bg(p.soft)
         .child(text("房间抽奖记录摘要").font_weight(FontWeight::SEMIBOLD))
         .child(text(body).text_sm().text_color(p.muted));
     if let (Some(owner), Some(room)) = (owner, NonZeroU64::new(room)) {
@@ -298,8 +301,10 @@ pub(super) fn panel(
                 row()
                     .id(("room-stream-event", u64::try_from(seq).unwrap_or_default()))
                     .gap_2()
-                    .px_2()
+                    .pl_2()
+                    .pr_4()
                     .py_2()
+                    .hover(|style| style.bg(p.soft))
                     .border_b_1()
                     .border_color(p.line)
                     .child(
@@ -343,25 +348,46 @@ pub(super) fn panel(
     let mut panel = col()
         .h_full()
         .min_h_0()
-        .gap_2()
+        .gap_1()
+        .text_sm()
+        .text_color(p.ink)
         .child(
             row()
-                .justify_between()
+                .flex_shrink_0()
                 .gap_2()
-                .child(text("开播 / 下播历史").font_weight(FontWeight::SEMIBOLD))
-                .child(text(status).text_xs().text_color(p.muted)),
+                .p_3()
+                .rounded_lg()
+                .bg(p.soft)
+                .child(icon(IconName::Clock).text_color(p.amber))
+                .child(
+                    text("开播 / 下播历史")
+                        .flex_1()
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(badge(
+                    status,
+                    if error {
+                        p.danger
+                    } else if total > 0 {
+                        p.green
+                    } else {
+                        p.muted
+                    },
+                    p,
+                )),
         )
         .when_some(recent, |panel, (live, offline)| {
             panel.child(
                 row()
                     .gap_2()
-                    .rounded_lg()
-                    .bg(p.soft)
+                    .border_b_1()
+                    .border_color(p.line)
+                    .hover(|style| style.bg(p.soft))
                     .p_2()
-                    .text_sm()
-                    .child(text("开播").text_color(p.muted))
+                    .text_xs()
+                    .child(text("最近开播").text_color(p.muted))
                     .child(text(live).min_w_0().flex_1())
-                    .child(text("下播").text_color(p.muted))
+                    .child(text("最近下播").text_color(p.muted))
                     .child(text(offline).min_w_0().flex_1()),
             )
         })

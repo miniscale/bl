@@ -50,4 +50,4 @@
 
 ## GitHub Actions 自动发布
 
-仓库的 [`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送到 `main` 或手动触发时运行 `package.cmd`，并按 `Cargo.toml` 版本创建或更新 `v<版本>` 的 GitHub Release。该工作流是约定的自动发布入口：本次交付中“不自动提交 Git、创建标签或上传发布”的约束仍适用于本地开发会话，只有推送代码触发的工作流才创建标签和发布。发布前请确认 `CHANGELOG.md` 已写入对应版本条目。
+推送 `main` 后，由 [准备工作流](.github/workflows/prepare.yml) 调度独立的 [构建发布工作流](.github/workflows/release.yml)，运行 `package.cmd` 并按 `Cargo.toml` 版本创建或更新 `v<版本>` 的 GitHub Release。部署与恢复方式见[打包指南](docs/guides/packaging.md#github-actions-自动发布)。本地开发会话仍不自动提交 Git、创建标签或上传发布。发布前请确认 `CHANGELOG.md` 已写入对应版本条目。

@@ -145,6 +145,7 @@ fn like_distinguishes_incomplete_response_from_rejection_without_false_cooldown(
         (r#"{"code":false}"#, false, "缺少code或格式无效"),
         ("<html>", false, "不是有效JSON"),
         (r#"{"code":-400}"#, true, "-400"),
+        (r#"{"code":-352}"#, true, "-352"),
     ] {
         let (endpoint, server) = mock(body, "x-rid-result: 2\r\n");
         let api = Api::new("bili_jct=mock; buvid3=mock; buvid4=fixture-buvid4".into(), Default::default()).unwrap().with_test_endpoint(endpoint);
@@ -155,14 +156,26 @@ fn like_distinguishes_incomplete_response_from_rejection_without_false_cooldown(
         assert_eq!(api.cooldown_seconds(), 0);
     }
 }
+#[tokio::test]
+async fn verification_rejects_join_without_blocking_other_rooms() {
+    let (endpoint, server) = mock(r#"{"code":-352,"message":"需要进行验证码校验"}"#, "");
+    let api = Api::new("bili_jct=test-only".into(), Default::default()).unwrap().with_test_endpoint(endpoint);
+    let monitor = api.with_stop(Default::default()).unwrap();
+    let error = api.join_red(1, 2, 3, 4).await.unwrap_err();
+    server.join().unwrap();
+    assert!(error.is::<JoinRejected>() && error.to_string().contains("错误码 -352"));
+    assert_eq!(monitor.cooldown_seconds(), 0);
+    monitor.guard().unwrap();
+}
+
 #[test]
 fn monitor_limit_blocks_account_writes_and_result_checks() {
     // 监控触发冷却后，结果核查与勋章写入都应在本地返回同一种冷却错误，无需服务端再次拒绝。
-    let (endpoint, server) = mock(r#"{"code":-352}"#, "");
+    let (endpoint, server) = mock(r#"{"code":-412}"#, "");
     let api = Api::new("bili_jct=mock".into(), Default::default()).unwrap().with_test_endpoint(endpoint);
     let monitor = api.with_stop(Default::default()).unwrap();
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-        assert!(monitor.room_base_info(&[8]).await.unwrap_err().to_string().contains("-352"));
+        assert!(monitor.room_base_info(&[8]).await.unwrap_err().to_string().contains("-412"));
         assert!(monitor.anchor_check(8).await.unwrap_err().is::<CooldownActive>());
         assert!(api.clone().for_result_check(|| true).guard().unwrap_err().is::<CooldownActive>());
         let medal = api.for_medals(Default::default()).unwrap();

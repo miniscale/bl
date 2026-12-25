@@ -654,7 +654,8 @@ impl Api {
         } else if path != NAV && code == Some(-111) {
             self.request_login_check();
         }
-        if matches!(code, Some(-412 | -509 | -352 | -799 | 429)) { self.start_shared_cooldown(); }
+        // -352 仅拒绝当前请求并保留人工验证提示，不启动或清除共享冷却。
+        if matches!(code, Some(-412 | -509 | -799 | 429)) { self.start_shared_cooldown(); }
         let anchor_result = kind == RequestKind::Result && path == "/xlive/lottery-interface/v1/Anchor/Check";
         if let Some(view) = &self.logs {
             // 脱敏和序列化在共享锁外完成，保留整个响应信封，不改变业务代码读取的 data。

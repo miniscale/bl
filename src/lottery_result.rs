@@ -186,6 +186,13 @@ pub fn has_winners(kind: &str, raw: &Value) -> bool {
     lists(kind, raw).any(|users| !users.is_empty())
 }
 
+// 部分名单中的有效账号足以证明开奖，但不能证明本人未中。
+pub(crate) fn draw_observed(kind: &str, raw: &Value) -> bool {
+    let users = lists(kind, raw);
+    users.clone().map(Vec::len).sum::<usize>() <= MAX_WINNERS
+        && users.flatten().any(|user| winner_uid(user).is_some())
+}
+
 // 红包实际获奖人数可少于奖池容量，不能多于容量。天选同时给出两个有效人数时必须一致。
 // 只有一个名单字段为数组、人数吻合且没有后续页或残缺标记时才可能完整，随后还要检查账号有效且唯一。
 fn consistent_count(kind: &str, raw: &Value, total: usize) -> bool {
