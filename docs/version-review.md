@@ -1,5 +1,11 @@
 # 版本评估记录
 
+## 2026-12-25：Windows PowerShell 打包脚本编码修复
+
+- 范围：为 `packaging/package.ps1` 恢复 UTF-8 BOM，避免 Windows PowerShell 5.1 按系统代码页读取中文路径；`package.cmd` 从该入口执行。打包事务回归增加 BOM 检查，防止后续移除。仅修复构建工具兼容性，不改变应用或分发内容，本次提交保持主分支版本 `0.13.0`，不包含工作区并行升版至 `0.13.1` 的改动。
+- 已验证：Windows PowerShell 5.1 运行 `packaging/test-package-transaction.ps1`，两项事务回归通过；独立 PowerShell 5.1 复制检查保留 `使用说明.txt` 文件名。目标文件 `git diff --check` 通过。
+- 未完成：`package.cmd -SkipBuild -PortableOnly` 已进入脚本，但因现有 EXE 产品版本 `0.12.3.0` 与并发更新后的 Cargo `0.13.1` 不一致而按保护逻辑拒绝；未重建 EXE，未验证最终 ZIP。需在 `dist` 中有与 Cargo 同版本的真实构建产物后重跑打包。
+
 ## 2026-12-25：Windows 开发环境初始化
 
 - 仅调整开发脚本的进程 PATH 和调用说明，不改变应用或发布产物；当前 0.13.0，不单独升版。

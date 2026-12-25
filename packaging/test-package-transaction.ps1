@@ -1,6 +1,10 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $packagePath = Join-Path $PSScriptRoot 'package.ps1'
+$scriptBytes = [IO.File]::ReadAllBytes($packagePath)
+if ($scriptBytes.Length -lt 3 -or $scriptBytes[0] -ne 0xEF -or $scriptBytes[1] -ne 0xBB -or $scriptBytes[2] -ne 0xBF) {
+    throw 'package.ps1 must use a UTF-8 BOM because package.cmd invokes Windows PowerShell 5.1.'
+}
 $tokens = $null
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($packagePath, [ref]$tokens, [ref]$parseErrors)
