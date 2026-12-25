@@ -428,6 +428,29 @@ impl DataDirectoryGate {
     }
 }
 
+/// 返回（配置来源号，规范房号）。无已配置来源时以规范号作为新增目标。
+fn resolve_medal_room(medal: &crate::medal::Medal, recent: Option<crate::api::RoomRead>,
+    configured: &[u64], rooms: &[crate::model::RoomSnapshot]) -> Result<(u64, u64)> {
+    let anchor = medal.anchor;
+    let requested = medal.link_room();
+    let conflict = "直播间主播身份已变化，请刷新勋章墙后重试";
+    ensure!(anchor > 0 && recent.is_none_or(|read| read.anchor == anchor), "{conflict}");
+    let active = rooms.iter().filter(|r| configured.binary_search(&r.source).is_ok());
+    let confirmed = active.clone().filter(|r| r.anchor == anchor)
+        .min_by_key(|r| (r.source != requested, r.id != requested, r.id == 0));
+    let canonical = confirmed.map(|r| r.id).filter(|id| *id > 0)
+        .or_else(|| recent.map(|r| r.room).filter(|id| *id > 0)).unwrap_or(requested);
+    let matches = |id| id != 0 && (id == requested || id == canonical);
+    let mut source = confirmed.map(|r| r.source);
+    for row in active {
+        if matches(row.id) || matches(row.source) {
+            ensure!(row.anchor == 0 || row.anchor == anchor, "{conflict}");
+            source.get_or_insert(row.source);
+        }
+    }
+    Ok((source.unwrap_or_else(|| if configured.contains(&requested) { requested } else { canonical }), canonical))
+}
+
 /// 主窗口拥有的交互状态；shared 是后台真实状态，rooms/logs/panels 是可重建展示快照。
 struct LotteryApp {
     config: Config,
@@ -510,6 +533,8 @@ struct LotteryApp {
     account_scroll: ScrollHandle,
     // 普通状态版本与账本版本分开，新增日志无需重新排序全部参与记录。
     last_rooms_revision: Option<(u64, bool)>,
+    wall_rooms_revision: Option<u64>,
+    medal_link_revision: (u64, u64),
     last_logs_revision: Option<(u64, u64)>,
     last_records_revision: u64,
     record_snapshot: Option<crate::lottery_display::RecordSnapshot>,
@@ -764,7 +789,7 @@ impl LotteryApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入房间号或直播间链接"));
         let room_search = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("搜索房间号、主播或标题")
+                .placeholder("房间号、主播、标题或 #配置号")
                 .default_value(ui_preferences.room_search.clone())
         });
         let history_search = cx.new(|cx| InputState::new(window, cx).placeholder("房间号、抽奖 ID、主播或奖品"));
@@ -1021,6 +1046,8 @@ impl LotteryApp {
             settings_scroll: ScrollHandle::new(),
             account_scroll: ScrollHandle::new(),
             last_rooms_revision: None,
+            wall_rooms_revision: None,
+            medal_link_revision: (0, 0),
             last_logs_revision: None,
             last_records_revision: u64::MAX,
             record_snapshot: None,
@@ -1319,7 +1346,7 @@ impl LotteryApp {
                 self.log_scroll.scroll_to_end();
             }
         }
-        if next.rooms != self.config.rooms { self.removed_room = None; }
+        if next.rooms != self.config.rooms { self.removed_room = None; self.wall_rooms_revision = None; }
         self.config = next;
         let room_opener = crate::room_open::RoomOpener::from_config(&self.config);
         self.medal_panel.update(cx, |panel, _| panel.set_room_opener(room_opener));
@@ -1444,51 +1471,57 @@ impl LotteryApp {
         self.last_refresh = None;
         self.report(result, "房间已添加", cx);
     }
-    fn add_medal_room_to_monitor(&mut self, uid: u64, anchor: u64, room: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_wall_rooms(&mut self, cx: &mut Context<Self>) {
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if self.wall_rooms_revision == Some(shared.rooms_revision) { return; }
+        self.wall_rooms_revision = Some(shared.rooms_revision);
+        let rooms = shared.rooms.clone();
+        drop(shared);
+        self.medal_panel.update(cx, |panel, cx| panel.set_monitored_rooms(&self.config.rooms, &rooms, cx));
+    }
+
+    fn linked_medal(&self, anchor: u64, room: u64, cx: &App) -> Option<crate::medal::Medal> {
+        let api = self.account_client.current()?;
+        if self.preview || api.expired() { return None; }
+        self.medal_panel.read(cx).linked_medal(api.local_medal_uid()?, anchor, room)
+    }
+
+    fn go_to_medal(&mut self, anchor: u64, room: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restore_busy || self.exiting || self.preview { return; }
+        let uid = self.account_client.current().filter(|api| !api.expired()).and_then(|api| api.local_medal_uid());
+        if uid.is_some_and(|uid| self.medal_panel.update(cx, |panel, cx| panel.locate_medal(uid, anchor, room, window, cx))) {
+            self.navigate(Page::Medals, window, cx);
+        } else {
+            self.report(Err(anyhow::anyhow!("账号或勋章已变化，请刷新勋章墙后重试")), "", cx);
+        }
+    }
+
+    fn add_medal_room_to_monitor(&mut self, uid: u64, anchor: u64, room: u64, allow_add: bool, window: &mut Window, cx: &mut Context<Self>) {
         let result = (|| -> Result<(u64, bool)> {
             ensure!(!self.preview, "示例预览不修改直播列表");
             ensure!(uid > 0 && anchor > 0, "勋章主播信息无效，请刷新勋章墙");
-            ensure!(!self.json_dirty, "高级 JSON 有未应用修改，请先应用或重置 JSON");
-            ensure!(!self.stopping && !self.exiting, "正在停止监控，请稍候");
+            ensure!(!self.exiting, "正在退出");
             let api = self.account_client.api()?;
             ensure!(!api.expired() && api.local_medal_uid() == Some(uid), "当前登录账号与勋章墙不一致或已过期，请刷新勋章墙后重试");
             let medal = self.medal_panel.read(cx).room_detail_medal(uid, anchor, room)
                 .ok_or_else(|| anyhow::anyhow!("勋章主播或房间已变化，请刷新勋章墙后重试"))?;
-            // TTL 内的 API 映射可以发现冲突或规范号；过期时以本轮共享快照及当前勋章墙继续解析。
-            let recent = api.recent_room(anchor, room);
-            if let Some(read) = recent {
-                ensure!(read.anchor == anchor, "直播间主播身份已变化，请刷新勋章墙后重试");
-            }
-            let snapshots = self.shared.lock().unwrap_or_else(|error| error.into_inner()).rooms.iter()
-                .filter(|snapshot| self.config.rooms.contains(&snapshot.source)).cloned().collect::<Vec<_>>();
-            let monitored = snapshots.iter().find(|snapshot| snapshot.anchor == anchor && snapshot.id > 0);
-            if let Some(snapshot) = snapshots.iter().find(|snapshot| snapshot.id == room || snapshot.source == room) {
-                ensure!(snapshot.anchor == 0 || snapshot.anchor == anchor,
-                    "直播间主播身份已变化，请刷新勋章墙后重试");
-            }
-            let room = monitored.map(|snapshot| snapshot.id)
-                .or_else(|| recent.map(|read| read.room))
-                .or_else(|| (medal.link_room() > 0).then_some(medal.link_room()))
-                .unwrap_or(room);
+            let recent = api.recent_room(anchor, medal.link_room());
+            let (source, room) = resolve_medal_room(&medal, recent, &self.config.rooms,
+                &self.shared.lock().unwrap_or_else(|e| e.into_inner()).rooms)?;
             ensure!(room > 0, "勋章墙没有可用的直播间号，暂时无法加入直播列表；请刷新勋章墙后重试");
-            if let Some(snapshot) = snapshots.iter().find(|snapshot| snapshot.id == room || snapshot.source == room) {
-                ensure!(snapshot.anchor == 0 || snapshot.anchor == anchor,
-                    "直播间主播身份已变化，请刷新勋章墙后重试");
-            }
-            let existing = snapshots.iter().find(|snapshot| (snapshot.anchor == anchor
-                || snapshot.id == room || snapshot.source == room)
-                && self.config.rooms.contains(&snapshot.source)).map(|snapshot| snapshot.source)
-                .or_else(|| self.config.rooms.contains(&room).then_some(room));
-            let added = if existing.is_some() {
+            let added = if self.config.rooms.contains(&source) {
                 false
             } else {
+                ensure!(allow_add, "房间已移除，请重新打开详情");
+                ensure!(!self.json_dirty, "高级 JSON 有未应用修改，请先应用或重置 JSON");
+                ensure!(!self.stopping, "正在停止监控，请稍候");
                 let mut next = self.config.clone();
                 next.rooms.push(room);
                 self.persist(next, window, cx)?;
                 self.sync_json(window, cx);
                 true
             };
-            Ok((room, added))
+            Ok((source, added))
         })();
         match result {
             Ok((room, added)) => {
@@ -1497,7 +1530,7 @@ impl LotteryApp {
                 // 复用工作台现有筛选定位，不自动开启开播提醒；用户仍可在对应行单独决定。
                 self.ui_preferences.room_group = None;
                 self.ui_preferences.room_filter = Default::default();
-                self.room_search.update(cx, |input, cx| input.set_value(room.to_string(), window, cx));
+                self.room_search.update(cx, |input, cx| input.set_value(format!("#{room}"), window, cx));
                 self.navigate(Page::Dashboard, window, cx);
                 self.room_filter_changed(cx);
                 self.report(Ok(()), if added { "已加入直播列表；工作台开始监控后会更新状态，开播提醒默认关闭" } else { "该房间已在直播列表，已定位到工作台" }, cx);
@@ -1957,11 +1990,19 @@ impl LotteryApp {
         if !self.exiting && self.idle_reclaim.take_due(Instant::now()) {
             native::reclaim_idle_memory();
         }
+        if self.page == Page::Medals && !self.ui_suspended { self.sync_wall_rooms(cx); }
         let medals_finished = self.medal_panel.update(cx, |panel, cx| {
             let busy = panel.busy();
             panel.tick(window, cx, !self.ui_suspended && self.page == Page::Medals);
             busy && !panel.busy()
         });
+        if self.page == Page::Dashboard && !self.ui_suspended {
+            let revision = self.medal_panel.read(cx).link_revision();
+            if self.medal_link_revision != revision {
+                self.medal_link_revision = revision;
+                cx.notify();
+            }
+        }
         if medals_finished && !self.ui_suspended {
             // 后台任务结束时，工作台快捷入口及账号页也要解除禁用。
             cx.notify();

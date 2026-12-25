@@ -460,7 +460,7 @@ fn hidden_medal_task_details_toggle() {
                                         bounds["header-danmaku"].iter().any(|b| a.top() < b.bottom() && b.top() < a.bottom()));
                                     assert!(scope_shares_row, "{theme} 宽屏下手动任务范围与任务弹幕应同排");
                                     let auto = &bounds["header-auto"];
-                                    assert_eq!(auto.len(), 3, "自动设置标签与两个开关均应保留");
+                                    assert_eq!(auto.len(), 4, "自动设置标签、自动点赞、同步明细与自动弹幕设置组均应保留");
                                     assert!(auto[0].top() < auto[1].bottom() && auto[1].top() < auto[0].bottom(),
                                         "{theme} 宽屏下自动任务设置标签与开关应同排");
                                 }

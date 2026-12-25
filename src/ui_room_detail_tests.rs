@@ -16,6 +16,44 @@ thread_local! {
 }
 
 #[test]
+fn detail_live_uses_newest_online_observation_without_reusing_previous_session() {
+    use super::reconcile_detail_live;
+    let now = std::time::Instant::now();
+    let mut wall = crate::medal::Medal { anchor: 9, room: 77, live: Some(0), ..Default::default() };
+    let mut row = crate::model::RoomSnapshot { id: 77, anchor: 9, live: Some(1),
+        live_time: Some("旧时间".into()), title: "旧标题".into(), ..Default::default() };
+    reconcile_detail_live(&mut row, &wall, None);
+    assert_eq!(row.live, Some(1));
+    wall.live_at = Some(now);
+    let mut read = crate::api::RoomRead { room: 77, anchor: 9, live: 1, at: now - std::time::Duration::from_secs(1) };
+    reconcile_detail_live(&mut row, &wall, Some(read));
+    assert_eq!(row.live, Some(0));
+    assert!(row.live_time.is_none() && row.title.is_empty());
+    read.at = now + std::time::Duration::from_secs(1);
+    reconcile_detail_live(&mut row, &wall, Some(read));
+    assert_eq!(row.live, Some(1));
+    assert!(row.live_time.is_none());
+}
+
+#[test]
+fn medal_room_resolution_preserves_short_sources_and_refuses_ambiguous_owners() {
+    use super::resolve_medal_room;
+    use crate::model::RoomSnapshot;
+    let mut medal = crate::medal::Medal { anchor: 9, room: 7, ..Default::default() };
+    let recent = crate::api::RoomRead { anchor: 9, room: 777, live: 1, at: std::time::Instant::now() };
+    assert_eq!(resolve_medal_room(&medal, Some(recent), &[7], &[]).unwrap(), (7, 777));
+    assert_eq!(resolve_medal_room(&medal, Some(recent), &[], &[]).unwrap(), (777, 777));
+    medal.room = 777;
+    let rows = [RoomSnapshot { source: 7, id: 777, anchor: 9, ..Default::default() },
+        RoomSnapshot { source: 8, id: 777, anchor: 10, ..Default::default() }];
+    assert_eq!(resolve_medal_room(&medal, None, &[7], &rows).unwrap(), (7, 777));
+    assert!(resolve_medal_room(&medal, None, &[7,8], &rows).is_err());
+    medal.room = 0;
+    assert_eq!(resolve_medal_room(&medal, None, &[7], &rows).unwrap(), (7, 777));
+    assert_eq!(resolve_medal_room(&medal, None, &[], &rows).unwrap(), (0, 0));
+}
+
+#[test]
 fn room_detail_resolves_the_latest_shared_snapshot_by_anchor_after_page_cache_is_stale() {
     let seed = crate::model::RoomSnapshot {
         source: 10001,

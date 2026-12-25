@@ -880,7 +880,7 @@ impl LotteryApp {
         } else {
             None
         };
-        let panel = card(p).flex_1().min_h_0().p_0().gap_0().overflow_hidden();
+        let panel = list_frame(col(), p).flex_1().min_h_0();
         if let Some(message) = placeholder {
             return panel.child(scroll_area(
                 "archive-state",
@@ -1004,7 +1004,7 @@ impl LotteryApp {
             } else {
                 None
             };
-            let panel = card(p).flex_1().min_h_0().p_0().overflow_hidden();
+            let panel = list_frame(col(), p).flex_1().min_h_0();
             let panel = if center.live_filter.is_some() && center.live_rows.is_empty() {
                 let message = if center.live_applied.previous {
                     "没有匹配的上次运行动态。这里只显示启动时恢复且仍保留的记录，可到「历史日志」查询。"

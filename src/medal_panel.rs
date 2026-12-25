@@ -24,7 +24,7 @@ use gpui_kit::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
     sync::{Arc, Mutex},
@@ -54,6 +54,8 @@ pub struct MedalPanel {
     room_opener: crate::room_open::RoomOpener,
     closing: bool,
     filter: Filter,
+    monitor_filter: MonitorFilter,
+    monitored: MonitoredRooms,
     task_scope: TaskScope,
     selection: medal_selection::WallSelection,
     view_mode: ViewMode,
@@ -124,26 +126,104 @@ struct CacheSave {
     reply: std::sync::mpsc::Receiver<Result<MedalState>>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum MonitorFilter {
+    #[default]
+    All,
+    Added,
+    Missing,
+}
+
+#[derive(Default)]
+struct MonitoredRooms {
+    sources: Vec<u64>,
+    identities: Vec<(u64, u64, u64)>,
+    anchors: HashSet<u64>,
+    unresolved: HashMap<u64, usize>,
+}
+
+impl MonitoredRooms {
+    fn update(&mut self, rooms: &[u64], snapshots: &[crate::model::RoomSnapshot]) -> bool {
+        // 标题、开播状态等频繁变化，不参与配置身份比较。
+        let identities = snapshots.iter().map(|s| (s.source, s.id, s.anchor));
+        if self.sources == rooms && self.identities.iter().copied().eq(identities.clone()) {
+            return false;
+        }
+        rooms.clone_into(&mut self.sources);
+        self.identities.clear();
+        self.identities.extend(identities);
+        let configured: HashSet<_> = rooms.iter().copied().filter(|&id| id != 0).collect();
+        self.anchors.clear();
+        self.unresolved.clear();
+        self.unresolved.extend(configured.iter().map(|&id| (id, 0)));
+        for &(source, id, _) in &self.identities {
+            if configured.contains(&source) && id != 0 {
+                self.unresolved.insert(id, 0);
+            }
+        }
+        // 已确认主播的短号和规范号都不能再按数字匹配另一位主播。
+        for &(source, id, anchor) in &self.identities {
+            if configured.contains(&source) && anchor != 0 {
+                self.anchors.insert(anchor);
+                self.unresolved.remove(&source);
+                self.unresolved.remove(&id);
+            }
+        }
+        true
+    }
+
+    // 仅在配置身份或墙行变化时统计。缓存房号可能被重用，无法唯一定位时不打标。
+    fn count_links(&mut self, medals: &[Medal]) {
+        if self.unresolved.is_empty() { return; }
+        for count in self.unresolved.values_mut() { *count = 0; }
+        for medal in medals {
+            if let Some(count) = self.unresolved.get_mut(&medal.link_room()) { *count += 1; }
+        }
+    }
+
+    fn contains(&self, medal: &Medal) -> bool {
+        self.anchors.contains(&medal.anchor) || self.unresolved.get(&medal.link_room()) == Some(&1)
+    }
+}
+
+fn linked_row(medals: &[Medal], anchor: u64, room: u64) -> Option<&Medal> {
+    if anchor != 0 {
+        medals.iter().find(|m| m.anchor == anchor)
+    } else {
+        let mut matches = medals.iter().filter(|m| room != 0 && m.link_room() == room);
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+}
+
 // 名称、勋章、房间号和 UID 独立匹配，不能让搜索词跨字段命中。无搜索词时不构建索引。
 #[derive(Default)]
 struct SearchCache {
     fields: Vec<[String; 4]>,
     query: String,
-    key: Option<(Filter, u64, u64)>,
+    key: Option<(Filter, u64, u64, MonitorFilter)>,
     visible: Rc<Vec<usize>>,
     #[cfg(test)]
     indexed_rows: usize,
 }
 
 impl SearchCache {
+    #[cfg(test)]
     fn visible(&mut self, view: &MedalState, filter: Filter, day: u64, query: &str) -> Rc<Vec<usize>> {
+        self.filtered(view, filter, day, query, MonitorFilter::All, &MonitoredRooms::default())
+    }
+
+    fn filtered(&mut self, view: &MedalState, filter: Filter, day: u64, query: &str,
+        monitor: MonitorFilter, rooms: &MonitoredRooms) -> Rc<Vec<usize>> {
         // 结果缓存绑定日期、分类和相应版本；字段索引的失效由 sync_snapshot 检测名称、房间及身份变化。
         let query = query.trim();
         // 单选、批量和框选均同步更新 revision，其他分类不依赖勾选。
         let revision = if filter == Filter::Selected { view.revision } else { view.rows_revision };
-        let key = (filter, day, revision);
+        let key = (filter, day, revision, monitor);
         if self.key == Some(key) && self.query == query { return self.visible.clone(); }
-        if !query.is_empty() && self.fields.is_empty() {
+        let needle = query.to_lowercase();
+        let exact = needle.strip_prefix("uid:").and_then(|id| id.parse::<u64>().ok());
+        if exact.is_none() && !query.is_empty() && self.fields.is_empty() {
             self.fields = view.medals.iter().map(|row| {
                 let room = row.link_room();
                 [row.name.to_lowercase(), row.medal_name.to_lowercase(),
@@ -152,10 +232,11 @@ impl SearchCache {
             #[cfg(test)]
             { self.indexed_rows += self.fields.len(); }
         }
-        let needle = query.to_lowercase();
         self.visible = Rc::new(view.medals.iter().enumerate().filter_map(|(index, row)| {
             (filter.matches(row, &view.selected, day)
-                && (needle.is_empty() || self.fields[index].iter().any(|field| field.contains(&needle))))
+                && (monitor == MonitorFilter::All || rooms.contains(row) == (monitor == MonitorFilter::Added))
+                && exact.map_or_else(|| needle.is_empty() || self.fields[index].iter().any(|field| field.contains(&needle)),
+                    |id| row.anchor == id))
                 .then_some(index)
         }).collect());
         self.key = Some(key);
@@ -363,8 +444,11 @@ fn stream_time_label(title: &str, time: Option<u64>) -> String {
     format!("{title}（最近一次本机观测，不含完整历史）：{}", if formatted.is_empty() { "尚未记录" } else { &formatted })
 }
 
-fn monitored_title(view: &crate::model::View, room: u64) -> Option<String> {
+fn monitored_title(view: &crate::model::View, room: u64, anchor: u64) -> Option<String> {
     if !view.running || room == 0 { return None; }
+    // 同房号可能来自多个配置项；不能跳过冲突快照再拿另一条旧标题。
+    if view.rooms.iter().any(|r| r.id == room && ((r.anchor != 0 && r.anchor != anchor)
+        || matches!(r.live, Some(status) if status != 1))) { return None; }
     view.rooms.iter()
         .find(|r| r.id == room && r.live == Some(1) && !r.title.trim().is_empty())
         .map(|r| r.title.trim().chars().take(160).collect())
@@ -454,6 +538,8 @@ impl MedalPanel {
             room_opener: room_opener.clone(),
             closing: false,
             filter: filters.filter,
+            monitor_filter: MonitorFilter::All,
+            monitored: MonitoredRooms::default(),
             task_scope: TaskScope::default(),
             selection: medal_selection::WallSelection::new(&filters.highlights),
             view_mode: preferences.medals,
@@ -496,6 +582,39 @@ impl MedalPanel {
     pub fn set_room_opener(&mut self, opener: crate::room_open::RoomOpener) {
         self.room_opener = opener;
     }
+    pub(crate) fn set_monitored_rooms(&mut self, rooms: &[u64], snapshots: &[crate::model::RoomSnapshot], cx: &mut Context<Self>) {
+        if !self.monitored.update(rooms, snapshots) { return; }
+        self.monitored.count_links(&self.view.medals);
+        self.search_cache.get_mut().key = None;
+        if self.monitor_filter != MonitorFilter::All {
+            self.selection.cancel_drag();
+            self.feed_hovered.set(None);
+            self.scroll.top();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn link_revision(&self) -> (u64, u64) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.uid, state.rows_revision)
+    }
+
+    pub(crate) fn linked_medal(&self, uid: u64, anchor: u64, room: u64) -> Option<Medal> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if uid == 0 || state.uid != uid { return None; }
+        linked_row(&state.medals, anchor, room).cloned()
+    }
+
+    pub(crate) fn locate_medal(&mut self, uid: u64, anchor: u64, room: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(medal) = self.linked_medal(uid, anchor, room) else { return false; };
+        if self.closing || medal.anchor == 0 { return false; }
+        self.filter = Filter::All;
+        self.monitor_filter = MonitorFilter::All;
+        self.search.update(cx, |input, cx| input.set_value(format!("uid:{}", medal.anchor), window, cx));
+        self.filter_changed(cx);
+        true
+    }
+
     /// 消费详情事件时重新核对当前账号与主播，不复用可能过期的可见墙快照。
     pub(crate) fn room_detail_medal(&self, uid: u64, anchor: u64, room: u64) -> Option<Medal> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -568,6 +687,7 @@ impl MedalPanel {
         self.message_uid = 0;
         self.message_pending = false;
         self.filter = Filter::All;
+        self.monitor_filter = MonitorFilter::All;
         self.task_scope = TaskScope::default();
         self.selection = Default::default();
         self.scroll = Default::default();
@@ -656,6 +776,9 @@ impl MedalPanel {
             cx.notify();
         }
         let update = sync_snapshot(&self.state, &mut self.view, self.snapshot_valid, self.search_cache.get_mut());
+        if matches!(update, SnapshotUpdate::Wall { .. }) {
+            self.monitored.count_links(&self.view.medals);
+        }
         if update != SnapshotUpdate::Unchanged {
             // 账号切换时重置输入。首次缓存读取失败后允许补载一次，保留等待期间的草稿。
             if self.view.uid != self.message_uid || (self.message_pending && !self.view.cache_read_failed
@@ -917,7 +1040,8 @@ impl MedalPanel {
     }
     // 返回整面墙中符合条件的下标，顺序与墙一致。列表只绘制其中一部分，批量勾选和跨屏框选则需要完整结果。
     fn visible_indices(&self, cx: &App, day: u64) -> Rc<Vec<usize>> {
-        self.search_cache.borrow_mut().visible(&self.view, self.filter, day, &self.search.read(cx).value())
+        self.search_cache.borrow_mut().filtered(&self.view, self.filter, day,
+            &self.search.read(cx).value(), self.monitor_filter, &self.monitored)
     }
     /// “全选当前/取消当前”覆盖全部筛选和搜索结果，包括尚未滚动到的行。先固定结果，避免“已选择”边取消边缩短。
     fn select_visible(&mut self, selected: bool, cx: &mut Context<Self>) {
@@ -1546,7 +1670,7 @@ impl MedalPanel {
         if !title.is_empty() {
             format!("{title}\n{action}")
         } else if medal.live == Some(1) && room > 0 && !preview {
-            let title = logs.try_lock().ok().and_then(|view| monitored_title(&view, room));
+            let title = logs.try_lock().ok().and_then(|view| monitored_title(&view, room, medal.anchor));
             format!("{}\n{action}", title.as_deref().unwrap_or("暂无标题"))
         } else {
             action
@@ -1600,6 +1724,7 @@ impl MedalPanel {
             .flex_wrap()
             .gap_1()
             .child(status)
+            .when(self.monitored.contains(medal), |row| row.child(chip("已监控", c.blue, c)))
             .child(chip(
                 medal.light_label(),
                 if medal.lit == Some(true) {
@@ -2104,7 +2229,7 @@ impl MedalPanel {
                 .label(title)
                 .tooltip(match filter {
                     Filter::All => "取消分类限制，保留搜索词和勾选。",
-                    Filter::Selected => "查看勾选的主播。清空搜索词可核对完整任务名单。",
+                    Filter::Selected => "查看勾选的主播。清空搜索词并取消监控筛选可核对完整任务名单。",
                     Filter::Live => "显示上次更新时正在直播的主播。筛选不改变勾选。",
                     Filter::NoFeed => "今天还没查到亲密度增长的主播也会列在这里。\n任务已完成不代表已获得亲密度。",
                     Filter::Lit => "显示已点亮的勋章。点亮状态与今天是否获得亲密度分开统计。",
@@ -2117,6 +2242,19 @@ impl MedalPanel {
                     panel.filter_changed(cx);
                 }));
             filters = filters.child(button);
+        }
+        filters = filters.child(label("监控配置").text_xs().text_color(c.muted));
+        for (mode, title) in [(MonitorFilter::All, "不限"), (MonitorFilter::Added, "仅看已添加"), (MonitorFilter::Missing, "仅看未添加")] {
+            let active = self.monitor_filter == mode;
+            filters = filters.child(Button::new(("medal-monitor-filter", mode as usize))
+                .small().compact().ghost().label(title).toggled(active)
+                .bg(if active { c.tint } else { c.panel })
+                .text_color(if active { c.accent } else { c.muted })
+                .tooltip("已监控表示已添加到监控配置，不代表正在运行。未匹配到配置的勋章归入未添加。")
+                .on_click(cx.listener(move |panel, _, _, cx| {
+                    panel.monitor_filter = mode;
+                    panel.filter_changed(cx);
+                })));
         }
         filters = filters.child(label(format!("显示 {total} / {}", self.view.medals.len())).ml_auto().text_xs().text_color(c.muted));
         let mut card = col().flex_shrink_0().gap_1().p_2().rounded_xl().bg(c.panel).border_1().border_color(c.line);
@@ -2175,6 +2313,7 @@ impl MedalPanel {
                 .label("清空搜索和筛选")
                 .on_click(cx.listener(|panel, _, window, cx| {
                     panel.filter = Filter::All;
+                    panel.monitor_filter = MonitorFilter::All;
                     panel.search.update(cx, |input, cx| input.set_value("", window, cx));
                     panel.filter_changed(cx);
                 }));
@@ -2370,6 +2509,58 @@ mod tests {
         let text = super::stream_time_label("最后下播", Some(1_700_000_000));
         assert!(text.starts_with("最后下播（最近一次本机观测，不含完整历史）："));
         assert!(!text.contains("尚未记录"));
+    }
+
+    #[test]
+    fn configured_rooms_match_sources_and_confirmed_hosts_without_changing_selection() {
+        use super::{Filter, Medal, MonitorFilter::*, MonitoredRooms, SearchCache};
+        use crate::model::RoomSnapshot;
+        let view = MedalState {
+            medals: vec![
+                Medal { anchor: 9, room: 0, ..Default::default() },
+                Medal { anchor: 99, room: 42, ..Default::default() },
+                Medal { anchor: 3, cached_room: Some(88), ..Default::default() },
+                Medal { anchor: 4, room: 7, ..Default::default() },
+                Medal { anchor: 5, room: 55, ..Default::default() },
+            ],
+            selected: [9, 99].into(), ..Default::default()
+        };
+        let mut snapshots = [
+            RoomSnapshot { source: 7, id: 42, anchor: 9, ..Default::default() },
+            RoomSnapshot { source: 8, id: 88, ..Default::default() },
+            RoomSnapshot { source: 55, id: 55, anchor: 5, ..Default::default() },
+        ];
+        let mut rooms = MonitoredRooms::default();
+        assert!(rooms.update(&[0, 7, 8], &snapshots));
+        rooms.count_links(&view.medals);
+        snapshots[0].title = "新标题".into();
+        assert!(!rooms.update(&[0, 7, 8], &snapshots));
+        let mut search = SearchCache::default();
+        assert_eq!(*search.filtered(&view, Filter::All, 1, "", Added, &rooms), [0, 2]);
+        assert_eq!(*search.filtered(&view, Filter::All, 1, "", Missing, &rooms), [1, 3, 4]);
+        assert_eq!(*search.filtered(&view, Filter::Selected, 1, "9", Added, &rooms), [0]);
+        assert_eq!(*search.filtered(&view, Filter::Selected, 1, "9", Missing, &rooms), [1]);
+        assert_eq!(*search.filtered(&view, Filter::All, 1, "UID:9", All, &rooms), [0]);
+        assert_eq!(view.selected, [9, 99].into());
+        assert!(rooms.update(&[42], &snapshots));
+        rooms.count_links(&view.medals);
+        assert!(rooms.contains(&view.medals[1]));
+        assert!(!rooms.contains(&view.medals[0]));
+        let duplicates = [view.medals[1].clone(), Medal { anchor: 10, cached_room: Some(42), ..Default::default() }];
+        rooms.count_links(&duplicates);
+        assert!(duplicates.iter().all(|medal| !rooms.contains(medal)));
+        assert!(super::linked_row(&duplicates, 0, 42).is_none());
+    }
+
+    #[test]
+    fn linked_row_never_falls_back_from_a_known_host_to_a_different_host() {
+        use super::{linked_row, Medal};
+        let rows = [Medal { anchor: 9, room: 42, ..Default::default() },
+            Medal { anchor: 8, cached_room: Some(44), ..Default::default() }];
+        assert_eq!(linked_row(&rows, 9, 7), Some(&rows[0]));
+        assert_eq!(linked_row(&rows, 0, 44), Some(&rows[1]));
+        assert!(linked_row(&rows, 10, 42).is_none());
+        assert!(linked_row(&rows, 0, 0).is_none());
     }
 
     #[test]
@@ -2961,16 +3152,16 @@ mod tests {
         let mut view = View { running: true, rooms: vec![RoomSnapshot {
             id: 42, source: 7, title: "  晚间直播  ".into(), live: Some(1), ..Default::default()
         }], ..Default::default() };
-        assert_eq!(super::monitored_title(&view, 42).as_deref(), Some("晚间直播"));
-        assert_eq!(super::monitored_title(&view, 7), None);
+        assert_eq!(super::monitored_title(&view, 42, 9).as_deref(), Some("晚间直播"));
+        assert_eq!(super::monitored_title(&view, 7, 9), None);
         view.running = false;
-        assert_eq!(super::monitored_title(&view, 42), None);
+        assert_eq!(super::monitored_title(&view, 42, 9), None);
         view.running = true;
         view.rooms[0].live = Some(0);
-        assert_eq!(super::monitored_title(&view, 42), None);
+        assert_eq!(super::monitored_title(&view, 42, 9), None);
         view.rooms[0].live = Some(1);
         view.rooms[0].title = "  ".into();
-        assert_eq!(super::monitored_title(&view, 42), None);
+        assert_eq!(super::monitored_title(&view, 42, 9), None);
     }
 
     #[test]
@@ -2987,6 +3178,14 @@ mod tests {
             view.rooms.push(crate::model::RoomSnapshot { id: 42, live: Some(1), title: "监控标题".into(), ..Default::default() });
         }
         assert_eq!(hint(&medal), "监控标题\n打开 星河 的直播间");
+        logs.lock().unwrap().rooms.push(crate::model::RoomSnapshot {
+            id: 42, anchor: 10, live: Some(1), title: "另一位主播".into(), ..Default::default()
+        });
+        assert_eq!(hint(&medal), "暂无标题\n打开 星河 的直播间");
+        logs.lock().unwrap().rooms[1].anchor = 9;
+        logs.lock().unwrap().rooms[1].live = Some(0);
+        assert_eq!(hint(&medal), "暂无标题\n打开 星河 的直播间");
+        logs.lock().unwrap().rooms.pop();
         medal.room_title = "刷新标题".into();
         assert_eq!(hint(&medal), "刷新标题\n打开 星河 的直播间");
     }

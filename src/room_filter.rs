@@ -134,6 +134,7 @@ impl RoomFilter {
         search: &str,
     ) -> impl Fn((usize, &RoomSnapshot)) -> Option<RoomRow> {
         let query = search.trim().to_lowercase();
+        let exact_source = query.strip_prefix('#').and_then(|id| id.parse::<u64>().ok()).filter(|id| *id > 0);
         let numeric = !query.is_empty() && query.bytes().all(|b| b.is_ascii_digit());
         move |(index, snapshot)| {
             let live = match snapshot.live {
@@ -160,13 +161,13 @@ impl RoomFilter {
                 return None;
             }
             // 纯数字也可能是昵称或标题的一部分，因此额外匹配配置房间号和实际房间号，仍保留文本匹配。
-            let matches = query.is_empty()
+            let matches = if let Some(source) = exact_source { snapshot.source == source } else { query.is_empty()
                 || (numeric
                     && (snapshot.source.to_string().contains(&query)
                         || (snapshot.id != snapshot.source
                             && snapshot.id.to_string().contains(&query))))
                 || snapshot.name.to_lowercase().contains(&query)
-                || snapshot.title.to_lowercase().contains(&query);
+                || snapshot.title.to_lowercase().contains(&query) };
             matches.then_some(RoomRow {
                 index,
                 live,
@@ -179,6 +180,16 @@ impl RoomFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_source_ignores_similar_titles_and_canonical_ids() {
+        let mut rooms = sample();
+        rooms[1].title = "#631".into();
+        rooms[2].id = 631;
+        let rows = RoomFilter::default().rows(&rooms, false, " #631 ");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rooms[rows[0].index].source, 631);
+    }
 
     fn sample() -> [RoomSnapshot; 5] {
         [

@@ -208,12 +208,30 @@ fn medal_room_snapshot(seed: &crate::model::RoomSnapshot, rooms: &[crate::model:
     if snapshot.id == 0 { snapshot.id = seed.id; }
     if snapshot.anchor == 0 { snapshot.anchor = seed.anchor; }
     if snapshot.name.is_empty() { snapshot.name.clone_from(&seed.name); }
-    if snapshot.title.is_empty() { snapshot.title.clone_from(&seed.title); }
+    if snapshot.title.is_empty() && (snapshot.live.is_none() || snapshot.live == seed.live) {
+        snapshot.title.clone_from(&seed.title);
+    }
     if snapshot.live.is_none() {
         snapshot.live = seed.live;
         snapshot.live_time.clone_from(&seed.live_time);
     }
     snapshot
+}
+
+// 只修正详情展示，不回写监控、任务或历史。磁盘缓存没有本轮采样时间，不能覆盖实时状态。
+fn reconcile_detail_live(snapshot: &mut crate::model::RoomSnapshot, wall: &crate::medal::Medal,
+    recent: Option<crate::api::RoomRead>) {
+    if snapshot.anchor == 0 || snapshot.anchor != wall.anchor || snapshot.id == 0 || snapshot.id != wall.room { return; }
+    let monitor = recent.filter(|r| r.anchor == wall.anchor && r.room == wall.room);
+    let fresh_wall = wall.live_at.is_some_and(|at| at.elapsed() < crate::api::READ_TTL
+        && monitor.is_none_or(|r| at > r.at)) && wall.live.is_some();
+    let live = if fresh_wall { wall.live } else { monitor.map(|r| r.live) };
+    if live.is_some() && live != snapshot.live {
+        snapshot.live = live;
+        snapshot.live_time = None;
+        snapshot.title.clear();
+        if fresh_wall { snapshot.title.clone_from(&wall.room_title); }
+    }
 }
 
 fn open_room_detail(snapshot: crate::model::RoomSnapshot, label: Option<crate::ui_layout::RoomLabel>,
@@ -271,11 +289,18 @@ fn open_room_detail(snapshot: crate::model::RoomSnapshot, label: Option<crate::u
             }
         });
         let dialog = dialog.title("直播间详情").width(width).child(content);
-            let mut actions = row().mt_2().justify_end().gap_2();
+            let mut actions = row().mt_2().justify_end().flex_wrap().gap_2();
             if let Some(owner) = owner.clone() {
                 let app = owner.upgrade();
                 let monitored = app.as_ref().is_some_and(|app| app.read(cx).config.rooms.contains(&snapshot.source));
                 if monitored {
+                    if let Some((uid, anchor, room)) = medal {
+                        let locator = owner.clone();
+                        actions = actions.child(detail_action("定位到直播列表", Button::new("detail-find-room").small()
+                            .label("定位到直播列表").on_click(move |_, window, cx| {
+                                let _ = locator.update(cx, |ui, cx| ui.add_medal_room_to_monitor(uid, anchor, room, false, window, cx));
+                            })));
+                    }
                     let owner = owner.clone();
                     actions = actions.child(detail_action("开播提醒", Button::new("detail-live-notice").small()
                         .label(if notice { "关闭开播提醒" } else { "开启开播提醒" })
@@ -285,7 +310,7 @@ fn open_room_detail(snapshot: crate::model::RoomSnapshot, label: Option<crate::u
                     let owner = owner.clone();
                     actions = actions.child(detail_action("加入直播列表", Button::new("detail-add-room").small()
                         .label("加入直播列表").on_click(move |_, window, cx| {
-                            let _ = owner.update(cx, |ui, cx| ui.add_medal_room_to_monitor(uid, anchor, room, window, cx));
+                            let _ = owner.update(cx, |ui, cx| ui.add_medal_room_to_monitor(uid, anchor, room, true, window, cx));
                         })));
                 }
                 let pin_owner = owner.clone();
@@ -318,24 +343,24 @@ impl LotteryApp {
         label: Option<crate::ui_layout::RoomLabel>, connection: Connection,
         medal: Option<(u64, u64, u64)>, lease: Option<data_reads::Lease>,
         window: &mut Window, cx: &mut Context<Self>) {
-        let snapshot = {
+        let mut snapshot = {
             let shared = self.shared.lock().unwrap_or_else(|error| error.into_inner());
             if medal.is_some() { medal_room_snapshot(&seed, &shared.rooms, &self.config.rooms) }
             else { current_room_snapshot(&seed, &shared.rooms, &self.config.rooms).unwrap_or(seed) }
         };
         let label = self.ui_preferences.room_labels.get(&snapshot.source).cloned().or(label);
         let notice = self.config.live_notice_rooms.contains(&snapshot.source);
+        let stream_times = self.account_client.current().filter(|api| !api.expired()).and_then(|api| {
+            let uid = api.local_medal_uid()?;
+            let (owner, anchor, room) = medal.unwrap_or((uid, snapshot.anchor, snapshot.id));
+            if owner != uid || anchor == 0 { return None; }
+            let wall = self.medal_panel.read(cx).room_detail_medal(uid, anchor, room)?;
+            reconcile_detail_live(&mut snapshot, &wall, api.recent_room(anchor, room));
+            Some(wall.stream_times)
+        });
         let connection = room_filter::RoomFilter::default()
             .rows(std::slice::from_ref(&snapshot), self.runner.is_some() || self.preview, "")
             .first().map_or(connection, |row| row.connection);
-        let stream_times = medal.and_then(|(uid, anchor, room)| {
-            self.medal_panel.read(cx).room_detail_medal(uid, anchor, room).map(|medal| medal.stream_times)
-        }).or_else(|| {
-            let api = self.account_client.api().ok()?;
-            if api.expired() || snapshot.anchor == 0 { return None; }
-            self.medal_panel.read(cx).room_detail_medal(api.local_medal_uid()?, snapshot.anchor, snapshot.id)
-                .map(|medal| medal.stream_times)
-        });
         open_room_detail(snapshot, label, notice, connection, Some(cx.entity().downgrade()),
             stream_times, medal, lease, window, cx);
     }
@@ -411,13 +436,22 @@ fn resolve_record_notice(
     };
     (Some(row.clone()), page, filter)
 }
-fn card(p: Palette) -> Div {
-    col()
-        .p_5()
+fn panel_frame(panel: Div, p: Palette) -> Div {
+    panel
         .bg(p.panel)
         .border_1()
         .border_color(p.line)
         .rounded_xl()
+}
+fn card(p: Palette) -> Div {
+    panel_frame(col(), p).p_5()
+}
+
+// GPUI 的 overflow_hidden 只裁矩形。固定视口四边内缩，滚动到半行时也不侵入圆角。
+// XL 半径为 0.75rem，矩形顶点的最小内缩为 0.75 × (1 - 1/√2) ≈ 0.22rem。
+const LIST_INSET_REM: f32 = 0.25;
+fn list_frame(panel: Div, p: Palette) -> Div {
+    panel_frame(panel, p).p(rems(LIST_INSET_REM)).gap_0().overflow_hidden()
 }
 #[track_caller]
 fn badge(label: impl Into<SharedString>, color: Hsla, p: Palette) -> Div {
@@ -729,41 +763,15 @@ impl LotteryApp {
                 "当前登录账号与勋章墙不一致或已过期，请刷新勋章墙后重试");
             let medal = self.medal_panel.read(cx).room_detail_medal(uid, anchor, room)
                 .ok_or_else(|| anyhow::anyhow!("勋章主播或房间已变化，请刷新勋章墙后重试"))?;
-            // The shared monitor view retains its confirmed anchor after the dashboard's local
-            // render cache has been released, so TTL expiry does not hide known room data.
-            let snapshots = self.shared.lock().unwrap_or_else(|error| error.into_inner()).rooms.iter()
-                .filter(|snapshot| self.config.rooms.contains(&snapshot.source)).cloned().collect::<Vec<_>>();
-            if let Some(snapshot) = snapshots.iter().find(|snapshot| snapshot.id == room || snapshot.source == room) {
-                anyhow::ensure!(snapshot.anchor == 0 || snapshot.anchor == anchor,
-                    "直播间主播身份已变化，请刷新勋章墙后重试");
-            }
-            let recent = api.recent_room(anchor, room);
-            anyhow::ensure!(!recent.is_some_and(|read| read.anchor != anchor),
-                "直播间主播身份已变化，请刷新勋章墙后重试");
-            let requested_room = (room > 0).then_some(room);
-            let current = snapshots.iter().find(|snapshot| snapshot.anchor == anchor
-                || (requested_room.is_some_and(|id| snapshot.id == id || snapshot.source == id)))
-                .cloned();
-            let resolved_room = current.as_ref().map(|snapshot| snapshot.id).filter(|id| *id > 0)
-                .or_else(|| recent.map(|read| read.room).filter(|id| *id > 0))
-                .or_else(|| (medal.link_room() > 0).then_some(medal.link_room()))
-                .or(requested_room)
-                .unwrap_or(0);
-            if resolved_room == 0 { return Ok(None); }
-            if let Some(snapshot) = snapshots.iter().find(|snapshot| snapshot.id == resolved_room || snapshot.source == resolved_room) {
-                anyhow::ensure!(snapshot.anchor == 0 || snapshot.anchor == anchor,
-                    "直播间主播身份已变化，请刷新勋章墙后重试");
-            }
-            let canonical = current.as_ref().map(|snapshot| snapshot.id)
-                .filter(|&room| room > 0)
-                .or_else(|| recent.map(|read| read.room))
-                .or_else(|| (medal.link_room() > 0).then_some(medal.link_room()))
-                .unwrap_or(resolved_room);
+            let recent = api.recent_room(anchor, medal.link_room());
+            let (source, canonical) = resolve_medal_room(&medal, recent, &self.config.rooms,
+                &self.shared.lock().unwrap_or_else(|e| e.into_inner()).rooms)?;
+            if canonical == 0 { return Ok(None); }
             let seed = crate::model::RoomSnapshot {
-                source: if room > 0 { room } else { resolved_room }, id: canonical, anchor, name: medal.name.clone(),
+                source, id: canonical, anchor, name: medal.name.clone(),
                 title: medal.room_title.clone(), live: medal.live, ..Default::default()
             };
-            Ok(Some(medal_room_snapshot(&seed, &snapshots, &self.config.rooms)))
+            Ok(Some(seed))
         })();
         match result {
             Ok(Some(snapshot)) => {
@@ -875,6 +883,10 @@ impl LotteryApp {
             self.search_logs(cx);
         }
         self.last_rooms_revision = None;
+        if entering_medals {
+            self.wall_rooms_revision = None;
+            self.sync_wall_rooms(cx);
+        }
         self.medal_panel.update(cx, |panel, cx| {
             if entering_medals {
                 panel.on_enter(cx);
@@ -1399,6 +1411,9 @@ impl LotteryApp {
                 .get(&room)
                 .cloned();
             let detail_connection = entry.connection;
+            let linked_anchor = snapshot.anchor;
+            let linked_room = if snapshot.id == 0 { room } else { snapshot.id };
+            let linked_medal = self.linked_medal(linked_anchor, linked_room, cx);
             let tooltip_name = name.to_owned();
             let ops = row()
                 .w(rems(columns.ops))
@@ -1536,6 +1551,19 @@ impl LotteryApp {
                                 ui.begin_data_read(cx, ui.ui_suspended), window, cx);
                         }
                     })))
+                    .when_some(linked_medal, |info, medal| info.child(
+                        Button::new(("room-linked-medal", room))
+                            .ghost()
+                            .small()
+                            .compact()
+                            .label(if columns.toolbar_labels { format!("{} Lv.{}", medal.medal_name, medal.level) } else { format!("Lv.{}", medal.level) })
+                            .accessibility_label(format!("{}，{}级，定位到勋章墙", medal.medal_name, medal.level))
+                            .tooltip(format!("{} Lv.{} · 定位到勋章墙", medal.medal_name, medal.level))
+                            .on_click(cx.listener(move |ui, _, window, cx| {
+                                cx.stop_propagation();
+                                ui.go_to_medal(linked_anchor, linked_room, window, cx);
+                            }))
+                    ))
                 )
                 .child(div().w(rems(columns.time)).flex_shrink_0().child(room_time_text(live_time.to_owned(),p)))
                 .child(div().flex().w(rems(columns.live)).flex_shrink_0().child(badge(
@@ -1572,7 +1600,7 @@ impl LotteryApp {
         // 列宽以当前字号的 rem 折算：先扣侧栏和页面左右 px_5 留白，再决定压缩列宽还是保留顶部栏文字标签。
         let rem = f32::from(window.rem_size()).max(1.);
         let sidebar = if expanded { 0. } else { ui_layout::sidebar_width(self.ui_preferences.sidebar_collapsed) };
-        let available_rem = ((f32::from(window.viewport_size().width) - sidebar) / rem - 2.5).max(0.);
+        let available_rem = ((f32::from(window.viewport_size().width) - sidebar) / rem - 2.5 - 2. * LIST_INSET_REM).max(0.);
         let columns = RoomColumns::for_available(available_rem, self.config.compact_layout);
         let filter_open = self.ui_preferences.room_filter_open;
         let filtering = self.ui_preferences.room_group.is_some() || self.ui_preferences.room_filter.active(&self.ui_preferences.room_search);
@@ -1631,16 +1659,14 @@ impl LotteryApp {
             )
         };
         let rooms =
-                card(p)
-                    .p_0()
-                    .gap_0()
+                list_frame(col(), p)
                     .flex_1()
                     .min_h_0()
-                    .overflow_hidden()
                     .child(
                         row()
                             .px_4()
                             .py_2().gap(if columns.toolbar_labels { rems(0.5) } else { rems(0.25) })
+                            .rounded_t_lg()
                             .bg(p.tint)
                             .flex_shrink_0()
                             .child(
@@ -1819,10 +1845,7 @@ impl LotteryApp {
         } else {
             (IconName::Maximize, "日志全屏", "全屏  Ctrl + Alt + Enter")
         };
-        card(p)
-            .p_0()
-            .gap_0()
-            .overflow_hidden()
+        list_frame(col(), p)
             .child(
                 row().px_3().gap_2().h(rems(2.625)).flex_shrink_0()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(text("运行动态")))
@@ -2245,7 +2268,7 @@ impl LotteryApp {
         let (columns, item_width) = if mode == ViewMode::Cards {
             ui_layout::record_grid(width, scale, gap)
         } else {
-            (1, width / scale)
+            (1, ((width - 2. * LIST_INSET_REM * f32::from(window.rem_size())) / scale).max(0.))
         };
         let height = if mode == ViewMode::Cards { 170. } else if item_width < 680. { 140. } else { 96. };
         if len == 0 {
@@ -2288,9 +2311,8 @@ impl LotteryApp {
                 .children(entries[range].iter().map(|entry| ui.record_item(entry, mode, item_width, p, cx)))
                 .into_any_element()
         }));
-        let body = div().size_full().pr_3().child(content.when(mode == ViewMode::List, |list| {
-            list.bg(p.panel).border_1().border_color(p.line).rounded_xl().overflow_hidden()
-        }));
+        let body = div().size_full().pr_3()
+            .child(content.when(mode == ViewMode::List, |list| list_frame(list, p)));
         col().size_full().min_h_0().child(crate::ui_scroll::page_viewport(
             "record-viewport", "record-scrollbar", &self.record_scroll.state, body,
         ))
