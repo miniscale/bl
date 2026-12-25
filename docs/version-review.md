@@ -1,5 +1,11 @@
 # 版本评估记录
 
+## 2026-12-25：配置导出防覆盖与高级 JSON 差异确认（0.17.0 → 0.18.0）
+
+- 分类：MINOR。已保存配置重复导出时另存带时间戳及碰撞序号的副本；高级 JSON 应用和退出前保存复用配置差异预览，并在确认时复核草稿、配置基线与运行限制。旧配置格式不变。
+- 验证：`rustfmt --edition 2021` 覆盖本次 Rust 修改文件；`git diff --check` 通过；Cargo 元数据显示 `0.18.0`。两次 ` .\build.cmd --test` 均完成编译；最终一轮 851 项通过、2 项失败、27 项忽略。本次导出防覆盖、失败保留旧文件、JSON 草稿/基线复核及导出占用统计用例通过。
+- 失败与待测：`database::backups::tests::restore_apply_revalidates_preview_and_keeps_rollback_snapshot` 和 `database::sync::tests::backup_sync_cross_file_second_commit_failure_and_startup_recovery_restore_every_component` 因 Windows 原子替换返回 `拒绝访问 (os error 5)` 失败；错误涉及数据库测试恢复路径，与配置导出和 JSON 预览无关。不同 DPI 手工视觉验收、Release 与安装包构建尚未执行；未提交、打标签或发布。
+
 ## 2026-12-25：通知中心分类、免打扰时长与安全清空（0.16.0 → 0.17.0）
 
 - 分类：MINOR。新增用户可见的通知分类、分类计数、可选免打扰时长和按分类清空确认；不改变既有通知派发、跳转和数据格式，旧配置可继续使用。

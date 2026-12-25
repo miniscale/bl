@@ -2,14 +2,22 @@
 // Do not glob-import the parent: gpui_kit's `test` attribute is re-exported there
 // and would shadow Rust's built-in #[test], recursively expanding this harness.
 use super::{open_detail_with_owner, Winners};
-use crate::ui::{preview, LotteryApp, Page};
 use crate::database::Query;
-use gpui_kit::component::{Theme, ThemeMode, WindowExt as _};
-use gpui_kit::{point, px, size, App, AppContext, Bounds, Entity, KeyDownEvent, Keystroke, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta,
-    ScrollEvent, ScrollHandle, Pixels, Window, WindowBounds, WindowOptions};
 use crate::store;
-use std::{cell::{Cell, RefCell}, env, fs, num::NonZeroU64, rc::Rc, time::Duration};
+use crate::ui::{preview, LotteryApp, Page};
+use gpui_kit::component::{Theme, ThemeMode, WindowExt as _};
+use gpui_kit::{
+    point, px, size, App, AppContext, Bounds, Entity, KeyDownEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, ScrollDelta, ScrollEvent,
+    ScrollHandle, Window, WindowBounds, WindowOptions,
+};
+use std::{
+    cell::{Cell, RefCell},
+    env, fs,
+    num::NonZeroU64,
+    rc::Rc,
+    time::Duration,
+};
 
 thread_local! {
     pub(in crate::ui::view) static ACTUAL_VIEWPORT: Cell<bool> = const { Cell::new(false) };
@@ -20,37 +28,83 @@ thread_local! {
 }
 
 fn draw(window: &mut Window, cx: &mut App) {
-    for _ in 0..2 { window.refresh(); window.draw(cx).clear(cx); }
+    for _ in 0..2 {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    }
 }
 
 fn click(bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
     assert_visible(bounds, window);
     let position = bounds.center();
     for event in [
-        PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
-        PlatformInput::MouseDown(MouseDownEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
-        PlatformInput::MouseUp(MouseUpEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
-    ] { window.dispatch_event(event, cx); draw(window, cx); }
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            ..Default::default()
+        }),
+        PlatformInput::MouseDown(MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        }),
+        PlatformInput::MouseUp(MouseUpEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        }),
+    ] {
+        window.dispatch_event(event, cx);
+        draw(window, cx);
+    }
 }
 
 fn assert_visible(bounds: Bounds<Pixels>, window: &Window) {
-    assert!(bounds.size.width > px(1.) && bounds.size.height > px(1.), "空点击区域 {bounds:?}");
-    assert!(bounds.left() >= px(0.) && bounds.top() >= px(0.)
-        && bounds.right() <= window.viewport_size().width + px(1.)
-        && bounds.bottom() <= window.viewport_size().height + px(1.),
-        "控件超出实际视口 {:?}: {bounds:?}", window.viewport_size());
+    assert!(
+        bounds.size.width > px(1.) && bounds.size.height > px(1.),
+        "空点击区域 {bounds:?}"
+    );
+    assert!(
+        bounds.left() >= px(0.)
+            && bounds.top() >= px(0.)
+            && bounds.right() <= window.viewport_size().width + px(1.)
+            && bounds.bottom() <= window.viewport_size().height + px(1.),
+        "控件超出实际视口 {:?}: {bounds:?}",
+        window.viewport_size()
+    );
 }
 
-fn open_record(app: &Entity<LotteryApp>, record: &crate::ledger::Record, window: &mut Window, cx: &mut App) {
+fn open_record(
+    app: &Entity<LotteryApp>,
+    record: &crate::ledger::Record,
+    window: &mut Window,
+    cx: &mut App,
+) {
     open_record_state(app, record, false, window, cx);
 }
 
-fn open_record_state(app: &Entity<LotteryApp>, record: &crate::ledger::Record, pending: bool, window: &mut Window, cx: &mut App) {
+fn open_record_state(
+    app: &Entity<LotteryApp>,
+    record: &crate::ledger::Record,
+    pending: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
     DETAIL_ACTIONS.set(Vec::new());
-    let item = Rc::new(crate::lottery_display::record_row(record, crate::model::now()));
+    let item = Rc::new(crate::lottery_display::record_row(
+        record,
+        crate::model::now(),
+    ));
     // 使用已加载的空名单绕开日志查询，点击仍调用生产的所有导航/读库代码。
-    open_detail_with_owner(item, pending, Rc::new(RefCell::new(Some(Rc::new(Winners::default())))),
-        Some(app.downgrade()), window, cx);
+    open_detail_with_owner(
+        item,
+        pending,
+        Rc::new(RefCell::new(Some(Rc::new(Winners::default())))),
+        Some(app.downgrade()),
+        window,
+        cx,
+    );
     draw(window, cx);
     assert!(window.has_active_dialog(cx));
 }
@@ -59,20 +113,30 @@ fn open_record_state(app: &Entity<LotteryApp>, record: &crate::ledger::Record, p
 #[ignore = "需 Windows 图形环境；隔离本地目录，单独 --ignored --test-threads=1 --nocapture"]
 fn hidden_room_records_navigate_filter_export_and_clear() {
     let previous = env::var_os("LOCALAPPDATA");
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let root = env::temp_dir().join(format!("bili-room-records-{}-{stamp}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     env::set_var("LOCALAPPDATA", &root);
     let data = store::dir();
     let mut db = crate::database::open(&data).unwrap();
     let at = crate::model::now();
-    let records: Vec<_> = (0..28).map(|i| crate::ledger::Record {
-        uid: i % 3 + 1, room: if i < 26 { 12345 } else { 123456 }, id: i + 1,
-        kind: if i % 2 == 0 { "red" } else { "anchor" }.into(), title: "隔离房间记录".into(),
-        status: if i % 3 == 0 { "lose" } else { "joined" }.into(),
-        updated: if i == 0 { 1 } else { at }, end: at + 600,
-        detail: "详情长说明用于实际滚动。".repeat(160), info: Default::default(),
-    }).collect();
+    let records: Vec<_> = (0..28)
+        .map(|i| crate::ledger::Record {
+            uid: i % 3 + 1,
+            room: if i < 26 { 12345 } else { 123456 },
+            id: i + 1,
+            kind: if i % 2 == 0 { "red" } else { "anchor" }.into(),
+            title: "隔离房间记录".into(),
+            status: if i % 3 == 0 { "lose" } else { "joined" }.into(),
+            updated: if i == 0 { 1 } else { at },
+            end: at + 600,
+            detail: "详情长说明用于实际滚动。".repeat(160),
+            info: Default::default(),
+        })
+        .collect();
     crate::database::save(&mut db, &records).unwrap();
     drop(db);
     let completed = Rc::new(Cell::new(0));
@@ -269,10 +333,18 @@ fn hidden_room_records_navigate_filter_export_and_clear() {
         }).detach();
     });
     ACTUAL_VIEWPORT.set(false);
-    if let Some(previous) = previous { env::set_var("LOCALAPPDATA", previous); } else { env::remove_var("LOCALAPPDATA"); }
+    if let Some(previous) = previous {
+        env::set_var("LOCALAPPDATA", previous);
+    } else {
+        env::remove_var("LOCALAPPDATA");
+    }
     // reader连接随窗口释放；仅清理测试创建的目录。
     let _ = fs::remove_dir_all(&root);
     let error = error.borrow_mut().take();
     assert!(error.is_none(), "{}", error.unwrap_or_default());
-    assert_eq!(completed.get(), 7, "图形事件循环提前退出，必须完成六组路径及门禁");
+    assert_eq!(
+        completed.get(),
+        7,
+        "图形事件循环提前退出，必须完成六组路径及门禁"
+    );
 }

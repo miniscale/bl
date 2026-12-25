@@ -1,6 +1,10 @@
 //! 主窗口只在手动操作或账号相关报错后核验，空闲时不发请求。
 use super::*;
-use crate::{api::Api, login, notification::{self, Kind, Target}};
+use crate::{
+    api::Api,
+    login,
+    notification::{self, Kind, Target},
+};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 
@@ -23,12 +27,19 @@ pub(super) struct Health {
 impl Health {
     // 仅在失效标记发生转换时返回 true，让上层只停任务和推送一次通知，不在每次定时检查中重复提示。
     fn observe(&mut self, expired: bool) -> bool {
-        if self.expired == expired { return false; }
+        if self.expired == expired {
+            return false;
+        }
         self.expired = expired;
         self.recheck_pending = false;
         self.verify_failures = 0;
         self.retry_at = None;
-        self.message = if expired { "Cookie 已过期或登录已失效，请重新登录" } else { "登录有效" }.into();
+        self.message = if expired {
+            "Cookie 已过期或登录已失效，请重新登录"
+        } else {
+            "登录有效"
+        }
+        .into();
         true
     }
 
@@ -41,15 +52,26 @@ impl Health {
 
     // 手动检查重新给足重试机会；自动重试保留累计失败数，避免每轮都从第一次退避开始。
     fn begin_attempt(&mut self, manual: bool, pending: bool) {
-        if manual { self.verify_failures = 0; }
+        if manual {
+            self.verify_failures = 0;
+        }
         self.retry_at = None;
-        if pending { self.recheck_pending = true; }
+        if pending {
+            self.recheck_pending = true;
+        }
     }
 
     // 优先接受 API 的明确失效状态；否则区分成功、普通手动失败、仍有待办/未确认状态的失败。
     // fresh_pending 是结果到达后才收集的待办，成功也不能把这批新事件误当成本轮已经处理。
-    fn finish_verify(&mut self, result: Result<String>, expired: bool, unverified: bool,
-                     fresh_pending: bool, cooldown_secs: u64, now: Instant) {
+    fn finish_verify(
+        &mut self,
+        result: Result<String>,
+        expired: bool,
+        unverified: bool,
+        fresh_pending: bool,
+        cooldown_secs: u64,
+        now: Instant,
+    ) {
         if expired {
             self.recheck_pending = false;
             self.verify_failures = 0;
@@ -86,7 +108,8 @@ impl Health {
                     let delay = Duration::from_secs(backoff.max(cooldown_secs.saturating_add(1)));
                     self.retry_at = Some(now + delay);
                     self.message = if unverified {
-                        "登录状态尚未确认，写操作暂时暂停；稍后自动重试，也可手动检查登录状态".into()
+                        "登录状态尚未确认，写操作暂时暂停；稍后自动重试，也可手动检查登录状态"
+                            .into()
                     } else {
                         "暂时无法核验账号，稍后自动重试，也可手动检查登录状态".into()
                     };
@@ -97,7 +120,9 @@ impl Health {
 
     // 自动核验只响应未确认状态或已排定的重试，空闲且登录正常时不周期性请求服务器。
     fn auto_check_ready(&self, unconfirmed: bool, now: Instant) -> bool {
-        if self.expired || self.checking.is_some() { return false; }
+        if self.expired || self.checking.is_some() {
+            return false;
+        }
         match self.retry_at {
             Some(at) => now >= at,
             None => self.verify_failures < MAX_VERIFY_FAILURES && unconfirmed,
@@ -108,7 +133,10 @@ impl Health {
 impl LotteryApp {
     // 登录流程只在监控和勋章任务都停止后启动；成功创建流程即取消自动恢复，留给用户核对新账号。
     pub(super) fn begin_login(&mut self, method: login::Method, cx: &mut Context<Self>) {
-        if self.preview || self.exiting || self.runner.is_some() || self.medal_panel.read(cx).busy() { return; }
+        if self.preview || self.exiting || self.runner.is_some() || self.medal_panel.read(cx).busy()
+        {
+            return;
+        }
         self.sign_in = None;
         match login::Login::start(method) {
             Ok(login) => {
@@ -124,8 +152,17 @@ impl LotteryApp {
 
     // 清理待分发警告和账号目标的底部反馈；近期通知保留运行历史，不在这里删除已收集条目。
     pub(super) fn clear_login_warning(&mut self) {
-        self.shared.lock().unwrap().notifications.retain(|n| n.kind != Kind::LoginExpired);
-        if self.footer.current.as_ref().is_some_and(|f| f.target == Some(Target::Account)) {
+        self.shared
+            .lock()
+            .unwrap()
+            .notifications
+            .retain(|n| n.kind != Kind::LoginExpired);
+        if self
+            .footer
+            .current
+            .as_ref()
+            .is_some_and(|f| f.target == Some(Target::Account))
+        {
             self.footer.current = None;
         }
     }
@@ -138,7 +175,9 @@ impl LotteryApp {
     // 读取已保存账号后才启动后台核验；通道只交回结果，UI 状态在 tick_login 中统一更新。
     // 四十秒超时覆盖整次 verify；丢弃接收端不会强行终止已启动的网络任务，旧结果会被忽略。
     fn start_login_check(&mut self, manual: bool, cx: &mut Context<Self>) {
-        if self.preview || self.exiting || self.health.checking.is_some() { return; }
+        if self.preview || self.exiting || self.health.checking.is_some() {
+            return;
+        }
         cx.notify();
         let api = match self.account_client.saved_api() {
             Ok(Some(api)) => api,
@@ -156,27 +195,35 @@ impl LotteryApp {
         self.health.begin_attempt(manual, pending);
         // 换号会连同 Health 一起丢弃接收端。与监控、勋章共享限速和登录状态，使用独立的连接池。
         let (tx, rx) = std::sync::mpsc::channel();
-        cx.background_executor().spawn(async move {
-            let result = login::run(async {
-                let probe = api.with_stop(Default::default())?;
-                tokio::time::timeout(Duration::from_secs(40), login::verify(&probe)).await?
-            });
-            let _ = tx.send(result);
-        }).detach();
+        cx.background_executor()
+            .spawn(async move {
+                let result = login::run(async {
+                    let probe = api.with_stop(Default::default())?;
+                    tokio::time::timeout(Duration::from_secs(40), login::verify(&probe)).await?
+                });
+                let _ = tx.send(result);
+            })
+            .detach();
         self.health.checking = Some(rx);
     }
 
     // 窗口定时器非阻塞地推进登录：先消费共享失效转换，再收后台结果，最后按退避决定下一轮。
     // 确认失效时停止监控与勋章任务并清掉可见账号信息，不把临时网络错误当作换号或清凭据。
     pub(super) fn tick_login(&mut self, cx: &mut Context<Self>) {
-        if self.preview || self.exiting { return; }
-        if self.sign_in.as_mut().is_some_and(login::Login::update) { cx.notify(); }
+        if self.preview || self.exiting {
+            return;
+        }
+        if self.sign_in.as_mut().is_some_and(login::Login::update) {
+            cx.notify();
+        }
         let api = self.account_client.current();
         let expired = api.as_ref().is_some_and(|api| api.expired());
         if self.health.observe(expired) {
             if expired {
                 self.resume_at = None;
-                if self.runner.is_some() { self.stop(cx); }
+                if self.runner.is_some() {
+                    self.stop(cx);
+                }
                 if self.medal_panel.read(cx).busy() {
                     self.medal_panel.update(cx, |panel, cx| panel.stop(cx));
                 }
@@ -185,7 +232,13 @@ impl LotteryApp {
                 view.account.clear();
                 view.revision += 1;
                 view.log("登录已失效，请在「账号与数据」重新登录");
-                notification::enqueue(&mut view, &self.config, Kind::LoginExpired, "B 站登录已失效", "请打开「账号与数据」更新 Cookie");
+                notification::enqueue(
+                    &mut view,
+                    &self.config,
+                    Kind::LoginExpired,
+                    "B 站登录已失效",
+                    "请打开「账号与数据」更新 Cookie",
+                );
             } else {
                 self.clear_login_warning();
             }
@@ -203,13 +256,23 @@ impl LotteryApp {
                 // 本轮成功时仍保留新到的待办。若已确认失效，finish_verify 会清空待办并停止重试。
                 let fresh_pending = api.take_login_check();
                 let expired = self.health.expired || api.expired();
-                self.health.finish_verify(result, expired, api.login_unverified(), fresh_pending, api.cooldown_seconds(), now);
+                self.health.finish_verify(
+                    result,
+                    expired,
+                    api.login_unverified(),
+                    fresh_pending,
+                    api.cooldown_seconds(),
+                    now,
+                );
             } else {
-                self.health.finish_verify(result, self.health.expired, false, false, 0, now);
+                self.health
+                    .finish_verify(result, self.health.expired, false, false, 0, now);
             }
             cx.notify();
         }
-        let Some(api) = &api else { return; };
+        let Some(api) = &api else {
+            return;
+        };
         // 在途核验不消费待办；结果到达后再转入重试状态。
         self.health.collect_pending(api);
         let unconfirmed = self.health.recheck_pending || api.login_unverified();
@@ -221,10 +284,10 @@ impl LotteryApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{Health, Instant, Kind, MAX_VERIFY_FAILURES, Target, notification};
-    use std::time::Duration;
+    use super::{notification, Health, Instant, Kind, Target, MAX_VERIFY_FAILURES};
     use crate::api::Api;
     use crate::model::{Config, View};
+    use std::time::Duration;
 
     #[test]
     fn warning_only_on_transition_and_opens_account() {
@@ -234,9 +297,18 @@ mod tests {
         assert!(!health.observe(true));
         assert!(health.observe(false));
         assert!(health.observe(true));
-        let cfg = Config { notifications_enabled: false, ..Default::default() };
+        let cfg = Config {
+            notifications_enabled: false,
+            ..Default::default()
+        };
         let mut view = View::default();
-        notification::enqueue(&mut view, &cfg, Kind::LoginExpired, "登录失效", "请重新登录");
+        notification::enqueue(
+            &mut view,
+            &cfg,
+            Kind::LoginExpired,
+            "登录失效",
+            "请重新登录",
+        );
         let notice = view.notifications.pop_front().unwrap();
         assert_eq!(notice.kind.target(), Target::Account);
         assert_eq!(notice.channel(&cfg, true), notification::Channel::InApp);
@@ -246,7 +318,10 @@ mod tests {
     fn pending_during_inflight_check_is_kept_and_transient_failure_retries_then_succeeds() {
         let api = Api::new("bili_jct=mock".into(), Default::default()).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut health = Health { checking: Some(rx), ..Default::default() };
+        let mut health = Health {
+            checking: Some(rx),
+            ..Default::default()
+        };
         let now = Instant::now();
         // 核验在途时又收到登录检查请求：空闲路径不能提前消费这个待办。
         api.request_login_check();
@@ -256,13 +331,19 @@ mod tests {
         tx.send(Err(anyhow::anyhow!("网络超时"))).unwrap();
         let result = health.checking.take().unwrap().try_recv().unwrap();
         let fresh_pending = api.take_login_check();
-        assert!(fresh_pending, "checking 期间收到的 request_login_check 不得丢失");
+        assert!(
+            fresh_pending,
+            "checking 期间收到的 request_login_check 不得丢失"
+        );
         health.finish_verify(result, false, api.login_unverified(), fresh_pending, 0, now);
         assert_eq!(health.verify_failures, 1);
         assert!(health.recheck_pending);
         assert_eq!(health.retry_at, Some(now + Duration::from_secs(2)));
         assert!(health.message.contains("稍后自动重试") && health.message.contains("检查登录状态"));
-        assert!(!health.message.contains("写操作暂时暂停"), "仅待办、未标记未确认时不应夸大写入状态");
+        assert!(
+            !health.message.contains("写操作暂时暂停"),
+            "仅待办、未标记未确认时不应夸大写入状态"
+        );
         assert!(!health.auto_check_ready(true, now + Duration::from_secs(1)));
         assert!(health.auto_check_ready(true, now + Duration::from_secs(2)));
         // 自动重排不清空待办或失败次数。
@@ -290,7 +371,10 @@ mod tests {
             health.finish_verify(Err(anyhow::anyhow!("连接失败")), false, true, false, 0, now);
             assert_eq!(health.verify_failures, failures);
             assert_eq!(health.retry_at, Some(now + Duration::from_secs(delay)));
-            assert!(health.message.contains("写操作暂时暂停") && health.message.contains("稍后自动重试"));
+            assert!(
+                health.message.contains("写操作暂时暂停")
+                    && health.message.contains("稍后自动重试")
+            );
             assert!(!health.auto_check_ready(true, now + Duration::from_secs(delay - 1)));
             assert!(health.auto_check_ready(true, now + Duration::from_secs(delay)));
             now += Duration::from_secs(delay);
@@ -300,9 +384,15 @@ mod tests {
         assert_eq!(health.verify_failures, MAX_VERIFY_FAILURES);
         assert_eq!(health.retry_at, None);
         assert!(health.recheck_pending);
-        assert!(health.message.contains("多次核验") && health.message.contains("写操作继续暂停")
-            && health.message.contains("检查登录状态"));
-        assert!(!health.auto_check_ready(true, now + Duration::from_secs(3600)), "达到上限后不得自动重试");
+        assert!(
+            health.message.contains("多次核验")
+                && health.message.contains("写操作继续暂停")
+                && health.message.contains("检查登录状态")
+        );
+        assert!(
+            !health.auto_check_ready(true, now + Duration::from_secs(3600)),
+            "达到上限后不得自动重试"
+        );
         // 手动检查重新计数，使达到上限后仍可由用户恢复自动复核。
         health.begin_attempt(true, false);
         assert_eq!(health.verify_failures, 0);

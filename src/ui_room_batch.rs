@@ -54,7 +54,8 @@ impl LotteryApp {
         checked: bool,
         cx: &mut Context<Self>,
     ) {
-        if !self.room_batch_mode || self.stopping
+        if !self.room_batch_mode
+            || self.stopping
             || self.exiting
             || self.json_dirty
             || !self.visible_room_batch_ids().contains(&id)

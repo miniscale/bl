@@ -19,7 +19,11 @@ use windows_sys::Win32::{
 const PENDING_FILTER: &str = "筛选已修改，点击「查询」或在搜索框按回车更新结果";
 const DATE_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 const PERIODS: [(&str, i64, i64); 5] = [
-    ("今天", 0, 0), ("昨天", 1, 1), ("近 7 天", 6, 0), ("近 30 天", 29, 0), ("不限时间", -1, -1),
+    ("今天", 0, 0),
+    ("昨天", 1, 1),
+    ("近 7 天", 6, 0),
+    ("近 30 天", 29, 0),
+    ("不限时间", -1, -1),
 ];
 
 // 两端都按本地日历从今天回推，近七天含今天。负起始偏移表示清空两个日期选择器。
@@ -33,14 +37,29 @@ fn period(today: Date, days_back: i64, last: i64) -> (DateTime, DateTime) {
 }
 
 // 分页只带摘要。有请求编号时把归档句柄和行序号交给弹窗，打开详情后再查询该次请求的正文。
-fn show_archive_detail(entry: &crate::log_archive::Row, archive: Option<Archive>, window: &mut Window, cx: &mut App) {
+fn show_archive_detail(
+    entry: &crate::log_archive::Row,
+    archive: Option<Archive>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let (time, message) = data::log_fields(&entry.line);
     let mut detail = format!("{time} · {}\n\n{message}", category_label(&entry.category));
-    let lookup = archive.filter(|_| entry.request_id.is_some()).map(|archive| (archive, entry.seq));
+    let lookup = archive
+        .filter(|_| entry.request_id.is_some())
+        .map(|archive| (archive, entry.seq));
     if entry.category == NETWORK_CATEGORY && lookup.is_none() {
         detail.push_str("\n\n此条日志未保存响应正文。开启「保存响应正文」后可查看后续采集的响应 JSON；是否脱敏取决于采集时的设置。");
     }
-    open_log_dialog("历史日志详情", detail.into(), None, None, lookup, window, cx);
+    open_log_dialog(
+        "历史日志详情",
+        detail.into(),
+        None,
+        None,
+        lookup,
+        window,
+        cx,
+    );
 }
 
 /// 输入使用和工作台相同的系统本地时间。日期和分钟精度的结束值覆盖该日或该分钟。
@@ -116,15 +135,11 @@ impl Draft {
     fn filter(&self) -> Result<Filter> {
         let from = (!self.from.is_empty())
             .then(|| {
-                time_bound(&self.from, false)
-                    .context("开始时间无效，请重新选择本地日期和时间")
+                time_bound(&self.from, false).context("开始时间无效，请重新选择本地日期和时间")
             })
             .transpose()?;
         let to = (!self.to.is_empty())
-            .then(|| {
-                time_bound(&self.to, true)
-                    .context("结束时间无效，请重新选择本地日期和时间")
-            })
+            .then(|| time_bound(&self.to, true).context("结束时间无效，请重新选择本地日期和时间"))
             .transpose()?;
         ensure!(
             from.zip(to).is_none_or(|(start, end)| start <= end),
@@ -187,7 +202,10 @@ enum Output {
 fn deletion_feedback(deleted: Deleted) -> (FeedbackKind, String) {
     let message = format!("已清理 {} 条本地日志", deleted.count);
     match deleted.checkpoint_error {
-        Some(error) => (FeedbackKind::Warning, format!("{message}，但数据库整理失败：{error:#}")),
+        Some(error) => (
+            FeedbackKind::Warning,
+            format!("{message}，但数据库整理失败：{error:#}"),
+        ),
         None => (FeedbackKind::Info, message),
     }
 }
@@ -209,7 +227,10 @@ impl Job {
                 Ok(Output::Page(result))
             }
             Self::Export(csv) => archive.export(filter, csv).map(Output::Exported),
-            Self::Delete => archive.delete(filter).context("删除本地日志失败").map(Output::Deleted),
+            Self::Delete => archive
+                .delete(filter)
+                .context("删除本地日志失败")
+                .map(Output::Deleted),
         }
     }
 }
@@ -252,23 +273,39 @@ impl FilterForm {
     ) -> Self {
         let keyword =
             cx.new(|cx| InputState::new(window, cx).placeholder("房号、主播、抽奖 ID 或关键词"));
-        subscriptions.push(cx.subscribe_in(&keyword, window, move |ui, _, event: &InputEvent, _, cx| {
-            if ui.page != page { return; }
-            match event {
-                InputEvent::PressEnter { .. } => ui.search_logs(cx),
-                InputEvent::Change => cx.notify(),
-                _ => {}
-            }
-        }));
-        let mut picker = |time| cx.new(|cx| DatePickerState::new(window, cx)
-            .time_precision(TimePrecision::Second).date_format(DATE_FORMAT).default_time(time));
+        subscriptions.push(cx.subscribe_in(
+            &keyword,
+            window,
+            move |ui, _, event: &InputEvent, _, cx| {
+                if ui.page != page {
+                    return;
+                }
+                match event {
+                    InputEvent::PressEnter { .. } => ui.search_logs(cx),
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
+                }
+            },
+        ));
+        let mut picker = |time| {
+            cx.new(|cx| {
+                DatePickerState::new(window, cx)
+                    .time_precision(TimePrecision::Second)
+                    .date_format(DATE_FORMAT)
+                    .default_time(time)
+            })
+        };
         let from = picker(Time::midnight());
         let to = picker(jiff::civil::time(23, 59, 59, 0));
         for field in [&from, &to] {
-            subscriptions.push(cx.subscribe_in(field, window, move |ui, _, _: &DatePickerEvent, _, cx| {
-                let _ = ui.log_center.form_mut(page).validated(cx);
-                cx.notify();
-            }));
+            subscriptions.push(cx.subscribe_in(
+                field,
+                window,
+                move |ui, _, _: &DatePickerEvent, _, cx| {
+                    let _ = ui.log_center.form_mut(page).validated(cx);
+                    cx.notify();
+                },
+            ));
         }
         Self {
             keyword,
@@ -285,7 +322,8 @@ impl FilterForm {
     }
 
     fn reset_to_keyword(&mut self, keyword: String, window: &mut Window, cx: &mut App) {
-        self.keyword.update(cx, |input, cx| input.set_value(keyword, window, cx));
+        self.keyword
+            .update(cx, |input, cx| input.set_value(keyword, window, cx));
         self.set_period((DateTime::Single(None), DateTime::Single(None)), window, cx);
         self.category = "";
         self.previous = false;
@@ -314,8 +352,14 @@ impl FilterForm {
     }
 
     fn draft(&self, cx: &App) -> Draft {
-        let read = |field: &Entity<DatePickerState>| field.read(cx).date_time()
-            .format(DATE_FORMAT).unwrap_or_default().to_string();
+        let read = |field: &Entity<DatePickerState>| {
+            field
+                .read(cx)
+                .date_time()
+                .format(DATE_FORMAT)
+                .unwrap_or_default()
+                .to_string()
+        };
         Draft {
             keyword: self.keyword.read(cx).value().trim().to_owned(),
             from: read(&self.from),
@@ -328,18 +372,33 @@ impl FilterForm {
 
 impl LogCenter {
     #[cfg(all(test, feature = "room-records-ui-test"))]
-    pub(super) fn room_test_drafts(&mut self, seed: bool, window: &mut Window, cx: &mut App) -> Vec<String> {
+    pub(super) fn room_test_drafts(
+        &mut self,
+        seed: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<String> {
         if seed {
-            self.live.keyword.update(cx, |s, cx| s.set_value("运行日志未提交草稿", window, cx));
-            self.history.keyword.update(cx, |s, cx| s.set_value("历史日志未提交草稿", window, cx));
+            self.live
+                .keyword
+                .update(cx, |s, cx| s.set_value("运行日志未提交草稿", window, cx));
+            self.history
+                .keyword
+                .update(cx, |s, cx| s.set_value("历史日志未提交草稿", window, cx));
             self.live.category = "参与";
             self.history.category = "中奖";
             self.history.previous = true;
         }
-        [&self.live, &self.history].into_iter().map(|form| {
-            let d = form.draft(cx);
-            format!("{}|{}|{}|{}|{}", d.keyword, d.category, d.previous, d.from, d.to)
-        }).collect()
+        [&self.live, &self.history]
+            .into_iter()
+            .map(|form| {
+                let d = form.draft(cx);
+                format!(
+                    "{}|{}|{}|{}|{}",
+                    d.keyword, d.category, d.previous, d.from, d.to
+                )
+            })
+            .collect()
     }
 
     pub(crate) fn new(
@@ -378,7 +437,11 @@ impl LogCenter {
     }
 
     fn form_mut(&mut self, page: Page) -> &mut FilterForm {
-        if page == Page::LogCenter { &mut self.live } else { &mut self.history }
+        if page == Page::LogCenter {
+            &mut self.live
+        } else {
+            &mut self.history
+        }
     }
 
     pub(crate) fn release_live_rows(&mut self) {
@@ -388,7 +451,7 @@ impl LogCenter {
 
     pub(crate) fn update_live_rows(&mut self, rows: &[LogEntry], old_tail: Option<u64>) {
         if let Some(filter) = &self.live_filter {
-            sync_matches(&mut self.live_rows,rows,filter,old_tail);
+            sync_matches(&mut self.live_rows, rows, filter, old_tail);
         } else {
             self.live_rows.clear();
         }
@@ -397,22 +460,35 @@ impl LogCenter {
     // 草稿和上次提交的条件不一致时禁用翻页、导出和清理，防止按钮实际作用于另一组数据。
     fn current(&self, cx: &App) -> bool {
         self.history.range_error.is_none()
-            && self.applied.as_ref().is_some_and(|(draft, _)| *draft == self.history.draft(cx))
+            && self
+                .applied
+                .as_ref()
+                .is_some_and(|(draft, _)| *draft == self.history.draft(cx))
     }
 }
 
 // 运行动态里的“上次运行”只匹配启动时恢复且仍在内存的行。完整历史需要单独查询归档库。
-fn sync_matches(out:&mut Vec<LogEntry>,rows:&[LogEntry],filter:&Filter,old_tail:Option<u64>) {
+fn sync_matches(
+    out: &mut Vec<LogEntry>,
+    rows: &[LogEntry],
+    filter: &Filter,
+    old_tail: Option<u64>,
+) {
     // 布局未变时，仅有旧前缀可能被裁剪、旧末行可能合并，其他旧行无需重新匹配。
-    let start=if let (Some(last),Some(first))=(old_tail,rows.first()) {
-        out.drain(..out.partition_point(|r|r.id<first.id));
-        out.truncate(out.partition_point(|r|r.id<last));
-        rows.partition_point(|r|r.id<last)
+    let start = if let (Some(last), Some(first)) = (old_tail, rows.first()) {
+        out.drain(..out.partition_point(|r| r.id < first.id));
+        out.truncate(out.partition_point(|r| r.id < last));
+        rows.partition_point(|r| r.id < last)
     } else {
         out.clear();
         0
     };
-    out.extend(rows[start..].iter().filter(|row|matches_live(row,filter)).cloned());
+    out.extend(
+        rows[start..]
+            .iter()
+            .filter(|row| matches_live(row, filter))
+            .cloned(),
+    );
 }
 fn matches_live(entry: &LogEntry, filter: &Filter) -> bool {
     (!filter.previous || entry.restored)
@@ -441,9 +517,12 @@ impl LotteryApp {
             filter.keyword.make_ascii_lowercase();
             center.live_filter = (draft != Draft::default()).then_some(filter);
             center.live_applied = draft;
-            center.update_live_rows(&self.logs,None);
-            self.log_scroll.reset_with_uniform_height(self.visible_logs().len(), log_row_height(&self.config));
-            if self.log_following { self.log_scroll.scroll_to_end(); }
+            center.update_live_rows(&self.logs, None);
+            self.log_scroll
+                .reset_with_uniform_height(self.visible_logs().len(), log_row_height(&self.config));
+            if self.log_following {
+                self.log_scroll.scroll_to_end();
+            }
         }
         cx.notify();
     }
@@ -484,7 +563,12 @@ impl LotteryApp {
         self.navigate(Page::LogArchive, window, cx);
     }
 
-    pub(super) fn locate_notice_log(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn locate_notice_log(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // 其他页面会释放展示副本，进页刷新后才能判断目标是否仍保留在内存。
         self.navigate(Page::LogCenter, window, cx);
         if let Ok(index) = self.logs.binary_search_by_key(&id, |row| row.id) {
@@ -498,7 +582,10 @@ impl LotteryApp {
             };
             self.log_following = false;
             self.log_center.live_focus = Some(id);
-            self.log_scroll.scroll_to(ListOffset { item_ix: visible, ..Default::default() });
+            self.log_scroll.scroll_to(ListOffset {
+                item_ix: visible,
+                ..Default::default()
+            });
             cx.notify();
             return;
         }
@@ -508,7 +595,9 @@ impl LotteryApp {
     }
 
     pub(crate) fn search_logs(&mut self, cx: &mut Context<Self>) {
-        if self.ui_suspended || self.exiting { return; }
+        if self.ui_suspended || self.exiting {
+            return;
+        }
         if self.page == Page::LogCenter {
             return self.search_live_logs(cx);
         }
@@ -526,7 +615,10 @@ impl LotteryApp {
         }
         // 校验失败时保留上次有效结果和页码。草稿不匹配时禁止翻页和批量操作。
         if let Some(applied) = center.history.validated(cx) {
-            let job = center.pending_location.take().map_or(Job::Query(0), Job::Locate);
+            let job = center
+                .pending_location
+                .take()
+                .map_or(Job::Query(0), Job::Locate);
             center.release_page();
             center.applied = Some(applied);
             self.run_log_job(job, cx);
@@ -693,7 +785,9 @@ impl LotteryApp {
             &self.log_center.live
         } else if self.log_center.available && !self.log_center.busy() {
             &self.log_center.history
-        } else { return };
+        } else {
+            return;
+        };
         form.keyword.read(cx).focus_handle(cx).focus(window, cx);
     }
 
@@ -701,14 +795,26 @@ impl LotteryApp {
         let p = Palette::new(cx);
         let page = self.page;
         let live = page == Page::LogCenter;
-        let center = if live { &self.log_center.live } else { &self.log_center.history };
+        let center = if live {
+            &self.log_center.live
+        } else {
+            &self.log_center.history
+        };
         let selected = center.category;
         let owner = cx.weak_entity();
-        let label = |s: &'static str| if s.is_empty() { "全部类别" } else { category_label(s) };
+        let label = |s: &'static str| {
+            if s.is_empty() {
+                "全部类别"
+            } else {
+                category_label(s)
+            }
+        };
         let category = Button::new("archive-category")
             .small()
             .label(label(selected))
-            .when(!selected.is_empty() && !disabled, |b| b.bg(p.tint).text_color(p.accent))
+            .when(!selected.is_empty() && !disabled, |b| {
+                b.bg(p.tint).text_color(p.accent)
+            })
             .accessibility_label(format!("日志类别，当前{}", label(selected)))
             .disabled(disabled)
             .dropdown_caret(true)
@@ -731,19 +837,29 @@ impl LotteryApp {
                 menu.accessibility_label("日志类别")
             });
         let owner = cx.weak_entity();
-        let quick = Button::new("archive-period").small().label("快捷日期").dropdown_caret(true)
-            .disabled(disabled).tooltip("选择日期范围并立即查询")
+        let quick = Button::new("archive-period")
+            .small()
+            .label("快捷日期")
+            .dropdown_caret(true)
+            .disabled(disabled)
+            .tooltip("选择日期范围并立即查询")
             .dropdown_menu(move |mut menu, _, _| {
                 for (label, start, end) in PERIODS {
                     let owner = owner.clone();
                     menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
                         let _ = owner.update(cx, |ui, cx| {
-                            if ui.page != page || (!live && ui.log_center.busy()) { return; }
+                            if ui.page != page || (!live && ui.log_center.busy()) {
+                                return;
+                            }
                             let Ok(today) = crate::model::local_time()[..10].parse::<Date>() else {
                                 ui.report(Err(anyhow::anyhow!("无法读取系统日期")), "", cx);
                                 return;
                             };
-                            ui.log_center.form_mut(page).set_period(period(today, start, end), window, cx);
+                            ui.log_center.form_mut(page).set_period(
+                                period(today, start, end),
+                                window,
+                                cx,
+                            );
                             ui.search_logs(cx);
                         });
                     }));
@@ -752,53 +868,107 @@ impl LotteryApp {
             });
         // 日期精确到秒，留出完整日期和清除按钮的空间，窄窗口让操作组整体换行。
         let picker = |field: &Entity<DatePickerState>, label: &'static str, name: &'static str| {
-            row().gap_1().flex_1().min_w(rems(13.5))
+            row()
+                .gap_1()
+                .flex_1()
+                .min_w(rems(13.5))
                 .child(text(label).text_sm().flex_shrink_0())
-                .child(div().flex_1().min_w_0().child(DatePicker::new(field).small()
-                    .placeholder(name).cleanable(true).disabled(disabled)))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        DatePicker::new(field)
+                            .small()
+                            .placeholder(name)
+                            .cleanable(true)
+                            .disabled(disabled),
+                    ),
+                )
         };
-        let dates = row().gap_2().flex_wrap()
+        let dates = row()
+            .gap_2()
+            .flex_wrap()
             .child(picker(&center.from, "从", "开始时间"))
             .child(picker(&center.to, "至", "结束时间"))
-            .child(row().gap_2().ml_auto().flex_shrink_0()
-                .child(quick)
-                .child(Button::new("archive-query").small().primary().label("查询").icon(IconName::Search)
-                    .tooltip("按本地时间查询，包含结束时刻。日期可调整到秒，留空不限。")
-                    .disabled(disabled).on_click(cx.listener(|ui, _, _, cx| ui.search_logs(cx)))));
+            .child(
+                row().gap_2().ml_auto().flex_shrink_0().child(quick).child(
+                    Button::new("archive-query")
+                        .small()
+                        .primary()
+                        .label("查询")
+                        .icon(IconName::Search)
+                        .tooltip("按本地时间查询，包含结束时刻。日期可调整到秒，留空不限。")
+                        .disabled(disabled)
+                        .on_click(cx.listener(|ui, _, _, cx| ui.search_logs(cx))),
+                ),
+            );
         #[cfg(test)]
         let dates = dates.on_children_prepainted(|cells, _, _| tests::DATE_CELLS.set(cells));
-        let keyword = div().flex_1().min_w(rems(13.)).child(Input::new(&center.keyword).small()
-            .prefix(icon(IconName::Search))
-            .aria_label("搜索房号、主播、抽奖 ID 或关键词").cleanable(true).disabled(disabled));
+        let keyword = div().flex_1().min_w(rems(13.)).child(
+            Input::new(&center.keyword)
+                .small()
+                .prefix(icon(IconName::Search))
+                .aria_label("搜索房号、主播、抽奖 ID 或关键词")
+                .cleanable(true)
+                .disabled(disabled),
+        );
         #[cfg(test)]
         let keyword = keyword.on_children_prepainted(|cells, _, _| {
-            if tests::LOG_SEARCH_TEST_ACTIVE.get() { tests::LOG_SEARCH_INPUT.set(cells.first().copied()); }
+            if tests::LOG_SEARCH_TEST_ACTIVE.get() {
+                tests::LOG_SEARCH_INPUT.set(cells.first().copied());
+            }
         });
-        card(p).gap_2().p_3().flex_shrink_0()
-            .child(row().gap_2().flex_wrap()
-                .child(keyword)
-                .child(category)
-                .child(Button::new("archive-previous").small().ghost().toggled(center.previous).label("上次运行")
-                    .when(center.previous && !disabled, |b| b.bg(p.tint).text_color(p.accent))
-                    .tooltip(if live { "只看启动时恢复且仍保留的上次运行动态，再次点击查看全部动态" } else { "只看上次运行的日志，再次点击恢复所有运行" })
-                    .disabled(disabled)
-                    .on_click(cx.listener(move |ui, _, _, cx| {
-                        let form = ui.log_center.form_mut(page);
-                        form.previous = !form.previous;
-                        ui.search_logs(cx);
-                    })))
-                .child(Button::new("archive-reset").small().ghost().label("重置").disabled(disabled)
-                    .on_click(cx.listener(move |ui, _, window, cx| {
-                        ui.log_center.form_mut(page).reset(window, cx);
-                        ui.search_logs(cx);
-                    }))))
+        card(p)
+            .gap_2()
+            .p_3()
+            .flex_shrink_0()
+            .child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(keyword)
+                    .child(category)
+                    .child(
+                        Button::new("archive-previous")
+                            .small()
+                            .ghost()
+                            .toggled(center.previous)
+                            .label("上次运行")
+                            .when(center.previous && !disabled, |b| {
+                                b.bg(p.tint).text_color(p.accent)
+                            })
+                            .tooltip(if live {
+                                "只看启动时恢复且仍保留的上次运行动态，再次点击查看全部动态"
+                            } else {
+                                "只看上次运行的日志，再次点击恢复所有运行"
+                            })
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |ui, _, _, cx| {
+                                let form = ui.log_center.form_mut(page);
+                                form.previous = !form.previous;
+                                ui.search_logs(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("archive-reset")
+                            .small()
+                            .ghost()
+                            .label("重置")
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |ui, _, window, cx| {
+                                ui.log_center.form_mut(page).reset(window, cx);
+                                ui.search_logs(cx);
+                            })),
+                    ),
+            )
             .child(dates)
     }
 
     fn log_actions(&self, disabled: bool, cx: &mut Context<Self>) -> Div {
         let center = &self.log_center;
         let page = center.result.index;
-        let pages = center.result.total.div_ceil(self.config.log_page_size.max(1));
+        let pages = center
+            .result
+            .total
+            .div_ceil(self.config.log_page_size.max(1));
         let export = |csv| {
             Button::new(if csv { "archive-csv" } else { "archive-txt" })
                 .small()
@@ -837,8 +1007,15 @@ impl LotteryApp {
                                 ui.run_log_job(Job::Query(page.saturating_sub(1)), cx)
                             })),
                     )
-                    .child(text(if pages == 0 { "— / —".to_owned() } else { format!("{} / {pages}", page + 1) })
-                        .text_xs().whitespace_nowrap())
+                    .child(
+                        text(if pages == 0 {
+                            "— / —".to_owned()
+                        } else {
+                            format!("{} / {pages}", page + 1)
+                        })
+                        .text_xs()
+                        .whitespace_nowrap(),
+                    )
                     .child(
                         Button::new("archive-next")
                             .small()
@@ -871,10 +1048,15 @@ impl LotteryApp {
                 Some(Job::Delete) => "正在清理日志，完成后会重新加载列表。",
                 _ if center.history.range_error.is_some() => "请调整日期范围后重新查询。",
                 _ if !center.current(cx) => "点击「查询」查看当前筛选条件下的历史日志。",
-                _ if center.result.count == 0 && !self.config.log_persist =>
-                    "本地日志库为空。可在「偏好设置 → 日志 → 保留与显示」开启「保存运行日志」。",
-                _ if center.result.count == 0 => "暂无已保存的日志。有新的运行动态后，请点击「查询」刷新。",
-                _ if center.history.previous => "没有匹配的上次运行日志。可取消「上次运行」或重置筛选。",
+                _ if center.result.count == 0 && !self.config.log_persist => {
+                    "本地日志库为空。可在「偏好设置 → 日志 → 保留与显示」开启「保存运行日志」。"
+                }
+                _ if center.result.count == 0 => {
+                    "暂无已保存的日志。有新的运行动态后，请点击「查询」刷新。"
+                }
+                _ if center.history.previous => {
+                    "没有匹配的上次运行日志。可取消「上次运行」或重置筛选。"
+                }
                 _ => "没有匹配的日志。可调整时间、关键词或类别，或重置筛选。",
             })
         } else {
@@ -897,7 +1079,9 @@ impl LotteryApp {
             ));
         }
         let row_height = log_row_height(&self.config);
-        center.scroll.prepare(center.result.rows.len(), 1, row_height, false);
+        center
+            .scroll
+            .prepare(center.result.rows.len(), 1, row_height, false);
         let owner = cx.entity();
         let list = center.scroll.render(move |index, _, cx| {
             let center = &owner.read(cx).log_center;
@@ -905,7 +1089,9 @@ impl LotteryApp {
                 return div().into_any_element();
             };
             let mut selected = entry.clone();
-            if let std::borrow::Cow::Owned(line) = data::display_log(&entry.line, &owner.read(cx).shared) {
+            if let std::borrow::Cow::Owned(line) =
+                data::display_log(&entry.line, &owner.read(cx).shared)
+            {
                 selected.line = line;
             }
             let selected = Rc::new(selected);
@@ -913,10 +1099,14 @@ impl LotteryApp {
             // 开奖名单可能跨多行，列表仅取首行。详情使用完整的展示副本，不改写原始检索文本。
             let message = if entry.category == WINNERS_CATEGORY {
                 message.lines().next().unwrap_or_default()
-            } else { message };
+            } else {
+                message
+            };
             let detail = selected.clone();
             let archive = archive.clone();
-            let open = move |window: &mut Window, cx: &mut App| show_archive_detail(&detail, archive.clone(), window, cx);
+            let open = move |window: &mut Window, cx: &mut App| {
+                show_archive_detail(&detail, archive.clone(), window, cx)
+            };
             let category = category_label(&entry.category);
             let tone = match restore_event(&entry.category) {
                 LogEvent::Win | LogEvent::Join => p.green,
@@ -953,7 +1143,10 @@ impl LotteryApp {
                         .child(text(message.to_owned()).line_clamp(2)),
                 );
             let action = format!("查看 {time} {category}日志详情");
-            let button = Button::new(("archive-details", index)).small().ghost().label("详情")
+            let button = Button::new(("archive-details", index))
+                .small()
+                .ghost()
+                .label("详情")
                 .accessibility_label(action.clone())
                 .tooltip("查看并复制已保存的日志，按 Esc 关闭");
             #[cfg(test)]
@@ -962,7 +1155,8 @@ impl LotteryApp {
                     tests::ROW_CELLS.with_borrow_mut(|rows| rows[index] = cells);
                 }
             });
-            log_detail_row(item.id(("archive-row", index)), p, action, button, open).into_any_element()
+            log_detail_row(item.id(("archive-row", index)), p, action, button, open)
+                .into_any_element()
         });
         panel.child(crate::ui_scroll::with_vertical_scrollbar(
             "archive-results",
@@ -976,18 +1170,25 @@ impl LotteryApp {
         let tab = |page, label: &'static str| {
             let selected = self.page == page;
             p.segment(Button::new(("log-tab", page as usize)), selected)
-                .icon(if page == Page::LogCenter { IconName::Activity } else { IconName::Clock })
+                .icon(if page == Page::LogCenter {
+                    IconName::Activity
+                } else {
+                    IconName::Clock
+                })
                 .label(label)
                 .on_click(cx.listener(move |ui, _, window, cx| {
-                    if ui.page != page { ui.navigate(page, window, cx); }
+                    if ui.page != page {
+                        ui.navigate(page, window, cx);
+                    }
                 }))
         };
         // 与其他页面的分段切换器保持同一外观：容器描边、内边距和选中项的强调色。
-        let tabs = p.segment_bar()
-            .flex_shrink_0().flex_wrap()
+        let tabs = p
+            .segment_bar()
+            .flex_shrink_0()
+            .flex_wrap()
             .child(tab(Page::LogCenter, "运行动态"))
-            .child(tab(Page::LogArchive, "历史日志")
-                .tooltip("查询、导出或清理本地已保存的日志"));
+            .child(tab(Page::LogArchive, "历史日志").tooltip("查询、导出或清理本地已保存的日志"));
         let view = col().size_full().min_h_0().gap_2();
         if self.page == Page::LogCenter {
             let center = &self.log_center;
@@ -1012,17 +1213,28 @@ impl LotteryApp {
                     "暂无匹配的运行动态。可调整或重置筛选，新的匹配动态会自动显示。"
                 };
                 panel.child(scroll_area(
-                    "live-state", &center.state_scroll,
-                    div().p_4().text_sm().text_color(p.muted).child(text(message)),
+                    "live-state",
+                    &center.state_scroll,
+                    div()
+                        .p_4()
+                        .text_sm()
+                        .text_color(p.muted)
+                        .child(text(message)),
                 ))
             } else {
                 panel.child(self.logs(p, cx))
             };
-            return view.child(row().gap_2().flex_shrink_0().flex_wrap()
-                .child(tabs)
-                .child(text(count).text_xs().text_color(p.muted))
-                .child(div().flex_1())
-                .child(self.log_follow_control(p, cx)))
+            return view
+                .child(
+                    row()
+                        .gap_2()
+                        .flex_shrink_0()
+                        .flex_wrap()
+                        .child(tabs)
+                        .child(text(count).text_xs().text_color(p.muted))
+                        .child(div().flex_1())
+                        .child(self.log_follow_control(p, cx)),
+                )
                 .child(self.log_filters(self.exiting, cx))
                 .when_some(hint, |view, (message, color)| {
                     view.child(text(message).text_xs().text_color(color).flex_shrink_0())
@@ -1040,9 +1252,12 @@ impl LotteryApp {
             Some(Job::Delete) => "正在清理匹配日志…".into(),
             None if !center.available && self.preview => "示例预览".into(),
             None if !center.available => "日志服务不可用".into(),
-            None if center.history.range_error.is_some() => {
-                if center.result.rows.is_empty() { "筛选未生效" } else { "仍显示上次查询结果" }.into()
+            None if center.history.range_error.is_some() => if center.result.rows.is_empty() {
+                "筛选未生效"
+            } else {
+                "仍显示上次查询结果"
             }
+            .into(),
             None if center.error.is_some() => "请检查下方提示后重新查询".into(),
             None if !current => PENDING_FILTER.into(),
             None => format!(
@@ -1053,28 +1268,43 @@ impl LotteryApp {
             ),
         };
         let warning = center.status.clone().or_else(|| {
-            if !center.available { return None; }
+            if !center.available {
+                return None;
+            }
             archive_warning(&self.config, center.history.category).map(str::to_owned)
         });
-        view.child(row().gap_2().flex_shrink_0().flex_wrap()
+        view.child(
+            row()
+                .gap_2()
+                .flex_shrink_0()
+                .flex_wrap()
                 .child(tabs)
-                .child(text(status).text_xs().text_color(p.muted)))
-            .when_some(warning, |view, message| {
+                .child(text(status).text_xs().text_color(p.muted)),
+        )
+        .when_some(warning, |view, message| {
+            view.child(
+                text(message.clone())
+                    .text_xs()
+                    .text_color(p.amber)
+                    .truncate()
+                    .flex_shrink_0()
+                    .tooltip(move |window, cx| Tooltip::new(message.clone()).build(window, cx)),
+            )
+        })
+        .child(self.log_filters(disabled, cx))
+        .when_some(
+            center.history.range_error.as_ref().filter(|_| !disabled),
+            |view, error| {
                 view.child(
-                    text(message.clone())
+                    text(error.clone())
                         .text_xs()
-                        .text_color(p.amber)
-                        .truncate()
-                        .flex_shrink_0()
-                        .tooltip(move |window, cx| Tooltip::new(message.clone()).build(window, cx)),
+                        .text_color(p.danger)
+                        .flex_shrink_0(),
                 )
-            })
-            .child(self.log_filters(disabled, cx))
-            .when_some(center.history.range_error.as_ref().filter(|_| !disabled), |view, error| {
-                view.child(text(error.clone()).text_xs().text_color(p.danger).flex_shrink_0())
-            })
-            .child(self.log_actions(!can_act, cx))
-            .child(self.archived_rows(p, cx))
+            },
+        )
+        .child(self.log_actions(!can_act, cx))
+        .child(self.archived_rows(p, cx))
     }
 }
 
@@ -1090,10 +1320,18 @@ fn archive_warning(cfg: &Config, category: &str) -> Option<&'static str> {
     }
     // 各用途与各阶段的开关独立，和实际记录逻辑共用 enabled 判断。
     use crate::logging::RequestKind;
-    let network = [RequestKind::Poll, RequestKind::Result, RequestKind::Write].into_iter().any(|kind| {
-        [LogEvent::Queue(kind), LogEvent::Start(kind), LogEvent::End(kind), LogEvent::Response(kind)]
-            .into_iter().any(|event| event.enabled(cfg))
-    });
+    let network = [RequestKind::Poll, RequestKind::Result, RequestKind::Write]
+        .into_iter()
+        .any(|kind| {
+            [
+                LogEvent::Queue(kind),
+                LogEvent::Start(kind),
+                LogEvent::End(kind),
+                LogEvent::Response(kind),
+            ]
+            .into_iter()
+            .any(|event| event.enabled(cfg))
+        });
     if category == NETWORK_CATEGORY && !network {
         Some("当前不记录新网络诊断。请在「偏好设置 → 日志」选择「全部」，并开启所需的网络诊断项。")
     } else if network && !cfg.log_network_persist {
@@ -1131,7 +1369,10 @@ mod tests {
     #[test]
     fn cleanup_feedback_keeps_committed_count_in_checkpoint_warning() {
         use super::{deletion_feedback, Deleted, FeedbackKind};
-        let (kind, message) = deletion_feedback(Deleted { count: 3, checkpoint_error: None });
+        let (kind, message) = deletion_feedback(Deleted {
+            count: 3,
+            checkpoint_error: None,
+        });
         assert!(kind == FeedbackKind::Info);
         assert_eq!(message, "已清理 3 条本地日志");
         let (kind, message) = deletion_feedback(Deleted {
@@ -1145,21 +1386,33 @@ mod tests {
     #[test]
     fn archive_warning_respects_category_and_enabled_network_events() {
         let mut cfg = super::Config {
-            log_level: "all".into(), log_persist: true, log_network_persist: false,
-            log_network_poll: true, log_requests: true, log_request_start: true,
-            log_request_end: false, log_queue: false, log_responses: false,
+            log_level: "all".into(),
+            log_persist: true,
+            log_network_persist: false,
+            log_network_poll: true,
+            log_requests: true,
+            log_request_start: true,
+            log_request_end: false,
+            log_queue: false,
+            log_responses: false,
             ..Default::default()
         };
-        assert!(super::archive_warning(&cfg, "").unwrap().contains("未开启保存"));
+        assert!(super::archive_warning(&cfg, "")
+            .unwrap()
+            .contains("未开启保存"));
         assert_eq!(super::archive_warning(&cfg, "中奖"), None);
         cfg.log_request_start = false;
         assert_eq!(super::archive_warning(&cfg, ""), None);
-        assert!(super::archive_warning(&cfg, "网络").unwrap().contains("不记录"));
+        assert!(super::archive_warning(&cfg, "网络")
+            .unwrap()
+            .contains("不记录"));
         cfg.log_responses = true;
         cfg.log_network_persist = true;
         assert_eq!(super::archive_warning(&cfg, "网络"), None);
         cfg.log_persist = false;
-        assert!(super::archive_warning(&cfg, "网络").unwrap().contains("已关闭日志保存"));
+        assert!(super::archive_warning(&cfg, "网络")
+            .unwrap()
+            .contains("已关闭日志保存"));
     }
 
     #[test]
@@ -1175,7 +1428,10 @@ mod tests {
         let scroll = crate::ui_scroll::DIALOG_SCROLL.take().unwrap();
         let bounds = scroll.bounds();
         let limit = window.viewport_size().height * 0.55;
-        eprintln!("long={long} bounds={bounds:?} limit={limit:?} max={:?}", scroll.max_offset());
+        eprintln!(
+            "long={long} bounds={bounds:?} limit={limit:?} max={:?}",
+            scroll.max_offset()
+        );
         assert!(bounds.size.height > px(0.) && bounds.size.height <= limit + px(1.));
         assert_eq!(scroll.offset().y, px(0.));
         if !long {
@@ -1190,15 +1446,31 @@ mod tests {
         assert!(scroll.offset().y < px(0.));
     }
 
-    fn click(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App, position: gpui_kit::Point<Pixels>) {
+    fn click(
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::App,
+        position: gpui_kit::Point<Pixels>,
+    ) {
         use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
         let button = MouseButton::Left;
-        window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
-            position, button, click_count: 1, ..Default::default()
-        }), cx);
-        window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
-            position, button, click_count: 1, ..Default::default()
-        }), cx);
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                position,
+                button,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                position,
+                button,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
         window.refresh();
         window.draw(cx).clear(cx);
     }
@@ -1208,10 +1480,19 @@ mod tests {
     #[ignore = "需 Windows 图形环境；临时日志库，实际查询/点击/异步详情/复制/滚轮/Esc"]
     fn hidden_lottery_network_history_search_and_detail_at_minimum_viewport() {
         use super::{LotteryApp, Page};
-        use crate::{log_archive::tests::Temp, logging::{LogEvent, RequestInfo, RequestKind, RequestLookup, ResponseBody}, model::Config};
-        use crate::ui::view::{LOG_TEST_ACTUAL_VIEWPORT, LOG_TEST_RESPONSE, LOG_TEST_DETAIL, LOG_TEST_ACTIONS};
+        use crate::ui::view::{
+            LOG_TEST_ACTIONS, LOG_TEST_ACTUAL_VIEWPORT, LOG_TEST_DETAIL, LOG_TEST_RESPONSE,
+        };
+        use crate::{
+            log_archive::tests::Temp,
+            logging::{LogEvent, RequestInfo, RequestKind, RequestLookup, ResponseBody},
+            model::Config,
+        };
         use gpui_kit::component::{Theme, ThemeMode, WindowExt as _};
-        use gpui_kit::{point, px, size, AppContext, Focusable, KeyDownEvent, Keystroke, PlatformInput, ScrollDelta, ScrollEvent, WindowBounds, WindowOptions};
+        use gpui_kit::{
+            point, px, size, AppContext, Focusable, KeyDownEvent, Keystroke, PlatformInput,
+            ScrollDelta, ScrollEvent, WindowBounds, WindowOptions,
+        };
         use std::{cell::Cell, rc::Rc, time::Duration};
         struct RestoreHooks;
         impl Drop for RestoreHooks {
@@ -1229,30 +1510,83 @@ mod tests {
         LOG_SEARCH_INPUT.set(None);
         let temp = Temp::new().unwrap();
         let cfg = Config {
-            ui_font_size: 18, log_level: "all".into(), log_requests: true, log_responses: true, log_response_summary: false,
+            ui_font_size: 18,
+            log_level: "all".into(),
+            log_requests: true,
+            log_responses: true,
+            log_response_summary: false,
             log_persist: true,
-            log_network_persist: true, log_response_persist: true, log_restore: false,
-            auto_start_monitor: false, notifications_enabled: false, ..Default::default()
+            log_network_persist: true,
+            log_response_persist: true,
+            log_restore: false,
+            auto_start_monitor: false,
+            notifications_enabled: false,
+            ..Default::default()
         };
         let (shared, _worker, archive) = temp.launch(cfg.clone()).unwrap();
         let request = RequestInfo {
-            id: 292, kind: RequestKind::Write, encoding: "POST · 表单", fields: 8,
+            id: 292,
+            kind: RequestKind::Write,
+            encoding: "POST · 表单",
+            fields: 8,
             endpoint: Some("/xlive/lottery-interface/v1/popularityRedPocket/RedPocketDraw"),
-            lookup: RequestLookup { room_id: Some(41682), lottery_id: Some(29212676) },
+            lookup: RequestLookup {
+                room_id: Some(41682),
+                lottery_id: Some(29212676),
+            },
         };
         let request_template = "POST https://api.live.bilibili.com/xlive/lottery-interface/v1/popularityRedPocket/RedPocketDraw\nCookie: [已隐藏]\n--data-urlencode 'room_id=[已隐藏]'";
         let sample = serde_json::json!({"code":0,"data":{"list":vec!["异步读取的红包回执"; 500],"token":"never-gui"}});
         let body = ResponseBody::sanitized(&sample);
         {
             let mut view = shared.lock().unwrap();
-            view.event_with_request_template(LogEvent::Start(request.kind), Some(request), Some(request_template.into()), |_| "POST 红包参与 · 准备请求");
-            view.event_with_request(LogEvent::End(request.kind), Some(request), |_| "红包参与 · HTTP 200");
-            view.log_response(request, Some(body.clone()), |_| "红包参与 · 业务码 0".into());
+            view.event_with_request_template(
+                LogEvent::Start(request.kind),
+                Some(request),
+                Some(request_template.into()),
+                |_| "POST 红包参与 · 准备请求",
+            );
+            view.event_with_request(LogEvent::End(request.kind), Some(request), |_| {
+                "红包参与 · HTTP 200"
+            });
+            view.log_response(request, Some(body.clone()), |_| {
+                "红包参与 · 业务码 0".into()
+            });
         }
-        assert_eq!(archive.query(Filter { keyword: "29212676".into(), ..Default::default() }, 0, 50).unwrap().total, 3);
-        let archived = archive.query(Filter { keyword: "29212676".into(), ..Default::default() }, 0, 50).unwrap();
-        let status_seq = archived.rows.iter().find(|row| row.line.contains("HTTP 200")).unwrap().seq;
-        assert_eq!(archive.request_template(status_seq).unwrap().as_deref(), Some(request_template));
+        assert_eq!(
+            archive
+                .query(
+                    Filter {
+                        keyword: "29212676".into(),
+                        ..Default::default()
+                    },
+                    0,
+                    50
+                )
+                .unwrap()
+                .total,
+            3
+        );
+        let archived = archive
+            .query(
+                Filter {
+                    keyword: "29212676".into(),
+                    ..Default::default()
+                },
+                0,
+                50,
+            )
+            .unwrap();
+        let status_seq = archived
+            .rows
+            .iter()
+            .find(|row| row.line.contains("HTTP 200"))
+            .unwrap()
+            .seq;
+        assert_eq!(
+            archive.request_template(status_seq).unwrap().as_deref(),
+            Some(request_template)
+        );
         let completed = Rc::new(Cell::new(0));
         let checked = completed.clone();
         let finished = Rc::new(Cell::new(false));
@@ -1260,147 +1594,329 @@ mod tests {
         let outcome = Rc::new(RefCell::new(None::<String>));
         let report = outcome.clone();
         LOG_TEST_ACTUAL_VIEWPORT.set(true);
-        gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
-            gpui_kit::init(cx);
-            let previous_clipboard = cx.read_from_clipboard();
-            cx.spawn(async move |cx| {
-                let mut opened = None;
-                let result: anyhow::Result<()> = async {
-                    let options = WindowOptions {
-                        show: false, focus: false,
-                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(960.), px(640.))))),
-                        ..Default::default()
-                    };
-                    let (handle, app) = cx.update(|cx| gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| {
-                        let mut ui = LotteryApp::new(cfg, shared, None, true, None, window, cx);
-                        ui.native = None;
-                        ui.preview = false;
-                        ui
-                    }))).await?;
-                    opened = Some(handle);
-                    handle.update(cx, |_, window, _| window.resize(size(px(960.), px(640.))))?;
-                    cx.background_executor().timer(Duration::from_millis(80)).await;
-                    for theme in [ThemeMode::Light, ThemeMode::Dark] {
-                        handle.update(cx, |_, window, cx| {
-                            window.bounds_changed(cx);
-                            anyhow::ensure!(window.viewport_size().width >= px(950.) && window.viewport_size().width <= px(970.)
-                                && window.viewport_size().height >= px(630.) && window.viewport_size().height <= px(650.),
-                                "必须使用实际960x640视口：{:?}", window.viewport_size());
-                            Theme::change(theme, Some(window), cx);
-                            app.update(cx, |ui, cx| {
-                                ui.config.theme_mode = if theme == ThemeMode::Light { "light" } else { "dark" }.into();
-                                super::apply_theme(&ui.config, cx);
-                                ui.ui_preferences.sidebar_collapsed = theme == ThemeMode::Dark;
-                                ui.navigate(Page::LogArchive, window, cx);
-                            });
-                            Ok::<_, anyhow::Error>(())
-                        })??;
-                        for _ in 0..150 {
-                            if !cx.update(|cx| app.read(cx).log_center.busy()) { break; }
-                            cx.background_executor().timer(Duration::from_millis(20)).await;
-                        }
-                        handle.update(cx, |_, window, cx| {
-                            anyhow::ensure!(!app.read(cx).log_center.busy(), "首次历史查询未完成");
-                            for _ in 0..2 { window.refresh(); window.draw(cx).clear(cx); }
-                            let input = LOG_SEARCH_INPUT.take().ok_or_else(|| anyhow::anyhow!("搜索框未在视口实际绘制"))?;
-                            anyhow::ensure!(input.left() >= px(0.) && input.top() >= px(0.)
-                                && input.right() <= window.viewport_size().width && input.bottom() <= window.viewport_size().height,
-                                "搜索框不在真实视口内：{input:?}");
-                            click(window, cx, input.center());
-                            anyhow::ensure!(app.read(cx).log_center.history.keyword.read(cx).focus_handle(cx).is_focused(window), "实际点击未聚焦历史搜索框");
-                            app.update(cx, |ui, cx| {
-                                ui.log_center.history.keyword.update(cx, |input, cx| input.set_value("29212676", window, cx));
-                                ui.log_center.history.category = "网络";
-                            });
-                            anyhow::ensure!(app.read(cx).log_center.history.keyword.read(cx).value() == "29212676", "InputState未接受模拟用户输入");
-                            for _ in 0..2 { window.refresh(); window.draw(cx).clear(cx); }
-                            window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
-                                keystroke: Keystroke::parse("enter").unwrap(), is_held: false, prefer_character_input: false,
-                            }), cx);
-                            Ok::<_, anyhow::Error>(())
-                        })??;
-                        for _ in 0..150 {
-                            if !cx.update(|cx| app.read(cx).log_center.busy()) { break; }
-                            cx.background_executor().timer(Duration::from_millis(20)).await;
-                        }
-                        handle.update(cx, |_, window, cx| {
-                            for _ in 0..2 { window.refresh(); window.draw(cx).clear(cx); }
-                            let center = &app.read(cx).log_center;
-                            anyhow::ensure!(!center.busy() && center.error.is_none(), "查询失败或未完成");
-                            anyhow::ensure!(center.applied.as_ref().is_some_and(|(draft, _)| draft.keyword == "29212676"), "回车未提交抽奖号");
-                            anyhow::ensure!(center.result.total == 3 && center.result.rows.iter().all(|row| row.category == "网络"
-                                && row.line.contains("29212676") && row.response.is_none()), "必须由真实查询命中三条网络摘要");
-                            let viewport = center.scroll.state.viewport_bounds();
-                            anyhow::ensure!(viewport.size.height > px(45.) && viewport.size.width > px(200.)
-                                && viewport.right() <= window.viewport_size().width && viewport.bottom() <= window.viewport_size().height,
-                                "列表不在真实视口内：{viewport:?}");
-                            // 打开 HTTP 状态行，由异步查询关联到另一条响应行的正文。
-                            anyhow::ensure!(center.result.rows[1].line.contains("HTTP 200"), "第二行应为请求状态摘要");
-                            let row = center.scroll.state.bounds_for_item(1).ok_or_else(|| anyhow::anyhow!("没有实际排版的网络行"))?;
-                            anyhow::ensure!(viewport.contains(&row.center()), "网络行不可见");
-                            LOG_TEST_RESPONSE.set(None);
-                            LOG_TEST_ACTIONS.set(Vec::new());
-                            click(window, cx, row.center());
-                            anyhow::ensure!(window.has_active_dialog(cx), "实际点击网络行没有打开详情");
-                            Ok::<_, anyhow::Error>(())
-                        })??;
-                        // 只观察 renderer 从真实异步 archive.response(seq) 得到的正文，不注入期望值。
-                        for _ in 0..150 {
-                            let ready = handle.update(cx, |_, window, cx| {
-                                window.refresh(); window.draw(cx).clear(cx);
-                                LOG_TEST_RESPONSE.with_borrow(|body| body.is_some())
-                            })?;
-                            if ready { break; }
-                            cx.background_executor().timer(Duration::from_millis(20)).await;
-                        }
-                        handle.update(cx, |_, window, cx| {
-                            for _ in 0..2 { window.refresh(); window.draw(cx).clear(cx); }
-                            anyhow::ensure!(LOG_TEST_RESPONSE.with_borrow(|actual| actual.as_deref() == Some(body.json())), "详情未异步读到同次请求的脱敏正文");
-                            let detail = LOG_TEST_DETAIL.with_borrow(Clone::clone);
-                            anyhow::ensure!(detail.contains("29212676") && detail.contains("41682") && detail.contains("参数 8 项")
-                                && detail.contains("RedPocketDraw"), "历史详情缺少请求元信息");
-                            let buttons = LOG_TEST_ACTIONS.take();
-                            anyhow::ensure!(buttons.len() == 4, "应有复制详情、脱敏请求和响应按钮：{buttons:?}");
-                            for button in &buttons[1..] {
-                                anyhow::ensure!(button.size.width > px(0.) && button.left() >= px(0.) && button.top() >= px(0.)
-                                    && button.right() <= window.viewport_size().width && button.bottom() <= window.viewport_size().height,
-                                    "复制按钮越界：{button:?}");
+        gpui_kit::application()
+            .with_assets(gpui_kit::assets::AllAssets)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                let previous_clipboard = cx.read_from_clipboard();
+                cx.spawn(async move |cx| {
+                    let mut opened = None;
+                    let result: anyhow::Result<()> = async {
+                        let options = WindowOptions {
+                            show: false,
+                            focus: false,
+                            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                point(px(0.), px(0.)),
+                                size(px(960.), px(640.)),
+                            ))),
+                            ..Default::default()
+                        };
+                        let (handle, app) = cx
+                            .update(|cx| {
+                                gpui_kit::open_window(options, cx, move |window, cx| {
+                                    cx.new(|cx| {
+                                        let mut ui = LotteryApp::new(
+                                            cfg, shared, None, true, None, window, cx,
+                                        );
+                                        ui.native = None;
+                                        ui.preview = false;
+                                        ui
+                                    })
+                                })
+                            })
+                            .await?;
+                        opened = Some(handle);
+                        handle
+                            .update(cx, |_, window, _| window.resize(size(px(960.), px(640.))))?;
+                        cx.background_executor()
+                            .timer(Duration::from_millis(80))
+                            .await;
+                        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+                            handle.update(cx, |_, window, cx| {
+                                window.bounds_changed(cx);
+                                anyhow::ensure!(
+                                    window.viewport_size().width >= px(950.)
+                                        && window.viewport_size().width <= px(970.)
+                                        && window.viewport_size().height >= px(630.)
+                                        && window.viewport_size().height <= px(650.),
+                                    "必须使用实际960x640视口：{:?}",
+                                    window.viewport_size()
+                                );
+                                Theme::change(theme, Some(window), cx);
+                                app.update(cx, |ui, cx| {
+                                    ui.config.theme_mode = if theme == ThemeMode::Light {
+                                        "light"
+                                    } else {
+                                        "dark"
+                                    }
+                                    .into();
+                                    super::apply_theme(&ui.config, cx);
+                                    ui.ui_preferences.sidebar_collapsed = theme == ThemeMode::Dark;
+                                    ui.navigate(Page::LogArchive, window, cx);
+                                });
+                                Ok::<_, anyhow::Error>(())
+                            })??;
+                            for _ in 0..150 {
+                                if !cx.update(|cx| app.read(cx).log_center.busy()) {
+                                    break;
+                                }
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(20))
+                                    .await;
                             }
-                            click(window, cx, buttons[1].center());
-                            anyhow::ensure!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref() == Some(detail.as_str()), "实际复制详情失败");
-                            click(window, cx, buttons[2].center());
-                            anyhow::ensure!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref() == Some(request_template), "实际复制历史脱敏请求模板失败");
-                            click(window, cx, buttons[3].center());
-                            anyhow::ensure!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref() == Some(body.json()), "实际复制响应失败");
-                            let scroll = crate::ui_scroll::DIALOG_SCROLL.take().ok_or_else(|| anyhow::anyhow!("未取得实际详情滚动区"))?;
-                            let bounds = scroll.bounds();
-                            anyhow::ensure!(bounds.top() >= px(0.) && bounds.bottom() <= window.viewport_size().height
-                                && bounds.size.height <= window.viewport_size().height * 0.55 + px(1.) && scroll.max_offset().y > px(0.), "详情未约束高度或不可滚动");
-                            window.dispatch_event(PlatformInput::Scroll(ScrollEvent {
-                                position: bounds.center(), delta: ScrollDelta::Pixels(point(px(0.), px(-120.))), ..Default::default()
-                            }), cx);
-                            for _ in 0..2 { window.refresh(); window.draw(cx).clear(cx); }
-                            anyhow::ensure!(scroll.offset().y < px(0.), "实际滚轮未移动正文");
-                            window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
-                                keystroke: Keystroke::parse("escape").unwrap(), is_held: false, prefer_character_input: false,
-                            }), cx);
-                            window.refresh(); window.draw(cx).clear(cx);
-                            anyhow::ensure!(!window.has_active_dialog(cx), "Esc没有关闭历史详情");
-                            Ok::<_, anyhow::Error>(())
-                        })??;
-                        checked.set(checked.get() + 1);
+                            handle.update(cx, |_, window, cx| {
+                                anyhow::ensure!(
+                                    !app.read(cx).log_center.busy(),
+                                    "首次历史查询未完成"
+                                );
+                                for _ in 0..2 {
+                                    window.refresh();
+                                    window.draw(cx).clear(cx);
+                                }
+                                let input = LOG_SEARCH_INPUT
+                                    .take()
+                                    .ok_or_else(|| anyhow::anyhow!("搜索框未在视口实际绘制"))?;
+                                anyhow::ensure!(
+                                    input.left() >= px(0.)
+                                        && input.top() >= px(0.)
+                                        && input.right() <= window.viewport_size().width
+                                        && input.bottom() <= window.viewport_size().height,
+                                    "搜索框不在真实视口内：{input:?}"
+                                );
+                                click(window, cx, input.center());
+                                anyhow::ensure!(
+                                    app.read(cx)
+                                        .log_center
+                                        .history
+                                        .keyword
+                                        .read(cx)
+                                        .focus_handle(cx)
+                                        .is_focused(window),
+                                    "实际点击未聚焦历史搜索框"
+                                );
+                                app.update(cx, |ui, cx| {
+                                    ui.log_center.history.keyword.update(cx, |input, cx| {
+                                        input.set_value("29212676", window, cx)
+                                    });
+                                    ui.log_center.history.category = "网络";
+                                });
+                                anyhow::ensure!(
+                                    app.read(cx).log_center.history.keyword.read(cx).value()
+                                        == "29212676",
+                                    "InputState未接受模拟用户输入"
+                                );
+                                for _ in 0..2 {
+                                    window.refresh();
+                                    window.draw(cx).clear(cx);
+                                }
+                                window.dispatch_event(
+                                    PlatformInput::KeyDown(KeyDownEvent {
+                                        keystroke: Keystroke::parse("enter").unwrap(),
+                                        is_held: false,
+                                        prefer_character_input: false,
+                                    }),
+                                    cx,
+                                );
+                                Ok::<_, anyhow::Error>(())
+                            })??;
+                            for _ in 0..150 {
+                                if !cx.update(|cx| app.read(cx).log_center.busy()) {
+                                    break;
+                                }
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(20))
+                                    .await;
+                            }
+                            handle.update(cx, |_, window, cx| {
+                                for _ in 0..2 {
+                                    window.refresh();
+                                    window.draw(cx).clear(cx);
+                                }
+                                let center = &app.read(cx).log_center;
+                                anyhow::ensure!(
+                                    !center.busy() && center.error.is_none(),
+                                    "查询失败或未完成"
+                                );
+                                anyhow::ensure!(
+                                    center
+                                        .applied
+                                        .as_ref()
+                                        .is_some_and(|(draft, _)| draft.keyword == "29212676"),
+                                    "回车未提交抽奖号"
+                                );
+                                anyhow::ensure!(
+                                    center.result.total == 3
+                                        && center
+                                            .result
+                                            .rows
+                                            .iter()
+                                            .all(|row| row.category == "网络"
+                                                && row.line.contains("29212676")
+                                                && row.response.is_none()),
+                                    "必须由真实查询命中三条网络摘要"
+                                );
+                                let viewport = center.scroll.state.viewport_bounds();
+                                anyhow::ensure!(
+                                    viewport.size.height > px(45.)
+                                        && viewport.size.width > px(200.)
+                                        && viewport.right() <= window.viewport_size().width
+                                        && viewport.bottom() <= window.viewport_size().height,
+                                    "列表不在真实视口内：{viewport:?}"
+                                );
+                                // 打开 HTTP 状态行，由异步查询关联到另一条响应行的正文。
+                                anyhow::ensure!(
+                                    center.result.rows[1].line.contains("HTTP 200"),
+                                    "第二行应为请求状态摘要"
+                                );
+                                let row = center
+                                    .scroll
+                                    .state
+                                    .bounds_for_item(1)
+                                    .ok_or_else(|| anyhow::anyhow!("没有实际排版的网络行"))?;
+                                anyhow::ensure!(viewport.contains(&row.center()), "网络行不可见");
+                                LOG_TEST_RESPONSE.set(None);
+                                LOG_TEST_ACTIONS.set(Vec::new());
+                                click(window, cx, row.center());
+                                anyhow::ensure!(
+                                    window.has_active_dialog(cx),
+                                    "实际点击网络行没有打开详情"
+                                );
+                                Ok::<_, anyhow::Error>(())
+                            })??;
+                            // 只观察 renderer 从真实异步 archive.response(seq) 得到的正文，不注入期望值。
+                            for _ in 0..150 {
+                                let ready = handle.update(cx, |_, window, cx| {
+                                    window.refresh();
+                                    window.draw(cx).clear(cx);
+                                    LOG_TEST_RESPONSE.with_borrow(|body| body.is_some())
+                                })?;
+                                if ready {
+                                    break;
+                                }
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(20))
+                                    .await;
+                            }
+                            handle.update(cx, |_, window, cx| {
+                                for _ in 0..2 {
+                                    window.refresh();
+                                    window.draw(cx).clear(cx);
+                                }
+                                anyhow::ensure!(
+                                    LOG_TEST_RESPONSE.with_borrow(
+                                        |actual| actual.as_deref() == Some(body.json())
+                                    ),
+                                    "详情未异步读到同次请求的脱敏正文"
+                                );
+                                let detail = LOG_TEST_DETAIL.with_borrow(Clone::clone);
+                                anyhow::ensure!(
+                                    detail.contains("29212676")
+                                        && detail.contains("41682")
+                                        && detail.contains("参数 8 项")
+                                        && detail.contains("RedPocketDraw"),
+                                    "历史详情缺少请求元信息"
+                                );
+                                let buttons = LOG_TEST_ACTIONS.take();
+                                anyhow::ensure!(
+                                    buttons.len() == 4,
+                                    "应有复制详情、脱敏请求和响应按钮：{buttons:?}"
+                                );
+                                for button in &buttons[1..] {
+                                    anyhow::ensure!(
+                                        button.size.width > px(0.)
+                                            && button.left() >= px(0.)
+                                            && button.top() >= px(0.)
+                                            && button.right() <= window.viewport_size().width
+                                            && button.bottom() <= window.viewport_size().height,
+                                        "复制按钮越界：{button:?}"
+                                    );
+                                }
+                                click(window, cx, buttons[1].center());
+                                anyhow::ensure!(
+                                    cx.read_from_clipboard()
+                                        .and_then(|item| item.text())
+                                        .as_deref()
+                                        == Some(detail.as_str()),
+                                    "实际复制详情失败"
+                                );
+                                click(window, cx, buttons[2].center());
+                                anyhow::ensure!(
+                                    cx.read_from_clipboard()
+                                        .and_then(|item| item.text())
+                                        .as_deref()
+                                        == Some(request_template),
+                                    "实际复制历史脱敏请求模板失败"
+                                );
+                                click(window, cx, buttons[3].center());
+                                anyhow::ensure!(
+                                    cx.read_from_clipboard()
+                                        .and_then(|item| item.text())
+                                        .as_deref()
+                                        == Some(body.json()),
+                                    "实际复制响应失败"
+                                );
+                                let scroll = crate::ui_scroll::DIALOG_SCROLL
+                                    .take()
+                                    .ok_or_else(|| anyhow::anyhow!("未取得实际详情滚动区"))?;
+                                let bounds = scroll.bounds();
+                                anyhow::ensure!(
+                                    bounds.top() >= px(0.)
+                                        && bounds.bottom() <= window.viewport_size().height
+                                        && bounds.size.height
+                                            <= window.viewport_size().height * 0.55 + px(1.)
+                                        && scroll.max_offset().y > px(0.),
+                                    "详情未约束高度或不可滚动"
+                                );
+                                window.dispatch_event(
+                                    PlatformInput::Scroll(ScrollEvent {
+                                        position: bounds.center(),
+                                        delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
+                                        ..Default::default()
+                                    }),
+                                    cx,
+                                );
+                                for _ in 0..2 {
+                                    window.refresh();
+                                    window.draw(cx).clear(cx);
+                                }
+                                anyhow::ensure!(scroll.offset().y < px(0.), "实际滚轮未移动正文");
+                                window.dispatch_event(
+                                    PlatformInput::KeyDown(KeyDownEvent {
+                                        keystroke: Keystroke::parse("escape").unwrap(),
+                                        is_held: false,
+                                        prefer_character_input: false,
+                                    }),
+                                    cx,
+                                );
+                                window.refresh();
+                                window.draw(cx).clear(cx);
+                                anyhow::ensure!(
+                                    !window.has_active_dialog(cx),
+                                    "Esc没有关闭历史详情"
+                                );
+                                Ok::<_, anyhow::Error>(())
+                            })??;
+                            checked.set(checked.get() + 1);
+                        }
+                        Ok(())
                     }
-                    Ok(())
-                }.await;
-                if let Err(error) = result { *report.borrow_mut() = Some(format!("{error:#}")); }
-                if let Some(handle) = opened { let _ = handle.update(cx, |_, window, _| window.remove_window()); }
-                cx.update(|cx| {
-                    if let Some(item) = previous_clipboard { cx.write_to_clipboard(item); }
-                    task_finished.set(true);
-                    cx.quit();
-                });
-            }).detach();
-        });
+                    .await;
+                    if let Err(error) = result {
+                        *report.borrow_mut() = Some(format!("{error:#}"));
+                    }
+                    if let Some(handle) = opened {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                    cx.update(|cx| {
+                        if let Some(item) = previous_clipboard {
+                            cx.write_to_clipboard(item);
+                        }
+                        task_finished.set(true);
+                        cx.quit();
+                    });
+                })
+                .detach();
+            });
         assert!(finished.get(), "隐藏窗口异步测试未执行至完成哨兵");
         assert!(outcome.borrow().is_none(), "{:?}", outcome.borrow());
         assert_eq!(completed.get(), 2, "浅深主题必须全部走完");
@@ -1411,9 +1927,9 @@ mod tests {
     #[ignore = "需 Windows 图形环境，单独运行隐藏窗口"]
     fn hidden_log_pages_render_at_minimum_window_size() {
         use super::{preview, LotteryApp, Page, Theme, ThemeMode};
+        use crate::logging::{LogEvent, RequestInfo, RequestKind, ResponseBody};
         use gpui_kit::component::WindowExt as _;
         use gpui_kit::{point, px, size, AppContext, WindowBounds, WindowOptions};
-        use crate::logging::{LogEvent, RequestKind, RequestInfo, ResponseBody};
         use std::{cell::Cell, rc::Rc};
         let draws = Rc::new(Cell::new(0));
         let checked = draws.clone();
@@ -1728,20 +2244,25 @@ mod tests {
 
     #[test]
     fn live_delta_matches_rebuild_after_tail_change_prefix_trim_and_reset() {
-        let mut v=crate::model::View::default();
-        for line in ["命中一","其他","命中三","命中四","新行"] {v.log(line);}
-        let rows=v.logs.iter().cloned().collect::<Vec<_>>();
-        let f=Filter{keyword:"命中".into(),..Default::default()};
-        let mut out=Vec::new();
-        super::sync_matches(&mut out,&rows[..3],&f,None);
-        assert_eq!(out,[rows[0].clone(),rows[2].clone()]);
-        let mut next=rows[1..].to_vec();
-        next[1]=rows[1].clone();
-        next[1].id=rows[2].id;
-        super::sync_matches(&mut out,&next,&f,Some(rows[2].id));
-        assert_eq!(out,[rows[3].clone()]);
-        super::sync_matches(&mut out,&rows,&Filter::default(),None);
-        assert_eq!(out,rows);
+        let mut v = crate::model::View::default();
+        for line in ["命中一", "其他", "命中三", "命中四", "新行"] {
+            v.log(line);
+        }
+        let rows = v.logs.iter().cloned().collect::<Vec<_>>();
+        let f = Filter {
+            keyword: "命中".into(),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        super::sync_matches(&mut out, &rows[..3], &f, None);
+        assert_eq!(out, [rows[0].clone(), rows[2].clone()]);
+        let mut next = rows[1..].to_vec();
+        next[1] = rows[1].clone();
+        next[1].id = rows[2].id;
+        super::sync_matches(&mut out, &next, &f, Some(rows[2].id));
+        assert_eq!(out, [rows[3].clone()]);
+        super::sync_matches(&mut out, &rows, &Filter::default(), None);
+        assert_eq!(out, rows);
     }
 
     #[test]
@@ -1750,12 +2271,18 @@ mod tests {
         let mut view = View::default();
         view.restore_logs(vec![Row {
             line: "[2026-01-01 09:00:00] 主播 ABC%_".into(),
-            category: "参与".into(), timestamp: 123, ..Row::default()
+            category: "参与".into(),
+            timestamp: 123,
+            ..Row::default()
         }]);
         view.room_event(LogEvent::Follow, 987654321, "主播 ABC%_");
         let mut filter = Filter {
-            previous: true, keyword: "abc%_".into(), category: "参与".into(),
-            from: Some(123), to: Some(123), ..Filter::default()
+            previous: true,
+            keyword: "abc%_".into(),
+            category: "参与".into(),
+            from: Some(123),
+            to: Some(123),
+            ..Filter::default()
         };
         let old = &view.logs[0];
         let current = &view.logs[1];
@@ -1779,12 +2306,22 @@ mod tests {
     #[test]
     fn date_shortcuts_use_inclusive_calendar_days() {
         let today = jiff::civil::date(2024, 3, 1);
-        let expected = [("2024-03-01", "2024-03-01"), ("2024-02-29", "2024-02-29"),
-            ("2024-02-24", "2024-03-01"), ("2024-02-01", "2024-03-01")];
+        let expected = [
+            ("2024-03-01", "2024-03-01"),
+            ("2024-02-29", "2024-02-29"),
+            ("2024-02-24", "2024-03-01"),
+            ("2024-02-01", "2024-03-01"),
+        ];
         for ((_, start, end), (a, b)) in super::PERIODS.into_iter().zip(expected) {
             let (from, to) = super::period(today, start, end);
-            assert_eq!(from.format(super::DATE_FORMAT).unwrap().as_ref(), format!("{a} 00:00:00"));
-            assert_eq!(to.format(super::DATE_FORMAT).unwrap().as_ref(), format!("{b} 23:59:59"));
+            assert_eq!(
+                from.format(super::DATE_FORMAT).unwrap().as_ref(),
+                format!("{a} 00:00:00")
+            );
+            assert_eq!(
+                to.format(super::DATE_FORMAT).unwrap().as_ref(),
+                format!("{b} 23:59:59")
+            );
         }
         let (from, to) = super::period(today, -1, -1);
         assert!(!from.is_some() && !to.is_some());

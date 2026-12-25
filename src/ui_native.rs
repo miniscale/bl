@@ -51,7 +51,11 @@ unsafe extern "system" fn show_gpui_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return 1;
     }
     let request = &mut *(lparam as *mut ShowRequest);
-    let command = if request.maximized { SW_SHOWMAXIMIZED } else { SW_SHOW };
+    let command = if request.maximized {
+        SW_SHOWMAXIMIZED
+    } else {
+        SW_SHOW
+    };
     ShowWindow(hwnd, command);
     request.shown = IsWindowVisible(hwnd) != 0;
     // 返回零停止枚举；未匹配的窗口返回一继续查找。
@@ -62,7 +66,10 @@ unsafe extern "system" fn show_gpui_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
 /// `activate_window` 只应用隐藏窗口的位置及显示状态信息，不会让普通隐藏窗口可见；
 /// 这里不依赖托盘恢复事件（它能工作的前提是已有原生句柄）。
 pub fn show_startup_window(maximized: bool) -> bool {
-    let mut request = ShowRequest { maximized, shown: false };
+    let mut request = ShowRequest {
+        maximized,
+        shown: false,
+    };
     unsafe {
         EnumThreadWindows(
             GetCurrentThreadId(),

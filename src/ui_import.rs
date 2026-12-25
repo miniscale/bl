@@ -3,12 +3,19 @@ use super::{col, div, px, row, text};
 use crate::{
     model::Config,
     settings::{self, SettingKind},
-    ui::{feature_host::ImportHost},
+    ui::feature_host::ImportHost,
     ui_layout::Palette,
     ui_scroll::dialog_scroll_area,
 };
 use anyhow::{ensure, Result};
-use gpui_kit::{component::{button::{Button, ButtonVariants}, Disableable as _, WindowExt as _}, prelude::*, *};
+use gpui_kit::{
+    component::{
+        button::{Button, ButtonVariants},
+        Disableable as _, WindowExt as _,
+    },
+    prelude::*,
+    *,
+};
 use std::rc::Rc;
 
 // 合并只扩充监控房间；替换则采用解析并校验过的文件配置，包括其提醒和设置值。
@@ -24,6 +31,12 @@ pub(in crate::ui) struct Import {
     pub(in crate::ui) before: Config,
     pub(in crate::ui) file: Config,
     pub(in crate::ui) warning: Option<&'static str>,
+    pub(in crate::ui) draft: Option<JsonDraft>,
+}
+
+pub(in crate::ui) struct JsonDraft {
+    pub(in crate::ui) text: String,
+    pub(in crate::ui) exit_after: bool,
 }
 
 // 此处仅检查可能对账号发起参与、关注或取关的四项授权，不把自动启动等运行选项混入。
@@ -32,6 +45,24 @@ fn automatic(c: &Config) -> bool {
 }
 
 impl Import {
+    pub(in crate::ui) fn checked_json(
+        &self,
+        current: &Config,
+        text: &str,
+        monitoring: bool,
+    ) -> Result<Config> {
+        ensure!(
+            self.draft.as_ref().is_some_and(|d| d.text == text),
+            "JSON 草稿已变化，请重新预览"
+        );
+        ensure!(current == &self.before, "生效配置已变化，请重新预览");
+        let (next, warning) = crate::store::import_settings(text, monitoring)?;
+        ensure!(
+            next == self.file && warning == self.warning,
+            "解析结果已变化，请重新预览"
+        );
+        Ok(next)
+    }
     // 真正提交前要求完整配置仍与预览基线相等，防止覆盖预览之后保存的设置或开播提醒。
     // 合并不会复制文件授权，但本机已有的自动操作会覆盖新增房间，因此同样检查当前房间限制。
     pub(in crate::ui) fn candidate(&self, current: &Config, action: Action) -> Result<Config> {
@@ -132,24 +163,25 @@ fn settings_diff(before: &Config, after: &Config) -> (Vec<String>, Vec<String>) 
         if old == new {
             continue;
         }
-        let line =
-            if def.key == "room_open_program" {
-                format!(
-                    "{}  {} → {}",
-                    def.label,
-                    player_path_preview(&old),
-                    player_path_preview(&new)
-                )
-            } else if matches!(def.kind, SettingKind::Text { .. }) && old.chars().count() == new.chars().count() {
-                format!("{}  内容变更（{} 字）", def.label, new.chars().count())
-            } else {
-                format!(
-                    "{}  {} → {}",
-                    def.label,
-                    display_value(def.kind, &old),
-                    display_value(def.kind, &new)
-                )
-            };
+        let line = if def.key == "room_open_program" {
+            format!(
+                "{}  {} → {}",
+                def.label,
+                player_path_preview(&old),
+                player_path_preview(&new)
+            )
+        } else if matches!(def.kind, SettingKind::Text { .. })
+            && old.chars().count() == new.chars().count()
+        {
+            format!("{}  内容变更（{} 字）", def.label, new.chars().count())
+        } else {
+            format!(
+                "{}  {} → {}",
+                def.label,
+                display_value(def.kind, &old),
+                display_value(def.kind, &new)
+            )
+        };
         match def.key {
             "auto_anchor"
             | "auto_red"
@@ -168,36 +200,45 @@ fn settings_diff(before: &Config, after: &Config) -> (Vec<String>, Vec<String>) 
 }
 
 pub(in crate::ui) fn preview(
-        before: Config,
-        next: Config,
-        warning: Option<&'static str>,
-        host: ImportHost,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let plan = Rc::new(Import {
-            before,
-            file: next,
-            warning,
-        });
-        let (before, file) = (&plan.before, &plan.file);
-        let rooms = list_change("监控房间", &before.rooms, &file.rooms);
-        let notices = list_change("开播提醒", &before.live_notice_rooms, &file.live_notice_rooms);
-        let (sensitive, other) = settings_diff(before, file);
-        let count = sensitive.len() + other.len();
-        let (sensitive, other) = (sensitive.join("\n"), other.join("\n"));
-        let identical = before == file;
-        let merge = plan.candidate(before, Action::MergeRooms);
-        let merge_hint = match &merge {
-            Ok(merged) => format!(
-                "只合并房间会新增 {} 个房间，保留现有房间、开播提醒和全部设置。",
-                merged.rooms.len() - before.rooms.len()
-            ),
-            Err(e) => format!("无法合并房间。{e}"),
-        };
-        let can_merge = merge.is_ok();
-        let scroll = ScrollHandle::new();
-        window.open_dialog(cx, move |dialog, window, cx| {
+    before: Config,
+    next: Config,
+    warning: Option<&'static str>,
+    draft: Option<JsonDraft>,
+    host: ImportHost,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let json_preview = draft.is_some();
+    let exit_after = draft.as_ref().is_some_and(|d| d.exit_after);
+    let plan = Rc::new(Import {
+        before,
+        file: next,
+        warning,
+        draft,
+    });
+    let (before, file) = (&plan.before, &plan.file);
+    let rooms = list_change("监控房间", &before.rooms, &file.rooms);
+    let notices = list_change(
+        "开播提醒",
+        &before.live_notice_rooms,
+        &file.live_notice_rooms,
+    );
+    let (sensitive, other) = settings_diff(before, file);
+    let count = sensitive.len() + other.len();
+    let (sensitive, other) = (sensitive.join("\n"), other.join("\n"));
+    let identical = before == file;
+    let merge = (!json_preview).then(|| plan.candidate(before, Action::MergeRooms));
+    let merge_hint = match &merge {
+        Some(Ok(merged)) => format!(
+            "只合并房间会新增 {} 个房间，保留现有房间、开播提醒和全部设置。",
+            merged.rooms.len() - before.rooms.len()
+        ),
+        Some(Err(e)) => format!("无法合并房间。{e}"),
+        None => String::new(),
+    };
+    let can_merge = matches!(merge, Some(Ok(_)));
+    let scroll = ScrollHandle::new();
+    window.open_dialog(cx, move |dialog, window, cx| {
             let p = Palette::new(cx);
             let button = |id: &'static str, label: &'static str, action: Action| {
                 let host = host.clone();
@@ -207,32 +248,35 @@ pub(in crate::ui) fn preview(
                 })
             };
             let body = col().w_full().pr_3().gap_2().text_sm().text_color(p.ink)
-                .child(text(if identical { "与当前生效配置相同，无需导入。" } else { "替换配置将应用以下变更，文件缺少的设置会使用默认值。" }).font_weight(FontWeight::MEDIUM))
+                .child(text(if identical && json_preview { "配置值相同。确认将按已保存格式整理草稿，不写入配置。" }
+                    else if identical { "与当前生效配置相同，无需导入。" }
+                    else if json_preview { "确认后替换配置，监控中也会立即生效。缺少的设置按默认值处理，取消保留草稿。" }
+                    else { "替换配置将应用以下变更，文件缺少的设置会使用默认值。" }).font_weight(FontWeight::MEDIUM))
                 .when(warning.is_some(), |d| d.child(text("桌面端无法限定浏览器当前房间。替换后将关闭自动参与和自动关注。请核对房间范围。").text_color(p.amber)))
                 .when(!sensitive.is_empty(), |d| d.child(div().flex_shrink_0().rounded_lg().bg(p.wash(p.amber)).p_3()
                     .child(text("请核对敏感开关").text_color(p.amber).font_weight(FontWeight::SEMIBOLD))
                     .child(text(sensitive.clone()))))
-                .when(!identical && automatic(&plan.file), |d| d.child(text("替换后仍有自动操作开启。恢复监控前请核对参与和关注设置。").text_color(p.amber)))
+                .when(!identical && automatic(&plan.file), |d| d.child(text("替换后有自动操作开启，请在确认前核对参与和关注设置。").text_color(p.amber)))
                 .child(text(rooms.clone()))
                 .child(text(notices.clone()))
-                .child(text(merge_hint.clone()).text_color(if can_merge { p.accent } else { p.muted }))
+                .when(!json_preview, |d| d.child(text(merge_hint.clone()).text_color(if can_merge { p.accent } else { p.muted })))
                 .when(can_merge && automatic(&plan.before), |d| d.child(text("合并后，本机已开启的自动操作也将适用于新增房间。").text_color(p.amber)))
                 .child(text(format!("设置变更 {count} 项（含敏感开关）")).font_weight(FontWeight::MEDIUM))
                 .when(!other.is_empty(), |d| d.child(text(other.clone()).flex_shrink_0()));
-            dialog.title("配置导入预览").width((window.viewport_size().width * 0.9).min(px(640.)))
+            dialog.title(if json_preview { "高级 JSON 变更预览" } else { "配置导入预览" }).width((window.viewport_size().width * 0.9).min(px(640.)))
                 .child(dialog_scroll_area("import-diff", &scroll, window.viewport_size().height * 0.55, body))
                 .footer(row().justify_end().flex_wrap()
                     .child(Button::new("import-cancel").label("取消").on_click(|_, w, cx| w.close_dialog(cx)))
-                    .child(button("import-merge", "只合并房间", Action::MergeRooms).disabled(!can_merge))
-                    .child(button("import-replace", "确认替换配置", Action::Replace).primary().disabled(identical)))
+                    .when(!json_preview, |r| r.child(button("import-merge", "只合并房间", Action::MergeRooms).disabled(!can_merge)))
+                    .child(button("import-replace", if exit_after { "确认并退出" } else if json_preview && identical { "整理草稿" } else { "确认替换配置" }, Action::Replace).primary().disabled(identical && !json_preview)))
         });
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Action, Config, Import, PLAYER_PATH_PREVIEW_CHARS, automatic, difference,
-        player_path_preview, settings_diff,
+        automatic, difference, player_path_preview, settings_diff, Action, Config, Import,
+        PLAYER_PATH_PREVIEW_CHARS,
     };
     use crate::store;
 
@@ -242,7 +286,32 @@ mod tests {
             before,
             file,
             warning,
+            draft: None,
         }
+    }
+
+    #[test]
+    fn json_confirmation_requires_unchanged_draft_baseline_and_runtime_permission() {
+        let before = Config::default();
+        let text = r#"{"rooms":[1],"auto_follow":true}"#;
+        let mut plan = preview(before.clone(), text);
+        plan.draft = Some(super::JsonDraft {
+            text: text.into(),
+            exit_after: false,
+        });
+        assert_eq!(plan.checked_json(&before, text, true).unwrap(), plan.file);
+        assert!(plan
+            .checked_json(&before, &format!("{text} "), false)
+            .is_err());
+        assert!(plan.checked_json(&plan.file, text, false).is_err());
+        let script = r#"{"rooms":[{"roomId":1}]}"#;
+        let mut plan = preview(before.clone(), script);
+        plan.draft = Some(super::JsonDraft {
+            text: script.into(),
+            exit_after: true,
+        });
+        assert!(plan.checked_json(&before, script, false).is_ok());
+        assert!(plan.checked_json(&before, script, true).is_err());
     }
 
     #[test]

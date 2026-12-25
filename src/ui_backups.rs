@@ -1,6 +1,8 @@
 //! 每日备份使用现有窗口定时器，隐藏到托盘后也继续检查本地日期。
 use super::*;
-use crate::ui::feature_host::{backups_page_view, restore_dialog_view, toggle_daily_backup, BackupsHost, RestoreDialogHandle};
+use crate::ui::feature_host::{
+    backups_page_view, restore_dialog_view, toggle_daily_backup, BackupsHost, RestoreDialogHandle,
+};
 
 fn restore_source_label(source: &crate::database::backups::RestoreSource) -> &'static str {
     match source {
@@ -93,13 +95,16 @@ impl LotteryApp {
                 .disabled(disabled || page.restore_list_busy)
                 .on_click(move |_, _, cx| host.reload(cx)))
     }
-
 }
 
 // 弹窗通过共享状态反映预览、等待、替换与结束阶段；waiting/applying 时同时禁用关闭、键盘和遮罩退出。
 // 错误或完成后只允许结束，重新恢复必须重新选择并复核，不能复用这次已结束的确认流程。
-pub(in crate::ui) fn open_restore_dialog(host: BackupsHost, state: RestoreDialogHandle,
-    window: &mut Window, cx: &mut App) {
+pub(in crate::ui) fn open_restore_dialog(
+    host: BackupsHost,
+    state: RestoreDialogHandle,
+    window: &mut Window,
+    cx: &mut App,
+) {
     // 滚动句柄必须跨弹窗重绘复用，否则任何状态变化都会把长正文重置回顶部。
     let scroll = ScrollHandle::new();
     window.open_dialog(cx, move |dialog, window, cx| {

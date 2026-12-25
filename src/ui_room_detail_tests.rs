@@ -1,5 +1,7 @@
 //! Room detail duration logic and opt-in real GPUI interaction regression.
-use super::{current_room_snapshot, medal_room_snapshot, room_live_duration, room_live_duration_in};
+use super::{
+    current_room_snapshot, medal_room_snapshot, room_live_duration, room_live_duration_in,
+};
 use gpui_kit::{Bounds, FocusHandle, Pixels, ScrollHandle};
 use std::cell::RefCell;
 
@@ -19,13 +21,29 @@ thread_local! {
 fn detail_live_uses_newest_online_observation_without_reusing_previous_session() {
     use super::reconcile_detail_live;
     let now = std::time::Instant::now();
-    let mut wall = crate::medal::Medal { anchor: 9, room: 77, live: Some(0), ..Default::default() };
-    let mut row = crate::model::RoomSnapshot { id: 77, anchor: 9, live: Some(1),
-        live_time: Some("旧时间".into()), title: "旧标题".into(), ..Default::default() };
+    let mut wall = crate::medal::Medal {
+        anchor: 9,
+        room: 77,
+        live: Some(0),
+        ..Default::default()
+    };
+    let mut row = crate::model::RoomSnapshot {
+        id: 77,
+        anchor: 9,
+        live: Some(1),
+        live_time: Some("旧时间".into()),
+        title: "旧标题".into(),
+        ..Default::default()
+    };
     reconcile_detail_live(&mut row, &wall, None);
     assert_eq!(row.live, Some(1));
     wall.live_at = Some(now);
-    let mut read = crate::api::RoomRead { room: 77, anchor: 9, live: 1, at: now - std::time::Duration::from_secs(1) };
+    let mut read = crate::api::RoomRead {
+        room: 77,
+        anchor: 9,
+        live: 1,
+        at: now - std::time::Duration::from_secs(1),
+    };
     reconcile_detail_live(&mut row, &wall, Some(read));
     assert_eq!(row.live, Some(0));
     assert!(row.live_time.is_none() && row.title.is_empty());
@@ -39,18 +57,54 @@ fn detail_live_uses_newest_online_observation_without_reusing_previous_session()
 fn medal_room_resolution_preserves_short_sources_and_refuses_ambiguous_owners() {
     use super::resolve_medal_room;
     use crate::model::RoomSnapshot;
-    let mut medal = crate::medal::Medal { anchor: 9, room: 7, ..Default::default() };
-    let recent = crate::api::RoomRead { anchor: 9, room: 777, live: 1, at: std::time::Instant::now() };
-    assert_eq!(resolve_medal_room(&medal, Some(recent), &[7], &[]).unwrap(), (7, 777));
-    assert_eq!(resolve_medal_room(&medal, Some(recent), &[], &[]).unwrap(), (777, 777));
+    let mut medal = crate::medal::Medal {
+        anchor: 9,
+        room: 7,
+        ..Default::default()
+    };
+    let recent = crate::api::RoomRead {
+        anchor: 9,
+        room: 777,
+        live: 1,
+        at: std::time::Instant::now(),
+    };
+    assert_eq!(
+        resolve_medal_room(&medal, Some(recent), &[7], &[]).unwrap(),
+        (7, 777)
+    );
+    assert_eq!(
+        resolve_medal_room(&medal, Some(recent), &[], &[]).unwrap(),
+        (777, 777)
+    );
     medal.room = 777;
-    let rows = [RoomSnapshot { source: 7, id: 777, anchor: 9, ..Default::default() },
-        RoomSnapshot { source: 8, id: 777, anchor: 10, ..Default::default() }];
-    assert_eq!(resolve_medal_room(&medal, None, &[7], &rows).unwrap(), (7, 777));
-    assert!(resolve_medal_room(&medal, None, &[7,8], &rows).is_err());
+    let rows = [
+        RoomSnapshot {
+            source: 7,
+            id: 777,
+            anchor: 9,
+            ..Default::default()
+        },
+        RoomSnapshot {
+            source: 8,
+            id: 777,
+            anchor: 10,
+            ..Default::default()
+        },
+    ];
+    assert_eq!(
+        resolve_medal_room(&medal, None, &[7], &rows).unwrap(),
+        (7, 777)
+    );
+    assert!(resolve_medal_room(&medal, None, &[7, 8], &rows).is_err());
     medal.room = 0;
-    assert_eq!(resolve_medal_room(&medal, None, &[7], &rows).unwrap(), (7, 777));
-    assert_eq!(resolve_medal_room(&medal, None, &[], &rows).unwrap(), (0, 0));
+    assert_eq!(
+        resolve_medal_room(&medal, None, &[7], &rows).unwrap(),
+        (7, 777)
+    );
+    assert_eq!(
+        resolve_medal_room(&medal, None, &[], &rows).unwrap(),
+        (0, 0)
+    );
 }
 
 #[test]
@@ -81,10 +135,20 @@ fn room_detail_resolves_the_latest_shared_snapshot_by_anchor_after_page_cache_is
         ..Default::default()
     };
     let configured = [10001];
-    let resolved = current_room_snapshot(&seed, &[unrelated.clone(), current.clone()], &configured).unwrap();
-    assert_eq!(resolved, current, "confirmed anchor wins over a stale rendered row and room alias");
-    assert!(current_room_snapshot(&seed, &[], &configured).is_none(), "released render cache does not invent a current snapshot");
-    assert!(current_room_snapshot(&seed, &[unrelated], &[]).is_none(), "removed config entries are excluded from the shared snapshot");
+    let resolved =
+        current_room_snapshot(&seed, &[unrelated.clone(), current.clone()], &configured).unwrap();
+    assert_eq!(
+        resolved, current,
+        "confirmed anchor wins over a stale rendered row and room alias"
+    );
+    assert!(
+        current_room_snapshot(&seed, &[], &configured).is_none(),
+        "released render cache does not invent a current snapshot"
+    );
+    assert!(
+        current_room_snapshot(&seed, &[unrelated], &[]).is_none(),
+        "removed config entries are excluded from the shared snapshot"
+    );
 }
 
 #[test]
@@ -99,7 +163,10 @@ fn medal_detail_uses_medal_values_when_room_snapshot_is_absent_or_incomplete() {
         ..Default::default()
     };
     let absent = medal_room_snapshot(&seed, &[], &[10001]);
-    assert_eq!(absent, seed, "offline detail is built from the medal seed without live monitor snapshots");
+    assert_eq!(
+        absent, seed,
+        "offline detail is built from the medal seed without live monitor snapshots"
+    );
 
     let incomplete = crate::model::RoomSnapshot {
         source: 10001,
@@ -112,23 +179,43 @@ fn medal_detail_uses_medal_values_when_room_snapshot_is_absent_or_incomplete() {
     assert_eq!(resolved.title, "勋章墙标题");
     assert_eq!(resolved.live, Some(1));
 
-    let explicit_offline = crate::model::RoomSnapshot { live: Some(0), ..resolved.clone() };
+    let explicit_offline = crate::model::RoomSnapshot {
+        live: Some(0),
+        ..resolved.clone()
+    };
     let resolved = medal_room_snapshot(&seed, &[explicit_offline], &[10001]);
-    assert_eq!(resolved.live, Some(0), "a known snapshot state must win over older medal data");
+    assert_eq!(
+        resolved.live,
+        Some(0),
+        "a known snapshot state must win over older medal data"
+    );
 }
 
 #[test]
 fn medal_detail_does_not_borrow_another_anchors_or_removed_rooms_snapshot() {
     let seed = crate::model::RoomSnapshot {
-        source: 20001, id: 20001, anchor: 77, name: "未开播勋章主播".into(),
-        live: Some(0), ..Default::default()
+        source: 20001,
+        id: 20001,
+        anchor: 77,
+        name: "未开播勋章主播".into(),
+        live: Some(0),
+        ..Default::default()
     };
     let foreign = crate::model::RoomSnapshot {
-        source: 10001, id: 20001, anchor: 88, name: "另一位主播".into(),
-        live: Some(1), connected: true, ..Default::default()
+        source: 10001,
+        id: 20001,
+        anchor: 88,
+        name: "另一位主播".into(),
+        live: Some(1),
+        connected: true,
+        ..Default::default()
     };
     assert_eq!(medal_room_snapshot(&seed, &[foreign], &[10001]), seed);
-    let removed = crate::model::RoomSnapshot { source: 10001, live: Some(1), ..seed.clone() };
+    let removed = crate::model::RoomSnapshot {
+        source: 10001,
+        live: Some(1),
+        ..seed.clone()
+    };
     assert_eq!(medal_room_snapshot(&seed, &[removed], &[]), seed);
 }
 
@@ -136,24 +223,48 @@ fn medal_detail_does_not_borrow_another_anchors_or_removed_rooms_snapshot() {
 fn live_duration_requires_streaming_valid_local_time_and_non_future_instant() {
     let zone = jiff::tz::TimeZone::try_system().unwrap();
     let start = jiff::Timestamp::from_second(1_704_067_200).unwrap();
-    let local = zone.to_datetime(start).strftime("%Y-%m-%d %H:%M:%S").to_string();
+    let local = zone
+        .to_datetime(start)
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string();
     let now = start.as_second() as u64 + 90_061;
-    assert_eq!(room_live_duration_in(Some(1), Some(&local), now, &zone).as_deref(), Some("1 天 1 小时 1 分钟"));
+    assert_eq!(
+        room_live_duration_in(Some(1), Some(&local), now, &zone).as_deref(),
+        Some("1 天 1 小时 1 分钟")
+    );
     assert_eq!(room_live_duration_in(None, Some(&local), now, &zone), None);
-    assert_eq!(room_live_duration_in(Some(0), Some(&local), now, &zone), None);
-    assert_eq!(room_live_duration_in(Some(2), Some(&local), now, &zone), None);
-    assert_eq!(room_live_duration_in(Some(1), Some("2024-01-01 00:00:00"), 1, &zone), None);
-    assert_eq!(room_live_duration_in(Some(1), Some("not a timestamp"), now, &zone), None);
+    assert_eq!(
+        room_live_duration_in(Some(0), Some(&local), now, &zone),
+        None
+    );
+    assert_eq!(
+        room_live_duration_in(Some(2), Some(&local), now, &zone),
+        None
+    );
+    assert_eq!(
+        room_live_duration_in(Some(1), Some("2024-01-01 00:00:00"), 1, &zone),
+        None
+    );
+    assert_eq!(
+        room_live_duration_in(Some(1), Some("not a timestamp"), now, &zone),
+        None
+    );
     assert_eq!(room_live_duration_in(Some(1), None, now, &zone), None);
 }
 
 #[test]
 fn live_duration_rejects_dst_gap_and_overlap_instead_of_guessing() {
     let zone = jiff::tz::TimeZone::get("America/New_York").unwrap();
-    assert_eq!(room_live_duration_in(Some(1), Some("2024-03-10 02:30:00"), 1_800_000_000, &zone), None,
-        "a civil time inside the spring-forward gap has no instant");
-    assert_eq!(room_live_duration_in(Some(1), Some("2024-11-03 01:30:00"), 1_800_000_000, &zone), None,
-        "a repeated fall-back civil time has two instants and must remain unknown");
+    assert_eq!(
+        room_live_duration_in(Some(1), Some("2024-03-10 02:30:00"), 1_800_000_000, &zone),
+        None,
+        "a civil time inside the spring-forward gap has no instant"
+    );
+    assert_eq!(
+        room_live_duration_in(Some(1), Some("2024-11-03 01:30:00"), 1_800_000_000, &zone),
+        None,
+        "a repeated fall-back civil time has two instants and must remain unknown"
+    );
 }
 
 #[test]
@@ -167,38 +278,81 @@ fn production_duration_uses_the_operating_system_zone() {
 fn hidden_room_detail_real_click_scroll_escape_and_close() {
     use super::{preview, LotteryApp, Page};
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::{point, px, size, App, AppContext, KeyDownEvent, Keystroke, MouseButton,
-        MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta, ScrollEvent,
-        Window, WindowBounds, WindowOptions};
+    use gpui_kit::{
+        point, px, size, App, AppContext, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
+        MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta, ScrollEvent, Window,
+        WindowBounds, WindowOptions,
+    };
     use std::{cell::Cell, rc::Rc, time::Duration};
-    fn draw(window: &mut Window, cx: &mut App) { for _ in 0..2 { window.refresh(); window.draw(cx).clear(cx); } }
+    fn draw(window: &mut Window, cx: &mut App) {
+        for _ in 0..2 {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        }
+    }
     fn click(bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let position = bounds.center();
         assert_visible(bounds, window);
         for event in [
-            PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
-            PlatformInput::MouseDown(MouseDownEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
-            PlatformInput::MouseUp(MouseUpEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
-        ] { window.dispatch_event(event, cx); draw(window, cx); }
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                ..Default::default()
+            }),
+            PlatformInput::MouseDown(MouseDownEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }),
+        ] {
+            window.dispatch_event(event, cx);
+            draw(window, cx);
+        }
     }
     fn click_setting(label: &str, window: &mut Window, cx: &mut App) {
         let scroll = SCROLL.take().unwrap();
         SCROLL.set(Some(scroll.clone()));
         let viewport = scroll.bounds();
-        let bounds = || DETAIL_ACTIONS.with_borrow(|items| items.iter().rev()
-            .find(|(name, _)| name == label).map(|(_, bounds)| *bounds)).expect(label);
-        scroll.set_offset(scroll.offset() + point(px(0.), viewport.center().y - bounds().center().y));
+        let bounds = || {
+            DETAIL_ACTIONS
+                .with_borrow(|items| {
+                    items
+                        .iter()
+                        .rev()
+                        .find(|(name, _)| name == label)
+                        .map(|(_, bounds)| *bounds)
+                })
+                .expect(label)
+        };
+        scroll
+            .set_offset(scroll.offset() + point(px(0.), viewport.center().y - bounds().center().y));
         draw(window, cx);
         let button = bounds();
-        assert!(viewport.contains(&button.center()), "{label}: {button:?} outside {viewport:?}");
+        assert!(
+            viewport.contains(&button.center()),
+            "{label}: {button:?} outside {viewport:?}"
+        );
         click(button, window, cx);
     }
     fn assert_visible(bounds: Bounds<Pixels>, window: &Window) {
-        assert!(bounds.size.width > px(1.) && bounds.size.height > px(1.), "空点击区域 {bounds:?}");
-        assert!(bounds.left() >= px(0.) && bounds.top() >= px(0.)
-            && bounds.right() <= window.viewport_size().width + px(1.)
-            && bounds.bottom() <= window.viewport_size().height + px(1.),
-            "控件超出实际视口 {:?}: {bounds:?}", window.viewport_size());
+        assert!(
+            bounds.size.width > px(1.) && bounds.size.height > px(1.),
+            "空点击区域 {bounds:?}"
+        );
+        assert!(
+            bounds.left() >= px(0.)
+                && bounds.top() >= px(0.)
+                && bounds.right() <= window.viewport_size().width + px(1.)
+                && bounds.bottom() <= window.viewport_size().height + px(1.),
+            "控件超出实际视口 {:?}: {bounds:?}",
+            window.viewport_size()
+        );
     }
     let _reset = struct_reset::Reset;
     ACTIVE.set(true);
@@ -403,7 +557,10 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
             done.set(true); cx.update(|cx| cx.quit());
         }).detach();
     });
-    assert!(completed.get(), "event loop must finish the hidden-window task");
+    assert!(
+        completed.get(),
+        "event loop must finish the hidden-window task"
+    );
     let error = error.borrow_mut().take();
     assert!(error.is_none(), "{}", error.unwrap_or_default());
 }

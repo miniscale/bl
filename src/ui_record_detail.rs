@@ -52,12 +52,29 @@ fn log_links(record: &crate::ledger::Record) -> impl Iterator<Item = (&'static s
 }
 
 impl LotteryApp {
-    pub(super) fn search_room_records(&mut self, room: NonZeroU64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.preview || self.exiting || self.ui_suspended || self.data_directory_gate(cx).restore_pending_or_busy() { return; }
+    pub(super) fn search_room_records(
+        &mut self,
+        room: NonZeroU64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preview
+            || self.exiting
+            || self.ui_suspended
+            || self.data_directory_gate(cx).restore_pending_or_busy()
+        {
+            return;
+        }
         window.close_dialog(cx);
-        self.navigate_with_history(Page::History, Some(crate::database::Query {
-            room: Some(room), ..Default::default()
-        }), window, cx);
+        self.navigate_with_history(
+            Page::History,
+            Some(crate::database::Query {
+                room: Some(room),
+                ..Default::default()
+            }),
+            window,
+            cx,
+        );
     }
 }
 
@@ -195,13 +212,19 @@ fn winner_panel(
     font: Pixels,
     p: Palette,
 ) -> Div {
-    let mut heading = row().flex_shrink_0().gap_2().p_3().bg(p.soft).rounded_lg()
-        .child(icon(IconName::Trophy).text_color(p.amber)).child(
-        div()
-            .flex_1()
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(text("获奖名单")),
-    );
+    let mut heading = row()
+        .flex_shrink_0()
+        .gap_2()
+        .p_3()
+        .bg(p.soft)
+        .rounded_lg()
+        .child(icon(IconName::Trophy).text_color(p.amber))
+        .child(
+            div()
+                .flex_1()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(text("获奖名单")),
+        );
     let panel = col().flex_1().min_w_0().gap_1().text_sm().text_color(p.ink);
     let Some(data) = data else {
         return panel
@@ -215,9 +238,12 @@ fn winner_panel(
         } else {
             "本机暂无这场抽奖的名单。名单可能尚未返回、未记录或已清理。"
         };
-        return panel
-            .child(heading)
-            .child(div().p_3().text_color(if data.read_failed { p.danger } else { p.muted }).child(text(message)));
+        return panel.child(heading).child(
+            div()
+                .p_3()
+                .text_color(if data.read_failed { p.danger } else { p.muted })
+                .child(text(message)),
+        );
     }
     // 历史读取失败时仍可能有内存名单。完整性由读取层判断，不能仅凭当前行数或读取是否报错推断。
     let (quality, color) = if data.complete {

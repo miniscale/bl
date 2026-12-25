@@ -1,51 +1,190 @@
 //! 可选备份与多设备同步入口，后台准备与本机独占应用分为两个显式阶段。
 use super::*;
-use crate::{backup_bundle::{self as bundle, Options}, database::sync::{self, Conflict}, webdav_sync};
+use crate::{
+    backup_bundle::{self as bundle, Options},
+    database::sync::{self, Conflict},
+    webdav_sync,
+};
 
 #[derive(Clone)]
-pub(in crate::ui) enum Plan { Bundle(bundle::Loaded), Sync(webdav_sync::Prepared), Resolve(Conflict,bool) }
+pub(in crate::ui) enum Plan {
+    Bundle(bundle::Loaded),
+    Sync(webdav_sync::Prepared),
+    Resolve(Conflict, bool),
+}
 pub(in crate::ui) struct BackupSync {
-    pub saved:Option<Options>,pub draft:Options,pub load_error:Option<String>,
-    pub local:Entity<InputState>,pub remote:Entity<InputState>,
-    pub last_path:String,
-    pub busy:bool,pub waiting:bool,pub applying:bool,pub poisoned:bool,pub reloading:bool,
-    pub prepared:Option<Plan>,pub message:String,pub failed:bool,
-    pub conflicts:Vec<Conflict>,pub conflict_count:usize,pub conflict_page:usize,
+    pub saved: Option<Options>,
+    pub draft: Options,
+    pub load_error: Option<String>,
+    pub local: Entity<InputState>,
+    pub remote: Entity<InputState>,
+    pub last_path: String,
+    pub busy: bool,
+    pub waiting: bool,
+    pub applying: bool,
+    pub poisoned: bool,
+    pub reloading: bool,
+    pub prepared: Option<Plan>,
+    pub message: String,
+    pub failed: bool,
+    pub conflicts: Vec<Conflict>,
+    pub conflict_count: usize,
+    pub conflict_page: usize,
 }
 impl BackupSync {
-    pub fn new(preview:bool,window:&mut Window,cx:&mut Context<LotteryApp>)->Self {
-        let loaded=if preview{Ok(Options::default())}else{Options::load(&store::dir())};
-        let (saved,draft,load_error)=match loaded {Ok(options)=>(Some(options.clone()),options,None),Err(error)=>(None,Options::default(),Some(format!("备份内容设置无法读取；原文件已保留：{error:#}")))};
-        Self {saved,draft,load_error,local:cx.new(|cx|InputState::new(window,cx).placeholder("本地 .blb 备份包路径（留空使用刚生成的包）")),remote:cx.new(|cx|InputState::new(window,cx).placeholder("bili-backup-<SHA256>.json")),last_path:String::new(),busy:false,waiting:false,applying:false,poisoned:false,reloading:false,prepared:None,message:"先保存备份内容。同步只合并抽奖记录与中奖跟进；冲突由你选择。".into(),failed:false,conflicts:Vec::new(),conflict_count:0,conflict_page:0}
+    pub fn new(preview: bool, window: &mut Window, cx: &mut Context<LotteryApp>) -> Self {
+        let loaded = if preview {
+            Ok(Options::default())
+        } else {
+            Options::load(&store::dir())
+        };
+        let (saved, draft, load_error) = match loaded {
+            Ok(options) => (Some(options.clone()), options, None),
+            Err(error) => (
+                None,
+                Options::default(),
+                Some(format!("备份内容设置无法读取；原文件已保留：{error:#}")),
+            ),
+        };
+        Self {
+            saved,
+            draft,
+            load_error,
+            local: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("本地 .blb 备份包路径（留空使用刚生成的包）")
+            }),
+            remote: cx
+                .new(|cx| InputState::new(window, cx).placeholder("bili-backup-<SHA256>.json")),
+            last_path: String::new(),
+            busy: false,
+            waiting: false,
+            applying: false,
+            poisoned: false,
+            reloading: false,
+            prepared: None,
+            message: "先保存备份内容。同步只合并抽奖记录与中奖跟进；冲突由你选择。".into(),
+            failed: false,
+            conflicts: Vec::new(),
+            conflict_count: 0,
+            conflict_page: 0,
+        }
     }
-    pub fn options(&self)->Result<Options>{self.saved.clone().context("备份内容配置读取失败，请先修复原文件并重启")}
+    pub fn options(&self) -> Result<Options> {
+        self.saved
+            .clone()
+            .context("备份内容配置读取失败，请先修复原文件并重启")
+    }
 }
 impl LotteryApp {
-    fn sync_disabled(&self,cx:&App)->bool {self.preview || self.exiting || self.data_directory_gate(cx).backup_controls_blocked() || self.backup_sync.waiting || self.backup_sync.poisoned}
-    pub(super) fn backup_sync_controls(&self,p:Palette,cx:&mut Context<Self>)->Div {
-        let disabled=self.sync_disabled(cx);let dirty=self.backup_sync.saved.as_ref()!=Some(&self.backup_sync.draft);
-        let options=[("records","业务记录及中奖跟进",self.backup_sync.draft.records),("medals","勋章缓存和任务摘要",self.backup_sync.draft.medals),("configuration","普通配置（恢复时关闭自动执行）",self.backup_sync.draft.configuration),("preferences","界面偏好",self.backup_sync.draft.preferences)];
+    fn sync_disabled(&self, cx: &App) -> bool {
+        self.preview
+            || self.exiting
+            || self.data_directory_gate(cx).backup_controls_blocked()
+            || self.backup_sync.waiting
+            || self.backup_sync.poisoned
+    }
+    pub(super) fn backup_sync_controls(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let disabled = self.sync_disabled(cx);
+        let dirty = self.backup_sync.saved.as_ref() != Some(&self.backup_sync.draft);
+        let options = [
+            (
+                "records",
+                "业务记录及中奖跟进",
+                self.backup_sync.draft.records,
+            ),
+            (
+                "medals",
+                "勋章缓存和任务摘要",
+                self.backup_sync.draft.medals,
+            ),
+            (
+                "configuration",
+                "普通配置（恢复时关闭自动执行）",
+                self.backup_sync.draft.configuration,
+            ),
+            (
+                "preferences",
+                "界面偏好",
+                self.backup_sync.draft.preferences,
+            ),
+        ];
         let mut controls=col().pt_3().border_t_1().border_color(p.line).gap_2()
             .child(text("备份内容与多设备同步").text_sm().font_weight(FontWeight::MEDIUM))
             .child(text("完整 .db 安全副本继续保留；新 .blb 包只包含选中内容。凭据、WebView 登录资料、运行日志和头像不进入包。缺失组件不会清空本机数据。") .text_xs().text_color(p.muted));
         if self.backup_sync.poisoned {
-            controls=controls.child(Button::new("sync-safe-exit").label("安全退出，重启后完成恢复").on_click(cx.listener(|ui,_,_,cx|{
-                // 所有维护写入已结束且仍锁住业务，不再刷新普通配置或偏好覆盖恢复记录。
-                if !ui.backup_sync.busy && !ui.backup_sync.applying && ui.runner.is_none() && !ui.medal_panel.read(cx).busy(){cx.quit();}
-            })));
+            controls = controls.child(
+                Button::new("sync-safe-exit")
+                    .label("安全退出，重启后完成恢复")
+                    .on_click(cx.listener(|ui, _, _, cx| {
+                        // 所有维护写入已结束且仍锁住业务，不再刷新普通配置或偏好覆盖恢复记录。
+                        if !ui.backup_sync.busy
+                            && !ui.backup_sync.applying
+                            && ui.runner.is_none()
+                            && !ui.medal_panel.read(cx).busy()
+                        {
+                            cx.quit();
+                        }
+                    })),
+            );
         }
-        for (name,label,checked) in options {
-            let option=row().justify_between().flex_wrap().child(text(label).text_sm()).child(Switch::new(format!("bundle-option-{name}")).checked(checked).accessibility_label(label).disabled(disabled || self.backup_sync.load_error.is_some()).on_click(cx.listener(move|ui,value,_,cx|{
-                match name{"records"=>ui.backup_sync.draft.records=*value,"medals"=>ui.backup_sync.draft.medals=*value,"configuration"=>ui.backup_sync.draft.configuration=*value,_=>ui.backup_sync.draft.preferences=*value}cx.notify();
-            })));
-            #[cfg(test)] let option=option.on_children_prepainted(move|bounds,_,_|tests::record(name,bounds[1]));
-            controls=controls.child(option);
+        for (name, label, checked) in options {
+            let option = row()
+                .justify_between()
+                .flex_wrap()
+                .child(text(label).text_sm())
+                .child(
+                    Switch::new(format!("bundle-option-{name}"))
+                        .checked(checked)
+                        .accessibility_label(label)
+                        .disabled(disabled || self.backup_sync.load_error.is_some())
+                        .on_click(cx.listener(move |ui, value, _, cx| {
+                            match name {
+                                "records" => ui.backup_sync.draft.records = *value,
+                                "medals" => ui.backup_sync.draft.medals = *value,
+                                "configuration" => ui.backup_sync.draft.configuration = *value,
+                                _ => ui.backup_sync.draft.preferences = *value,
+                            }
+                            cx.notify();
+                        })),
+                );
+            #[cfg(test)]
+            let option =
+                option.on_children_prepainted(move |bounds, _, _| tests::record(name, bounds[1]));
+            controls = controls.child(option);
         }
-        let actions=row().flex_wrap().gap_2()
-            .child(Button::new("bundle-options-save").label("保存备份内容").disabled(disabled || !dirty || self.backup_sync.load_error.is_some()).on_click(cx.listener(|ui,_,_,cx|ui.save_backup_options(cx))))
-            .child(Button::new("bundle-create").label("生成可选备份包").disabled(disabled || self.backup_sync.saved.is_none()).on_click(cx.listener(|ui,_,_,cx|ui.create_backup_bundle(false,cx))))
-            .child(Button::new("bundle-upload").label("备份所选内容到 WebDAV").disabled(disabled || self.backup_sync.saved.is_none() || !self.webdav.network_ready() || self.webdav.dirty(cx)).on_click(cx.listener(|ui,_,_,cx|ui.create_backup_bundle(true,cx))));
-        #[cfg(test)] let actions=actions.on_children_prepainted(|b,_,_|{tests::record("save",b[0]);tests::record("create",b[1]);tests::record("upload",b[2]);});
+        let actions = row()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                Button::new("bundle-options-save")
+                    .label("保存备份内容")
+                    .disabled(disabled || !dirty || self.backup_sync.load_error.is_some())
+                    .on_click(cx.listener(|ui, _, _, cx| ui.save_backup_options(cx))),
+            )
+            .child(
+                Button::new("bundle-create")
+                    .label("生成可选备份包")
+                    .disabled(disabled || self.backup_sync.saved.is_none())
+                    .on_click(cx.listener(|ui, _, _, cx| ui.create_backup_bundle(false, cx))),
+            )
+            .child(
+                Button::new("bundle-upload")
+                    .label("备份所选内容到 WebDAV")
+                    .disabled(
+                        disabled
+                            || self.backup_sync.saved.is_none()
+                            || !self.webdav.network_ready()
+                            || self.webdav.dirty(cx),
+                    )
+                    .on_click(cx.listener(|ui, _, _, cx| ui.create_backup_bundle(true, cx))),
+            );
+        #[cfg(test)]
+        let actions = actions.on_children_prepainted(|b, _, _| {
+            tests::record("save", b[0]);
+            tests::record("create", b[1]);
+            tests::record("upload", b[2]);
+        });
         controls=controls.child(actions)
             .child(text(if dirty{"备份内容有未保存修改；手动和自动任务仍使用已保存内容，退出会丢失草稿。"}else{"备份任务使用已保存选项；同一天修改选项并保存后，会重新生成选中组件。"}).text_xs().text_color(if dirty{p.amber}else{p.muted}))
             .when_some(self.backup_sync.load_error.clone(),|d,e|d.child(text(e).text_sm().text_color(p.danger)))
@@ -55,125 +194,409 @@ impl LotteryApp {
              .child(Button::new("bundle-download").label("下载并预览 WebDAV 备份").disabled(disabled || !self.webdav.network_ready() || self.webdav.dirty(cx)).on_click(cx.listener(|ui,_,_,cx|ui.preview_backup_bundle(true,cx))))
              .child(Button::new("sync-prepare").label("准备 WebDAV 多设备同步").disabled(disabled || !self.webdav.network_ready() || self.webdav.dirty(cx)).on_click(cx.listener(|ui,_,_,cx|ui.prepare_device_sync(cx))))
             .child(text("同步按完整账号/房间/类型/活动号合并，不以设备时间覆盖。先条件发布远端，再由你确认暂停本机任务并应用；同步不会导入取关授权或自动启动平台请求。") .text_xs().text_color(p.muted));
-        if let Some(plan)=&self.backup_sync.prepared {
+        if let Some(plan) = &self.backup_sync.prepared {
             let summary=match plan {
                 Plan::Bundle(loaded)=>format!("已校验包：{}",loaded.manifest.components.iter().map(|c|format!("{} {}字节 SHA256 {}",component_label(&c.kind),c.size,&c.hash[..12])).collect::<Vec<_>>().join("；")),
                 Plan::Sync(p)=>format!("同步计划：{}个记录版本，{}个跟进版本；上传{}字节，下载{}字节，新增{}个压缩对象，412重试{}次。",p.data.records.len(),p.data.claims.len(),p.traffic.uploaded,p.traffic.downloaded,p.traffic.objects,p.traffic.retries),
                 Plan::Resolve(_,_)=>"已选择冲突版本，等待独占维护应用。".into(),
             };
-            controls=controls.child(text(summary).text_xs().text_color(p.accent))
-                .child({let actions=row().flex_wrap().gap_2().child(Button::new("bundle-apply").label("我已核对，暂停任务并合并到本机").disabled(disabled).on_click(cx.listener(|ui,_,_,cx|ui.begin_backup_sync_apply(cx))))
-                    .child(Button::new("bundle-cancel").label("取消本机应用").disabled(disabled).on_click(cx.listener(|ui,_,_,cx|{ui.backup_sync.prepared=None;cx.notify();})));
-                    #[cfg(test)] let actions=actions.on_children_prepainted(|b,_,_|{tests::record("apply",b[0]);tests::record("cancel",b[1]);});actions});
+            controls = controls
+                .child(text(summary).text_xs().text_color(p.accent))
+                .child({
+                    let actions = row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            Button::new("bundle-apply")
+                                .label("我已核对，暂停任务并合并到本机")
+                                .disabled(disabled)
+                                .on_click(
+                                    cx.listener(|ui, _, _, cx| ui.begin_backup_sync_apply(cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("bundle-cancel")
+                                .label("取消本机应用")
+                                .disabled(disabled)
+                                .on_click(cx.listener(|ui, _, _, cx| {
+                                    ui.backup_sync.prepared = None;
+                                    cx.notify();
+                                })),
+                        );
+                    #[cfg(test)]
+                    let actions = actions.on_children_prepainted(|b, _, _| {
+                        tests::record("apply", b[0]);
+                        tests::record("cancel", b[1]);
+                    });
+                    actions
+                });
         }
-        controls=controls.child(text(if self.backup_sync.busy{"备份/同步任务进行中，请等待…".into()}else{self.backup_sync.message.clone()}).text_xs().text_color(if self.backup_sync.failed{p.danger}else{p.muted}))
-            .child(Button::new("sync-conflicts-refresh").label(format!("查看/刷新同步冲突（{}）",self.backup_sync.conflict_count)).disabled(disabled).on_click(cx.listener(|ui,_,_,cx|ui.refresh_sync_conflicts(0,cx))));
+        controls = controls
+            .child(
+                text(if self.backup_sync.busy {
+                    "备份/同步任务进行中，请等待…".into()
+                } else {
+                    self.backup_sync.message.clone()
+                })
+                .text_xs()
+                .text_color(if self.backup_sync.failed {
+                    p.danger
+                } else {
+                    p.muted
+                }),
+            )
+            .child(
+                Button::new("sync-conflicts-refresh")
+                    .label(format!(
+                        "查看/刷新同步冲突（{}）",
+                        self.backup_sync.conflict_count
+                    ))
+                    .disabled(disabled)
+                    .on_click(cx.listener(|ui, _, _, cx| ui.refresh_sync_conflicts(0, cx))),
+            );
         for conflict in &self.backup_sync.conflicts {
-            let left=conflict.clone();let right=conflict.clone();
-            let label=if conflict.domain=="claim"{"中奖跟进"}else{"抽奖记录"};
-            controls=controls.child(col().id(format!("sync-conflict-{}",conflict.id)).border_1().border_color(p.line).p_2().gap_1()
-                .child(text(format!("{label}冲突 · 房间{} · {}活动{} · 账号末位{}",conflict.key.room,conflict.key.kind,conflict.key.lot,conflict.key.uid%10000)).text_sm())
-                .child(text(format!("版本甲：{}",conflict_description(&conflict.domain,&conflict.left))).text_xs())
-                .child(text(format!("版本乙：{}",conflict_description(&conflict.domain,&conflict.right))).text_xs())
-                .child(row().flex_wrap().gap_2().child(Button::new(format!("sync-choose-left-{}",conflict.id)).label("选用甲，保留冲突历史").disabled(disabled).on_click(cx.listener(move|ui,_,_,cx|{ui.backup_sync.prepared=Some(Plan::Resolve(left.clone(),false));ui.begin_backup_sync_apply(cx);})))
-                .child(Button::new(format!("sync-choose-right-{}",conflict.id)).label("选用乙，保留冲突历史").disabled(disabled).on_click(cx.listener(move|ui,_,_,cx|{ui.backup_sync.prepared=Some(Plan::Resolve(right.clone(),true));ui.begin_backup_sync_apply(cx);})))));
+            let left = conflict.clone();
+            let right = conflict.clone();
+            let label = if conflict.domain == "claim" {
+                "中奖跟进"
+            } else {
+                "抽奖记录"
+            };
+            controls = controls.child(
+                col()
+                    .id(format!("sync-conflict-{}", conflict.id))
+                    .border_1()
+                    .border_color(p.line)
+                    .p_2()
+                    .gap_1()
+                    .child(
+                        text(format!(
+                            "{label}冲突 · 房间{} · {}活动{} · 账号末位{}",
+                            conflict.key.room,
+                            conflict.key.kind,
+                            conflict.key.lot,
+                            conflict.key.uid % 10000
+                        ))
+                        .text_sm(),
+                    )
+                    .child(
+                        text(format!(
+                            "版本甲：{}",
+                            conflict_description(&conflict.domain, &conflict.left)
+                        ))
+                        .text_xs(),
+                    )
+                    .child(
+                        text(format!(
+                            "版本乙：{}",
+                            conflict_description(&conflict.domain, &conflict.right)
+                        ))
+                        .text_xs(),
+                    )
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new(format!("sync-choose-left-{}", conflict.id))
+                                    .label("选用甲，保留冲突历史")
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(move |ui, _, _, cx| {
+                                        ui.backup_sync.prepared =
+                                            Some(Plan::Resolve(left.clone(), false));
+                                        ui.begin_backup_sync_apply(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("sync-choose-right-{}", conflict.id))
+                                    .label("选用乙，保留冲突历史")
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(move |ui, _, _, cx| {
+                                        ui.backup_sync.prepared =
+                                            Some(Plan::Resolve(right.clone(), true));
+                                        ui.begin_backup_sync_apply(cx);
+                                    })),
+                            ),
+                    ),
+            );
         }
-        if self.backup_sync.conflict_count>8 {
-            controls=controls.child(row().gap_2().child(Button::new("sync-conflicts-prev").label("上一页冲突").disabled(disabled || self.backup_sync.conflict_page==0).on_click(cx.listener(|ui,_,_,cx|ui.refresh_sync_conflicts(ui.backup_sync.conflict_page.saturating_sub(1),cx))))
-                .child(Button::new("sync-conflicts-next").label("下一页冲突").disabled(disabled || (self.backup_sync.conflict_page+1)*8>=self.backup_sync.conflict_count).on_click(cx.listener(|ui,_,_,cx|ui.refresh_sync_conflicts(ui.backup_sync.conflict_page+1,cx)))));
+        if self.backup_sync.conflict_count > 8 {
+            controls = controls.child(
+                row()
+                    .gap_2()
+                    .child(
+                        Button::new("sync-conflicts-prev")
+                            .label("上一页冲突")
+                            .disabled(disabled || self.backup_sync.conflict_page == 0)
+                            .on_click(cx.listener(|ui, _, _, cx| {
+                                ui.refresh_sync_conflicts(
+                                    ui.backup_sync.conflict_page.saturating_sub(1),
+                                    cx,
+                                )
+                            })),
+                    )
+                    .child(
+                        Button::new("sync-conflicts-next")
+                            .label("下一页冲突")
+                            .disabled(
+                                disabled
+                                    || (self.backup_sync.conflict_page + 1) * 8
+                                        >= self.backup_sync.conflict_count,
+                            )
+                            .on_click(cx.listener(|ui, _, _, cx| {
+                                ui.refresh_sync_conflicts(ui.backup_sync.conflict_page + 1, cx)
+                            })),
+                    ),
+            );
         }
         // 依据真正用于请求的已保存配置；追加在末尾，保留既有控件的测试测量索引。
-     if let Some(warning)=http_warning(self.webdav.saved.as_ref().map(|saved|&saved.config)) {
-            let warning=col().child(text(warning).text_xs().text_color(p.amber));
-            #[cfg(test)] let warning=warning.on_children_prepainted(|b,_,_|tests::record("http-warning",b[0]));
-            controls=controls.child(warning);
+        if let Some(warning) = http_warning(self.webdav.saved.as_ref().map(|saved| &saved.config)) {
+            let warning = col().child(text(warning).text_xs().text_color(p.amber));
+            #[cfg(test)]
+            let warning =
+                warning.on_children_prepainted(|b, _, _| tests::record("http-warning", b[0]));
+            controls = controls.child(warning);
         }
-        #[cfg(test)] let controls=controls.on_children_prepainted(|b,_,_|{tests::record("local",b[8]);tests::record("preview",b[9]);tests::record("remote",b[10]);tests::record("download",b[11]);tests::record("prepare",b[12]);});
+        #[cfg(test)]
+        let controls = controls.on_children_prepainted(|b, _, _| {
+            tests::record("local", b[8]);
+            tests::record("preview", b[9]);
+            tests::record("remote", b[10]);
+            tests::record("download", b[11]);
+            tests::record("prepare", b[12]);
+        });
         controls
     }
-    fn save_backup_options(&mut self,cx:&mut Context<Self>){
-        if self.sync_disabled(cx) || self.backup_sync.load_error.is_some(){return;}
-        let options=self.backup_sync.draft.clone();
+    fn save_backup_options(&mut self, cx: &mut Context<Self>) {
+        if self.sync_disabled(cx) || self.backup_sync.load_error.is_some() {
+            return;
+        }
+        let options = self.backup_sync.draft.clone();
         match options.save(&store::dir()) {
-            Ok(())=>{self.backup_sync.saved=Some(options);self.backup_sync.message="备份内容已保存；未保存的草稿不会影响任务。".into();self.backup_sync.failed=false;self.daily_backup=DailyBackup::Pending;},
-            Err(error)=>{self.backup_sync.message=format!("备份内容未生效，原选项保留：{error:#}");self.backup_sync.failed=true;}
-        }cx.notify();
+            Ok(()) => {
+                self.backup_sync.saved = Some(options);
+                self.backup_sync.message = "备份内容已保存；未保存的草稿不会影响任务。".into();
+                self.backup_sync.failed = false;
+                self.daily_backup = DailyBackup::Pending;
+            }
+            Err(error) => {
+                self.backup_sync.message = format!("备份内容未生效，原选项保留：{error:#}");
+                self.backup_sync.failed = true;
+            }
+        }
+        cx.notify();
     }
-    pub(in crate::ui) fn create_backup_bundle(&mut self,upload:bool,cx:&mut Context<Self>){
-        if self.sync_disabled(cx){return;}
-        let options=match self.backup_sync.options(){Ok(o)=>o,Err(e)=>{self.report(Err(e),"",cx);return;}};
-        let remote=if upload {if self.webdav.dirty(cx) || !self.webdav.network_ready(){return;}self.webdav.saved.as_ref().map(|s|s.config.clone())}else{None};
-        if upload && remote.is_none(){return;}
-        self.backup_sync.busy=true;
-        let task=cx.background_executor().spawn(async move{
-            let dir=store::dir();let _safety=crate::database::backup(&dir)?;let loaded=bundle::capture(&dir,&options)?;let path=bundle::write(&dir,&loaded)?;
-            Ok::<_,anyhow::Error>((path,loaded))
+    pub(in crate::ui) fn create_backup_bundle(&mut self, upload: bool, cx: &mut Context<Self>) {
+        if self.sync_disabled(cx) {
+            return;
+        }
+        let options = match self.backup_sync.options() {
+            Ok(o) => o,
+            Err(e) => {
+                self.report(Err(e), "", cx);
+                return;
+            }
+        };
+        let remote = if upload {
+            if self.webdav.dirty(cx) || !self.webdav.network_ready() {
+                return;
+            }
+            self.webdav.saved.as_ref().map(|s| s.config.clone())
+        } else {
+            None
+        };
+        if upload && remote.is_none() {
+            return;
+        }
+        self.backup_sync.busy = true;
+        let task = cx.background_executor().spawn(async move {
+            let dir = store::dir();
+            let _safety = crate::database::backup(&dir)?;
+            let loaded = bundle::capture(&dir, &options)?;
+            let path = bundle::write(&dir, &loaded)?;
+            Ok::<_, anyhow::Error>((path, loaded))
         });
-        cx.spawn(async move|weak,cx|{
-            let (path,loaded)=match task.await {
-                Ok(local)=>local,
-                Err(e)=>{
-                    let _=weak.update(cx,|ui,cx|{
-                        ui.backup_sync.busy=false;
-                        ui.backup_sync.message=format!("可选备份失败；已生成的本地副本保留：{e:#}");
-                        ui.backup_sync.failed=true;
+        cx.spawn(async move |weak, cx| {
+            let (path, loaded) = match task.await {
+                Ok(local) => local,
+                Err(e) => {
+                    let _ = weak.update(cx, |ui, cx| {
+                        ui.backup_sync.busy = false;
+                        ui.backup_sync.message =
+                            format!("可选备份失败；已生成的本地副本保留：{e:#}");
+                        ui.backup_sync.failed = true;
                         cx.notify();
                     });
                     return;
                 }
             };
-            let _=weak.update(cx,|ui,cx|{
-                ui.backup_sync.last_path=path.to_string_lossy().into_owned();
-                ui.backup_sync.message=format!("可选备份包已保存：{}",path.display());
-                ui.backup_sync.failed=false;
-                ui.backup_sync.busy=remote.is_some();
+            let _ = weak.update(cx, |ui, cx| {
+                ui.backup_sync.last_path = path.to_string_lossy().into_owned();
+                ui.backup_sync.message = format!("可选备份包已保存：{}", path.display());
+                ui.backup_sync.failed = false;
+                ui.backup_sync.busy = remote.is_some();
                 cx.notify();
             });
-            let Some(config)=remote else{return;};
-            let upload=cx.background_executor().spawn(async move{webdav_sync::upload_bundle(&config,&loaded)}).await;
-            let _=weak.update(cx,|ui,cx|{
-                ui.backup_sync.busy=false;
-                ui.backup_sync.failed=upload.is_err();
-                ui.backup_sync.message=match upload {
-                    Ok(t)=>format!("可选备份包已保存：{}；WebDAV对象{}个，上传{}字节，下载{}字节",path.display(),t.objects,t.uploaded,t.downloaded),
-                    Err(e)=>format!("WebDAV 上传失败：{e:#}；本地备份包已保存：{}",path.display()),
+            let Some(config) = remote else {
+                return;
+            };
+            let upload = cx
+                .background_executor()
+                .spawn(async move { webdav_sync::upload_bundle(&config, &loaded) })
+                .await;
+            let _ = weak.update(cx, |ui, cx| {
+                ui.backup_sync.busy = false;
+                ui.backup_sync.failed = upload.is_err();
+                ui.backup_sync.message = match upload {
+                    Ok(t) => format!(
+                        "可选备份包已保存：{}；WebDAV对象{}个，上传{}字节，下载{}字节",
+                        path.display(),
+                        t.objects,
+                        t.uploaded,
+                        t.downloaded
+                    ),
+                    Err(e) => format!(
+                        "WebDAV 上传失败：{e:#}；本地备份包已保存：{}",
+                        path.display()
+                    ),
                 };
                 cx.notify();
             });
-        }).detach();cx.notify();
+        })
+        .detach();
+        cx.notify();
     }
-    fn preview_backup_bundle(&mut self,remote:bool,cx:&mut Context<Self>){
-        if self.sync_disabled(cx){return;}
-        let path=self.backup_sync.local.read(cx).value().to_string();let path=if path.trim().is_empty(){self.backup_sync.last_path.clone()}else{path};let name=self.backup_sync.remote.read(cx).value().to_string();
-        let config=self.webdav.saved.as_ref().map(|s|s.config.clone());if remote && (config.is_none() || self.webdav.dirty(cx) || !self.webdav.network_ready()){return;}
-        self.backup_sync.busy=true;self.backup_sync.prepared=None;
-        let task=cx.background_executor().spawn(async move{if remote{webdav_sync::download_bundle(&config.unwrap(),name.trim())}else{bundle::read(std::path::Path::new(path.trim()))}});
-        cx.spawn(async move|weak,cx|{let result=task.await;let _=weak.update(cx,|ui,cx|{ui.backup_sync.busy=false;match result{Ok(loaded)=>{ui.backup_sync.prepared=Some(Plan::Bundle(loaded));ui.backup_sync.message="包已校验；请核对组件后确认应用，未包含的组件保持不变。".into();ui.backup_sync.failed=false;},Err(e)=>{ui.backup_sync.message=format!("备份预览失败，本机未应用：{e:#}");ui.backup_sync.failed=true;}}cx.notify();});}).detach();cx.notify();
-    }
-    fn prepare_device_sync(&mut self,cx:&mut Context<Self>){
-        if self.sync_disabled(cx) || self.webdav.dirty(cx) || !self.webdav.network_ready(){return;}
-        let Some(config)=self.webdav.saved.as_ref().map(|s|s.config.clone())else{return;};
-        self.backup_sync.busy=true;self.backup_sync.prepared=None;
-        let task=cx.background_executor().spawn(async move{webdav_sync::prepare(&config,&store::dir())});
-        cx.spawn(async move|weak,cx|{let result=task.await;let _=weak.update(cx,|ui,cx|{ui.backup_sync.busy=false;match result{Ok(prepared)=>{ui.backup_sync.prepared=Some(Plan::Sync(prepared));ui.backup_sync.message="远端清单已校验/条件发布；本机尚未应用，请确认暂停后合并。".into();ui.backup_sync.failed=false;},Err(e)=>{ui.backup_sync.message=format!("同步准备失败，本机未应用：{e:#}");ui.backup_sync.failed=true;}}cx.notify();});}).detach();cx.notify();
-    }
-    fn begin_backup_sync_apply(&mut self,cx:&mut Context<Self>){
-        if self.sync_disabled(cx) || self.backup_sync.prepared.is_none(){return;}
-        self.restore_busy=true;self.restore=LedgerRestore::StayPaused;self.resume_at=None;self.backup_sync.waiting=true;
-        if let Some(runner)=&self.runner{runner.stop();self.stopping=true;}
-        self.medal_panel.update(cx,|p,cx|p.stop(cx));
-        self.backup_sync.message="正在暂停监控与勋章任务，等待全部读写完成…".into();cx.notify();
-    }
-    pub(in crate::ui) fn advance_backup_sync(&mut self,window:&mut Window,cx:&mut Context<Self>){
-        if !self.backup_sync.waiting || self.backup_sync.applying || self.data_directory_gate(cx).blocks_restore(){return;}
-        let Some(plan)=self.backup_sync.prepared.take()else{return;};
-        self.backup_sync.waiting=false;self.backup_sync.applying=true;self.backup_sync.busy=true;
-        drop(self.recovered.take());self.history_reader=Default::default();self.clear_history();self.last_records_revision=u64::MAX;self.last_record_page=None;self.record_snapshot=None;
-        let task=cx.background_executor().spawn(async move{
-            let dir=store::dir();let result=match plan{Plan::Bundle(loaded)=>bundle::apply(&dir,&loaded),Plan::Sync(p)=>sync::apply(&dir,&p.data),Plan::Resolve(c,right)=>sync::resolve(&dir,&c,right)};
-            let poisoned=dir.join("bundle-recovery.json").exists();(result,poisoned)
+    fn preview_backup_bundle(&mut self, remote: bool, cx: &mut Context<Self>) {
+        if self.sync_disabled(cx) {
+            return;
+        }
+        let path = self.backup_sync.local.read(cx).value().to_string();
+        let path = if path.trim().is_empty() {
+            self.backup_sync.last_path.clone()
+        } else {
+            path
+        };
+        let name = self.backup_sync.remote.read(cx).value().to_string();
+        let config = self.webdav.saved.as_ref().map(|s| s.config.clone());
+        if remote && (config.is_none() || self.webdav.dirty(cx) || !self.webdav.network_ready()) {
+            return;
+        }
+        self.backup_sync.busy = true;
+        self.backup_sync.prepared = None;
+        let task = cx.background_executor().spawn(async move {
+            if remote {
+                webdav_sync::download_bundle(&config.unwrap(), name.trim())
+            } else {
+                bundle::read(std::path::Path::new(path.trim()))
+            }
         });
-        let weak=cx.weak_entity();window.spawn(cx,async move|cx|{let (result,poisoned)=task.await;let _=cx.update(|window,cx|weak.update(cx,|ui,cx|{
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |ui, cx| {
+                ui.backup_sync.busy = false;
+                match result {
+                    Ok(loaded) => {
+                        ui.backup_sync.prepared = Some(Plan::Bundle(loaded));
+                        ui.backup_sync.message =
+                            "包已校验；请核对组件后确认应用，未包含的组件保持不变。".into();
+                        ui.backup_sync.failed = false;
+                    }
+                    Err(e) => {
+                        ui.backup_sync.message = format!("备份预览失败，本机未应用：{e:#}");
+                        ui.backup_sync.failed = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn prepare_device_sync(&mut self, cx: &mut Context<Self>) {
+        if self.sync_disabled(cx) || self.webdav.dirty(cx) || !self.webdav.network_ready() {
+            return;
+        }
+        let Some(config) = self.webdav.saved.as_ref().map(|s| s.config.clone()) else {
+            return;
+        };
+        self.backup_sync.busy = true;
+        self.backup_sync.prepared = None;
+        let task = cx
+            .background_executor()
+            .spawn(async move { webdav_sync::prepare(&config, &store::dir()) });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |ui, cx| {
+                ui.backup_sync.busy = false;
+                match result {
+                    Ok(prepared) => {
+                        ui.backup_sync.prepared = Some(Plan::Sync(prepared));
+                        ui.backup_sync.message =
+                            "远端清单已校验/条件发布；本机尚未应用，请确认暂停后合并。".into();
+                        ui.backup_sync.failed = false;
+                    }
+                    Err(e) => {
+                        ui.backup_sync.message = format!("同步准备失败，本机未应用：{e:#}");
+                        ui.backup_sync.failed = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn begin_backup_sync_apply(&mut self, cx: &mut Context<Self>) {
+        if self.sync_disabled(cx) || self.backup_sync.prepared.is_none() {
+            return;
+        }
+        self.restore_busy = true;
+        self.restore = LedgerRestore::StayPaused;
+        self.resume_at = None;
+        self.backup_sync.waiting = true;
+        if let Some(runner) = &self.runner {
+            runner.stop();
+            self.stopping = true;
+        }
+        self.medal_panel.update(cx, |p, cx| p.stop(cx));
+        self.backup_sync.message = "正在暂停监控与勋章任务，等待全部读写完成…".into();
+        cx.notify();
+    }
+    pub(in crate::ui) fn advance_backup_sync(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.backup_sync.waiting
+            || self.backup_sync.applying
+            || self.data_directory_gate(cx).blocks_restore()
+        {
+            return;
+        }
+        let Some(plan) = self.backup_sync.prepared.take() else {
+            return;
+        };
+        self.backup_sync.waiting = false;
+        self.backup_sync.applying = true;
+        self.backup_sync.busy = true;
+        drop(self.recovered.take());
+        self.history_reader = Default::default();
+        self.clear_history();
+        self.last_records_revision = u64::MAX;
+        self.last_record_page = None;
+        self.record_snapshot = None;
+        let task = cx.background_executor().spawn(async move {
+            let dir = store::dir();
+            let result = match plan {
+                Plan::Bundle(loaded) => bundle::apply(&dir, &loaded),
+                Plan::Sync(p) => sync::apply(&dir, &p.data),
+                Plan::Resolve(c, right) => sync::resolve(&dir, &c, right),
+            };
+            let poisoned = dir.join("bundle-recovery.json").exists();
+            (result, poisoned)
+        });
+        let weak = cx.weak_entity();
+        window.spawn(cx,async move|cx|{let (result,poisoned)=task.await;let _=cx.update(|window,cx|weak.update(cx,|ui,cx|{
             ui.backup_sync.busy=false;ui.backup_sync.applying=false;
             if poisoned{ui.backup_sync.poisoned=true;ui.backup_sync.failed=true;ui.backup_sync.message="整包提交未完成，已锁住后续业务写入。保留数据目录并重启，程序将在任何业务连接打开前按恢复记录回滚。".into();cx.notify();return;}
             match result{Ok(summary)=>{ui.backup_sync.message=format!("本机合并已提交：新增{}条，更新{}条，待处理冲突{}项。{}正在重载，监控保持暂停。",summary.inserted,summary.changed,summary.conflicts,summary.rollback.map(|p|format!("完整回滚副本：{}。",p.display())).unwrap_or_else(||"完整回滚副本已保留在backups目录。".into()));ui.backup_sync.conflict_count=summary.conflicts;ui.backup_sync.failed=false;},Err(e)=>{ui.backup_sync.message=format!("应用失败或已回滚，正在重载当前本机数据，监控保持暂停：{e:#}");ui.backup_sync.failed=true;}}
@@ -187,25 +610,81 @@ impl LotteryApp {
             })();
             if let Err(e)=reload{ui.backup_sync.message=format!("数据处理已结束，但界面重载失败：{e:#}。监控保持暂停；请重启后核对，不要再次应用。");ui.backup_sync.failed=true;ui.backup_sync.poisoned=true;cx.notify();return;}
             ui.backup_sync.reloading=true;ui.restore_reloading=true;ui.restore_ledger(cx);cx.notify();
-        }));}).detach();cx.notify();
+        }));}).detach();
+        cx.notify();
     }
-    fn refresh_sync_conflicts(&mut self,page:usize,cx:&mut Context<Self>){
-        if self.sync_disabled(cx){return;}self.backup_sync.busy=true;
-        let task=cx.background_executor().spawn(async move{sync::conflicts(&store::dir(),page)});
-        cx.spawn(async move|weak,cx|{let result=task.await;let _=weak.update(cx,|ui,cx|{ui.backup_sync.busy=false;match result{Ok((rows,total))=>{ui.backup_sync.conflicts=rows;ui.backup_sync.conflict_count=total;ui.backup_sync.conflict_page=page;},Err(e)=>{ui.backup_sync.message=format!("读取冲突失败：{e:#}");ui.backup_sync.failed=true;}}cx.notify();});}).detach();cx.notify();
+    fn refresh_sync_conflicts(&mut self, page: usize, cx: &mut Context<Self>) {
+        if self.sync_disabled(cx) {
+            return;
+        }
+        self.backup_sync.busy = true;
+        let task = cx
+            .background_executor()
+            .spawn(async move { sync::conflicts(&store::dir(), page) });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |ui, cx| {
+                ui.backup_sync.busy = false;
+                match result {
+                    Ok((rows, total)) => {
+                        ui.backup_sync.conflicts = rows;
+                        ui.backup_sync.conflict_count = total;
+                        ui.backup_sync.conflict_page = page;
+                    }
+                    Err(e) => {
+                        ui.backup_sync.message = format!("读取冲突失败：{e:#}");
+                        ui.backup_sync.failed = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 }
-fn http_warning(config:Option<&crate::webdav::Config>)->Option<&'static str>{
-    let config=config?;
-    if config.parse_endpoint().ok()?.scheme()!="http"{return None;}
-    Some(if config.endpoint().is_ok(){"已保存 HTTP 地址是字面回环 IP；只连接本机且会绕过代理，但回环 HTTP 仍未加密，凭据和数据以明文传输。敏感数据建议使用可信本机服务。"}else if config.username.is_empty(){"已保存的旧 WebDAV HTTP 配置仍保留且可编辑，但备份与同步网络功能已停用。请改用 HTTPS 并保存。"}else{"已保存的旧 WebDAV HTTP 配置仍保留且可编辑，但用户名、密码、备份与同步网络功能已停用。请改用 HTTPS 并保存。"})
+fn http_warning(config: Option<&crate::webdav::Config>) -> Option<&'static str> {
+    let config = config?;
+    if config.parse_endpoint().ok()?.scheme() != "http" {
+        return None;
+    }
+    Some(if config.endpoint().is_ok() {
+        "已保存 HTTP 地址是字面回环 IP；只连接本机且会绕过代理，但回环 HTTP 仍未加密，凭据和数据以明文传输。敏感数据建议使用可信本机服务。"
+    } else if config.username.is_empty() {
+        "已保存的旧 WebDAV HTTP 配置仍保留且可编辑，但备份与同步网络功能已停用。请改用 HTTPS 并保存。"
+    } else {
+        "已保存的旧 WebDAV HTTP 配置仍保留且可编辑，但用户名、密码、备份与同步网络功能已停用。请改用 HTTPS 并保存。"
+    })
 }
-fn component_label(kind:&str)->&str{match kind{"records"=>"记录/跟进","medals"=>"勋章缓存/摘要","configuration"=>"普通配置","preferences"=>"界面偏好",_=>"未知"}}
-fn conflict_description(domain:&str,payload:&str)->String{
-    let Ok(v)=serde_json::from_str::<serde_json::Value>(payload)else{return "内容无法显示，请先保留备份".into();};
-    if domain=="claim"{format!("阶段{}；备注{}",v["stage"],v["note"].as_str().unwrap_or(""))}else{format!("{}；状态{}；{}",v["title"].as_str().unwrap_or(""),v["status"].as_str().unwrap_or(""),v["detail"].as_str().unwrap_or(""))}
+fn component_label(kind: &str) -> &str {
+    match kind {
+        "records" => "记录/跟进",
+        "medals" => "勋章缓存/摘要",
+        "configuration" => "普通配置",
+        "preferences" => "界面偏好",
+        _ => "未知",
+    }
+}
+fn conflict_description(domain: &str, payload: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return "内容无法显示，请先保留备份".into();
+    };
+    if domain == "claim" {
+        format!(
+            "阶段{}；备注{}",
+            v["stage"],
+            v["note"].as_str().unwrap_or("")
+        )
+    } else {
+        format!(
+            "{}；状态{}；{}",
+            v["title"].as_str().unwrap_or(""),
+            v["status"].as_str().unwrap_or(""),
+            v["detail"].as_str().unwrap_or("")
+        )
+    }
 }
 
 #[cfg(test)]
-#[path="ui_backup_sync_tests.rs"]
+#[path = "ui_backup_sync_tests.rs"]
 mod tests;

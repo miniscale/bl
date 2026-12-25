@@ -559,7 +559,7 @@ fn quarantine_and_install(
 }
 
 // 同卷更名，不允许覆盖校验后新出现的文件。
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     let wide = |path: &Path| {
         path.as_os_str()
             .encode_wide()

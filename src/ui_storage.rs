@@ -66,6 +66,9 @@ impl Usage {
             ("avatars" | "live-avatars", _) => &mut self.avatars,
             ("WebLogin", _) => &mut self.web,
             ("exports", _) | ("export-config.json", 0) => &mut self.exports,
+            (file, 0) if file.starts_with("export-config-") && file.ends_with(".json") => {
+                &mut self.exports
+            }
             ("backups", 1) if bytes > 0 => {
                 if let Some(stamp) = backup_stamp(name) {
                     self.copies += 1;
@@ -373,6 +376,7 @@ pub(super) mod tests {
             ("WebLogin/profile/cache", 25),
             ("exports/logs.csv", 12),
             ("export-config.json", 6),
+            ("export-config-20261225-204353.json", 7),
             ("backups/data-10000000000.db", 9),
             ("backups/data-9000000000.db", 11),
             ("backups/data-20000000000.partial", 4),
@@ -392,7 +396,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             (snapshot.web, snapshot.exports, snapshot.other),
-            (25, 18, 22)
+            (25, 25, 22)
         );
         assert_eq!((snapshot.copies, snapshot.backups), (2, 20));
         assert_eq!(snapshot.latest_manual, Some((10_000_000_000, 9)));

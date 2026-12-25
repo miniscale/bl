@@ -1,7 +1,13 @@
 //! 独立运行的离线隐藏窗口回归；采样真实 prepaint 文字，不使用固定 root 尺寸。
 use super::{preview, DashboardPanel, LotteryApp, Page};
-use gpui_kit::{point, px, size, App, AppContext, Bounds, Entity, Pixels, Window, WindowBounds, WindowOptions};
-use std::{cell::{Cell, RefCell}, rc::Rc, time::Duration};
+use gpui_kit::{
+    point, px, size, App, AppContext, Bounds, Entity, Pixels, Window, WindowBounds, WindowOptions,
+};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
 
 thread_local! {
     pub(super) static ACTIVE: Cell<bool> = const { Cell::new(false) };
@@ -23,16 +29,23 @@ fn draw(window: &mut Window, cx: &mut App) {
 
 fn key(value: &'static str, window: &mut Window, cx: &mut App) {
     use gpui_kit::{KeyDownEvent, Keystroke, PlatformInput};
-    window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
-        keystroke: Keystroke::parse(value).unwrap(), is_held: false, prefer_character_input: false,
-    }), cx);
+    window.dispatch_event(
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke::parse(value).unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        }),
+        cx,
+    );
     draw(window, cx);
 }
 
 fn inside(inner: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
     let tolerance = px(1.);
-    inner.left() >= outer.left() - tolerance && inner.right() <= outer.right() + tolerance
-        && inner.top() >= outer.top() - tolerance && inner.bottom() <= outer.bottom() + tolerance
+    inner.left() >= outer.left() - tolerance
+        && inner.right() <= outer.right() + tolerance
+        && inner.top() >= outer.top() - tolerance
+        && inner.bottom() <= outer.bottom() + tolerance
 }
 
 // 只验收落在实际列表视口内的行；测量行和被虚拟列表部分裁剪的行不能冒充可见文字。
@@ -40,47 +53,111 @@ fn check_visible(app: &Entity<LotteryApp>, window: &mut Window, cx: &mut App) ->
     draw(window, cx);
     let viewport = app.read(cx).room_scroll.0.borrow().base_handle.bounds();
     let actual = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
-    assert!(viewport.size.height > px(30.) && inside(viewport, actual), "真实列表视口 {viewport:?} / {actual:?}");
+    assert!(
+        viewport.size.height > px(30.) && inside(viewport, actual),
+        "真实列表视口 {viewport:?} / {actual:?}"
+    );
     let rows = ROWS.with_borrow(Clone::clone);
     let text = TEXT.with_borrow(Clone::clone);
     let header = HEADER.with_borrow(Clone::clone);
-    assert_eq!(header.len(), 6, "表头必须为 主播/标题/开播时间/直播状态/连接/操作 六列：{header:?}");
-    assert!(header[0].right() <= header[1].left() + px(1.) && header[1].right() <= header[2].left() + px(1.),
-        "表头标题列与开播时间列必须分开且不重叠：{header:?}");
-    assert!(header[1].size.width > px(0.), "表头标题列必须有宽度：{header:?}");
+    assert_eq!(
+        header.len(),
+        6,
+        "表头必须为 主播/标题/开播时间/直播状态/连接/操作 六列：{header:?}"
+    );
+    assert!(
+        header[0].right() <= header[1].left() + px(1.)
+            && header[1].right() <= header[2].left() + px(1.),
+        "表头标题列与开播时间列必须分开且不重叠：{header:?}"
+    );
+    assert!(
+        header[1].size.width > px(0.),
+        "表头标题列必须有宽度：{header:?}"
+    );
     let mut visible = Vec::new();
     for (source, cells) in rows {
-        assert_eq!(cells.len(), 5, "{source} 直播间行必须包含 信息/时间/状态/连接/操作 五列");
+        assert_eq!(
+            cells.len(),
+            5,
+            "{source} 直播间行必须包含 信息/时间/状态/连接/操作 五列"
+        );
         let info = cells[0];
-        if !inside(info, viewport) { continue; }
-        let snapshot = app.read(cx).rooms.iter().find(|row| row.source == source).unwrap();
-        let time = if snapshot.live == Some(1) { snapshot.live_time.as_deref().unwrap_or("—") } else { "—" };
-        let column = cells[1];
-        let (_, painted) = text.iter().find(|(label, bounds)| label == time
-            && bounds.iter().any(|bound| bound.size.width > px(0.) && bound.size.height > px(0.) && inside(*bound, column)))
-            .unwrap_or_else(|| panic!("时间未完整绘制：{source} {time} column={column:?} samples={text:?}"));
-        assert!(painted.iter().all(|bound| inside(*bound, column)), "时间文字超出列：{painted:?} / {column:?}");
-        assert!(painted.iter().all(|bound| !inside(*bound, info)), "开播时间必须与主播/标题列分开：{painted:?} / {info:?}");
-        // 标题从信息列内开始绘制，不与开播时间列重叠。
-        let (_, title_bounds) = text.iter().find(|(label, _)| label.starts_with("非常长的直播标题"))
-            .unwrap_or_else(|| panic!("标题未绘制：{source} samples={text:?}"));
-        assert!(title_bounds.iter().any(|bound| bound.left() >= info.left() - px(1.) && bound.left() < column.left()),
-            "标题必须位于信息列且与开播时间分列：{title_bounds:?} / info={info:?} time={column:?}");
-        // 表头「开播时间」单元格（第 3 列）与数据行时间列左缘对齐，确认是同一独立列。
-        assert!((header[2].left() - column.left()).abs() <= px(2.),
-            "开播时间表头未与时间列对齐：{:?} / column={column:?}", header[2]);
-        assert!((header[1].left() - info.left()).abs() <= px(30.) || header[1].left() < column.left(),
-            "标题表头必须在时间列左侧：{header:?} / info={info:?} time={column:?}");
-        for pair in cells.windows(2) {
-            assert!(pair[0].right() <= pair[1].left() + px(1.), "各列互相覆盖：{cells:?}");
+        if !inside(info, viewport) {
+            continue;
         }
-        assert!(cells.iter().all(|bound| bound.left() >= viewport.left() && bound.right() <= viewport.right() + px(1.)),
-            "列超出视口：{cells:?} / {viewport:?}");
+        let snapshot = app
+            .read(cx)
+            .rooms
+            .iter()
+            .find(|row| row.source == source)
+            .unwrap();
+        let time = if snapshot.live == Some(1) {
+            snapshot.live_time.as_deref().unwrap_or("—")
+        } else {
+            "—"
+        };
+        let column = cells[1];
+        let (_, painted) = text
+            .iter()
+            .find(|(label, bounds)| {
+                label == time
+                    && bounds.iter().any(|bound| {
+                        bound.size.width > px(0.)
+                            && bound.size.height > px(0.)
+                            && inside(*bound, column)
+                    })
+            })
+            .unwrap_or_else(|| {
+                panic!("时间未完整绘制：{source} {time} column={column:?} samples={text:?}")
+            });
+        assert!(
+            painted.iter().all(|bound| inside(*bound, column)),
+            "时间文字超出列：{painted:?} / {column:?}"
+        );
+        assert!(
+            painted.iter().all(|bound| !inside(*bound, info)),
+            "开播时间必须与主播/标题列分开：{painted:?} / {info:?}"
+        );
+        // 标题从信息列内开始绘制，不与开播时间列重叠。
+        let (_, title_bounds) = text
+            .iter()
+            .find(|(label, _)| label.starts_with("非常长的直播标题"))
+            .unwrap_or_else(|| panic!("标题未绘制：{source} samples={text:?}"));
+        assert!(
+            title_bounds
+                .iter()
+                .any(|bound| bound.left() >= info.left() - px(1.) && bound.left() < column.left()),
+            "标题必须位于信息列且与开播时间分列：{title_bounds:?} / info={info:?} time={column:?}"
+        );
+        // 表头「开播时间」单元格（第 3 列）与数据行时间列左缘对齐，确认是同一独立列。
+        assert!(
+            (header[2].left() - column.left()).abs() <= px(2.),
+            "开播时间表头未与时间列对齐：{:?} / column={column:?}",
+            header[2]
+        );
+        assert!(
+            (header[1].left() - info.left()).abs() <= px(30.) || header[1].left() < column.left(),
+            "标题表头必须在时间列左侧：{header:?} / info={info:?} time={column:?}"
+        );
+        for pair in cells.windows(2) {
+            assert!(
+                pair[0].right() <= pair[1].left() + px(1.),
+                "各列互相覆盖：{cells:?}"
+            );
+        }
+        assert!(
+            cells.iter().all(|bound| bound.left() >= viewport.left()
+                && bound.right() <= viewport.right() + px(1.)),
+            "列超出视口：{cells:?} / {viewport:?}"
+        );
         visible.push(source);
     }
     visible.sort_unstable();
     visible.dedup();
-    assert!(!visible.is_empty(), "必须有真实可见行：viewport={viewport:?}, text={text:?}");
+    assert!(
+        !visible.is_empty(),
+        "必须有真实可见行：viewport={viewport:?}, text={text:?}"
+    );
     visible
 }
 
@@ -244,7 +321,10 @@ fn hidden_live_time_real_viewport_draw_scroll_refresh_expand_and_close() {
             cx.update(|cx| cx.quit());
         }).detach();
     });
-    assert!(finished.get(), "GUI异步任务未到完成哨兵，不能将事件循环提前退出视作通过");
+    assert!(
+        finished.get(),
+        "GUI异步任务未到完成哨兵，不能将事件循环提前退出视作通过"
+    );
     assert!(closed.get(), "隐藏原生窗口未关闭");
     let error = report.borrow_mut().take();
     assert!(error.is_none(), "{}", error.unwrap_or_default());

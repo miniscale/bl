@@ -2,13 +2,17 @@
 use super::{badge, col, dialog_scroll_area, empty, row, text, LotteryApp};
 use crate::database::claims::{self as db, Claim, ClaimPage, Entry, Stage, PAGE_SIZE};
 use crate::ledger::Record;
+use crate::store;
 use crate::ui::{data_reads, feature_host::ClaimsHost};
 use crate::ui_layout::Palette;
-use crate::store;
 use anyhow::Result;
 use gpui_kit::{
-    component::{button::{Button, ButtonVariants}, input::{Input, InputState}, ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _},
     assets::IconName,
+    component::{
+        button::{Button, ButtonVariants},
+        input::{Input, InputState},
+        ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    },
     prelude::*,
     *,
 };
@@ -115,74 +119,80 @@ impl Panel {
 type Handle = Rc<RefCell<Panel>>;
 
 // 首次打开由 host 在准入后传入读取租约；Panel/Editor 仍由弹窗独立持有。
-pub(in crate::ui) fn open(direct: Option<Record>, host: ClaimsHost, lease: data_reads::Lease, window: &mut Window, cx: &mut Context<LotteryApp>) {
-        let state = Rc::new(RefCell::new(Panel {
-            direct: direct.is_some(),
-            selected: direct,
-            ..Default::default()
-        }));
-        start_load(&state, None, 0, false, lease, window, cx);
-        window.open_dialog(cx, move |dialog, window, cx| {
-            let p = Palette::new(cx);
-            let panel = state.borrow();
-            let max_height = window.viewport_size().height * 0.54;
-            let dialog = dialog
-                .title("中奖跟进")
-                .width((cx.theme().font_size * 46.).min(window.viewport_size().width * 0.92));
-            if let Some(editor) = &panel.editor {
-                // 编辑期间只允许显式放弃草稿。提交时同时锁定输入和退出操作。
-                return dialog
-                    .close_button(false)
-                    .keyboard(false)
-                    .overlay_closable(false)
-                    .child(dialog_scroll_area(
-                        "claim-editor",
-                        &editor.scroll,
-                        max_height,
-                        editor_body(&state, editor, panel.busy, p),
-                    ))
-                    .when_some(panel.error.clone(), |d, msg| {
-                        d.child(text(msg).text_sm().text_color(p.danger))
-                    })
-                    .footer(editor_footer(&state, &panel, host.clone()));
-            }
-            let mut body = col().text_sm().gap_2().pr_3();
-            if panel.saved {
-                body = body.child(text("跟进已保存到本机").text_color(p.green));
-            }
-            if let Some(message) = &panel.error {
-                body = body.child(text(message.clone()).text_color(p.danger));
-            } else if panel.busy {
-                body = body.child(text("正在读取中奖记录…").text_color(p.muted));
-            } else if let Some(list) = &panel.list {
-                if list.rows.is_empty() {
-                    body = body.child(empty(
-                        "暂无匹配的中奖记录",
-                        if panel.filter.is_some() {
-                            "可切换到「全部」查看其他状态。"
-                        } else {
-                            "本机账本中确认中奖的记录会显示在这里。"
-                        },
-                        IconName::Trophy,
-                        p,
-                    ));
-                }
-                for (index, entry) in list.rows.iter().enumerate() {
-                    body = body.child(claim_row(&state, index, entry, p, host.clone()));
-                }
-            }
-            dialog
-                .when(panel.selected.is_none(), |d| {
-                    d.child(filters(&state, &panel, host.clone()))
-                })
+pub(in crate::ui) fn open(
+    direct: Option<Record>,
+    host: ClaimsHost,
+    lease: data_reads::Lease,
+    window: &mut Window,
+    cx: &mut Context<LotteryApp>,
+) {
+    let state = Rc::new(RefCell::new(Panel {
+        direct: direct.is_some(),
+        selected: direct,
+        ..Default::default()
+    }));
+    start_load(&state, None, 0, false, lease, window, cx);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let p = Palette::new(cx);
+        let panel = state.borrow();
+        let max_height = window.viewport_size().height * 0.54;
+        let dialog = dialog
+            .title("中奖跟进")
+            .width((cx.theme().font_size * 46.).min(window.viewport_size().width * 0.92));
+        if let Some(editor) = &panel.editor {
+            // 编辑期间只允许显式放弃草稿。提交时同时锁定输入和退出操作。
+            return dialog
+                .close_button(false)
+                .keyboard(false)
+                .overlay_closable(false)
                 .child(dialog_scroll_area(
-                    "claims-list",
-                    &panel.scroll,
+                    "claim-editor",
+                    &editor.scroll,
                     max_height,
-                    body,
+                    editor_body(&state, editor, panel.busy, p),
                 ))
-        .footer(list_footer(&state, &panel, p, host.clone()))
-        });
+                .when_some(panel.error.clone(), |d, msg| {
+                    d.child(text(msg).text_sm().text_color(p.danger))
+                })
+                .footer(editor_footer(&state, &panel, host.clone()));
+        }
+        let mut body = col().text_sm().gap_2().pr_3();
+        if panel.saved {
+            body = body.child(text("跟进已保存到本机").text_color(p.green));
+        }
+        if let Some(message) = &panel.error {
+            body = body.child(text(message.clone()).text_color(p.danger));
+        } else if panel.busy {
+            body = body.child(text("正在读取中奖记录…").text_color(p.muted));
+        } else if let Some(list) = &panel.list {
+            if list.rows.is_empty() {
+                body = body.child(empty(
+                    "暂无匹配的中奖记录",
+                    if panel.filter.is_some() {
+                        "可切换到「全部」查看其他状态。"
+                    } else {
+                        "本机账本中确认中奖的记录会显示在这里。"
+                    },
+                    IconName::Trophy,
+                    p,
+                ));
+            }
+            for (index, entry) in list.rows.iter().enumerate() {
+                body = body.child(claim_row(&state, index, entry, p, host.clone()));
+            }
+        }
+        dialog
+            .when(panel.selected.is_none(), |d| {
+                d.child(filters(&state, &panel, host.clone()))
+            })
+            .child(dialog_scroll_area(
+                "claims-list",
+                &panel.scroll,
+                max_height,
+                body,
+            ))
+            .footer(list_footer(&state, &panel, p, host.clone()))
+    });
 }
 
 // 单个弹窗一次只受理一个请求。弱引用防止已关闭弹窗的结果影响下一次打开。
@@ -197,16 +207,25 @@ fn load(
     window: &mut Window,
     cx: &mut App,
 ) {
-    if state.borrow().busy || state.borrow().editor.is_some() { return; }
+    if state.borrow().busy || state.borrow().editor.is_some() {
+        return;
+    }
     let lease = host.begin_read(cx);
-    let Some(lease) = lease else { return; };
+    let Some(lease) = lease else {
+        return;
+    };
     start_load(state, filter, page, saved, lease, window, cx);
 }
 
 // 租约先于 Loading 与旧页清理取得；后台查询的连接在函数返回时释放，随后才归还租约。
 fn start_load(
-    state: &Handle, filter: Option<Stage>, page: usize, saved: bool,
-    lease: data_reads::Lease, window: &mut Window, cx: &mut App,
+    state: &Handle,
+    filter: Option<Stage>,
+    page: usize,
+    saved: bool,
+    lease: data_reads::Lease,
+    window: &mut Window,
+    cx: &mut App,
 ) {
     let mut panel = state.borrow_mut();
     if panel.busy || panel.editor.is_some() {
@@ -302,7 +321,9 @@ fn save(state: &Handle, host: ClaimsHost, window: &mut Window, cx: &mut App) {
                 let needs_read = result.is_ok() && !state.borrow().direct;
                 let lease = if needs_read {
                     host.begin_read(cx)
-                } else { None };
+                } else {
+                    None
+                };
                 if needs_read && lease.is_none() {
                     let mut panel = state.borrow_mut();
                     panel.busy = false;
@@ -313,7 +334,15 @@ fn save(state: &Handle, host: ClaimsHost, window: &mut Window, cx: &mut App) {
                 }
                 let refresh = state.borrow_mut().finish_save(result);
                 if let Some((filter, page)) = refresh {
-                    start_load(&state, filter, page, true, lease.expect("列表刷新必须持有读取租约"), window, cx);
+                    start_load(
+                        &state,
+                        filter,
+                        page,
+                        true,
+                        lease.expect("列表刷新必须持有读取租约"),
+                        window,
+                        cx,
+                    );
                 } else {
                     window.refresh();
                 }
@@ -444,7 +473,13 @@ fn summary(entry: &Entry, p: Palette, compact: bool) -> Div {
         })
 }
 
-fn claim_row(state: &Handle, index: usize, entry: &Entry, p: Palette, host: ClaimsHost) -> Stateful<Div> {
+fn claim_row(
+    state: &Handle,
+    index: usize,
+    entry: &Entry,
+    p: Palette,
+    host: ClaimsHost,
+) -> Stateful<Div> {
     let stage = entry.claim.stage;
     let tone = match stage {
         Stage::Pending => p.amber,
@@ -483,7 +518,9 @@ fn claim_row(state: &Handle, index: usize, entry: &Entry, p: Palette, host: Clai
                         .accessibility_label(format!("跟进本机中奖记录 #{}", entry.seq))
                         .on_click(move |_, w, cx| {
                             let lease = host.begin_read(cx);
-                            let Some(lease) = lease else { return; };
+                            let Some(lease) = lease else {
+                                return;
+                            };
                             let mut panel = state.borrow_mut();
                             if !panel.select_row(index, seq) {
                                 return;
@@ -589,15 +626,41 @@ fn editor_footer(state: &Handle, panel: &Panel, host: ClaimsHost) -> Div {
 }
 
 #[cfg(test)]
-pub(in crate::ui) fn check_restore_rejects_reads(owner: &WeakEntity<LotteryApp>, window: &mut Window, cx: &mut App) {
+pub(in crate::ui) fn check_restore_rejects_reads(
+    owner: &WeakEntity<LotteryApp>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let host = ClaimsHost::new(owner.clone());
-    let record = Record { uid: 42, room: 8, kind: "red".into(), id: 1,
-        title: "奖品".into(), status: "win".into(), detail: String::new(),
-        end: 1, updated: 2, info: Default::default() };
-    let entry = Entry { seq: 20, record, claim: Claim { stage: Stage::Waiting, note: "保留原备注".into() } };
+    let record = Record {
+        uid: 42,
+        room: 8,
+        kind: "red".into(),
+        id: 1,
+        title: "奖品".into(),
+        status: "win".into(),
+        detail: String::new(),
+        end: 1,
+        updated: 2,
+        info: Default::default(),
+    };
+    let entry = Entry {
+        seq: 20,
+        record,
+        claim: Claim {
+            stage: Stage::Waiting,
+            note: "保留原备注".into(),
+        },
+    };
     let state = Rc::new(RefCell::new(Panel {
-        filter: Some(Stage::Pending), page: 1, error: Some("保留原错误".into()),
-        list: Some(ClaimPage { rows: vec![entry.clone()], total: 13, page: 1 }),
+        filter: Some(Stage::Pending),
+        page: 1,
+        error: Some("保留原错误".into()),
+        list: Some(ClaimPage {
+            rows: vec![entry.clone()],
+            total: 13,
+            page: 1,
+        }),
         ..Default::default()
     }));
     let before = owner.update(cx, |ui, _| ui.data_reads.active()).unwrap();
@@ -616,7 +679,10 @@ pub(in crate::ui) fn check_restore_rejects_reads(owner: &WeakEntity<LotteryApp>,
     save(&state, host, window, cx);
     assert_eq!(input.read(cx).value().as_str(), "保留编辑草稿");
     assert!(state.borrow().editor.is_some() && !state.borrow().busy);
-    assert_eq!(owner.update(cx, |ui, _| ui.data_reads.active()).unwrap(), before);
+    assert_eq!(
+        owner.update(cx, |ui, _| ui.data_reads.active()).unwrap(),
+        before
+    );
 }
 
 #[cfg(test)]

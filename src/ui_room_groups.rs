@@ -1,8 +1,8 @@
 //! 房间标记只影响工作台显示。房间号始终取配置中的 source，避免短号解析后丢失标记。
 use super::*;
+use crate::room_filter::RoomRow;
 use crate::ui_layout::{RoomGroup, RoomLabel};
 use gpui_kit::component::checkbox::Checkbox;
-use crate::room_filter::RoomRow;
 use std::{cell::Cell, collections::BTreeSet};
 
 // 输入行已通过状态/关键词筛选，这里再叠加分组并稳定置顶，不重新创建房间或替换快照下标。
@@ -290,7 +290,13 @@ impl LotteryApp {
 
     // 再次确认房间仍在配置中；正式模式先保存 next，再替换内存，落盘失败保留旧标记与输入草稿。
     // 预览只改内存。新置顶时回到列表顶部，房间仍须满足当前筛选条件。编辑已置顶房间的备注会保留阅读位置。
-    pub(crate) fn save_room_label(&mut self, room: u64, group: &str, note: &str, pinned: bool) -> Result<()> {
+    pub(crate) fn save_room_label(
+        &mut self,
+        room: u64,
+        group: &str,
+        note: &str,
+        pinned: bool,
+    ) -> Result<()> {
         ensure!(self.config.rooms.contains(&room), "房间已移除");
         let mut next = self.ui_preferences.clone();
         set_label(&mut next, room, group, note, pinned)?;
@@ -315,7 +321,9 @@ impl LotteryApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{BTreeSet, Preferences, RoomGroup, RoomSnapshot, group_names, group_rows, set_label};
+    use super::{
+        group_names, group_rows, set_label, BTreeSet, Preferences, RoomGroup, RoomSnapshot,
+    };
     use crate::room_filter::Live;
 
     #[test]

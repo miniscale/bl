@@ -2,8 +2,15 @@
 use super::{feature_host, preview, LotteryApp, Page, RecordPage, ViewMode};
 use crate::ui_scroll::{BUILT_ITEMS, TEST_HEIGHT, TEST_WIDTH};
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::{point, px, size, App, AppContext, Bounds, Entity, ListOffset, Pixels, Window, WindowBounds, WindowOptions};
-use std::{cell::{Cell, RefCell}, rc::Rc, time::{Duration, Instant}};
+use gpui_kit::{
+    point, px, size, App, AppContext, Bounds, Entity, ListOffset, Pixels, Window, WindowBounds,
+    WindowOptions,
+};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 thread_local! {
     pub(super) static PAGE_BOUNDS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
@@ -16,8 +23,16 @@ thread_local! {
 }
 
 // 通过真实输入分派区分标题拖选与点击，并核实退出确认不会丢弃尚未关闭的详情弹窗。
-fn check_record_dialog(app: &Entity<LotteryApp>, mode: ViewMode, window: &mut Window, cx: &mut App) {
-    use gpui_kit::{base::TextSelection, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+fn check_record_dialog(
+    app: &Entity<LotteryApp>,
+    mode: ViewMode,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use gpui_kit::{
+        base::TextSelection, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+        PlatformInput,
+    };
     app.update(cx, |ui, cx| {
         ui.navigate(Page::History, window, cx);
         ui.set_record_view_mode(mode, cx);
@@ -28,8 +43,14 @@ fn check_record_dialog(app: &Entity<LotteryApp>, mode: ViewMode, window: &mut Wi
     }
     let state = &app.read(cx).record_scroll.state;
     let viewport = state.viewport_bounds();
-    let first_row = state.bounds_for_item(0).expect("首条记录应已在真实视口中绘制");
-    let first_entry = app.read(cx).panels.history.first()
+    let first_row = state
+        .bounds_for_item(0)
+        .expect("首条记录应已在真实视口中绘制");
+    let first_entry = app
+        .read(cx)
+        .panels
+        .history
+        .first()
         .expect("测试样例应提供历史记录");
     let record_id = first_entry.record.id.to_string();
     let headline = first_entry.headline();
@@ -43,17 +64,41 @@ fn check_record_dialog(app: &Entity<LotteryApp>, mode: ViewMode, window: &mut Wi
         "标题交互起点必须落在首条实际可见记录内：{start:?}, row={first_row:?}, viewport={viewport:?}");
     // 在同一段文字上先拖选再单击，验证行和卡片均能区分这两种操作。
     for drag in [true, false] {
-        let end = if drag { start + point(px(42.), px(0.)) } else { start };
+        let end = if drag {
+            start + point(px(42.), px(0.))
+        } else {
+            start
+        };
         for event in [
-            PlatformInput::MouseMove(MouseMoveEvent { position: start, ..Default::default() }),
-            PlatformInput::MouseDown(MouseDownEvent { position: start, button: MouseButton::Left, click_count: 1, ..Default::default() }),
-            PlatformInput::MouseMove(MouseMoveEvent { position: end, pressed_button: Some(MouseButton::Left), ..Default::default() }),
-            PlatformInput::MouseUp(MouseUpEvent { position: end, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: start,
+                ..Default::default()
+            }),
+            PlatformInput::MouseDown(MouseDownEvent {
+                position: start,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }),
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: end,
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+                position: end,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }),
         ] {
             window.dispatch_event(event, cx);
             if drag {
-                assert!(TextSelection::is_selectable_at(window.mouse_position(), window, cx),
-                    "{mode:?} 未命中记录标题 {:?}，视口 {viewport:?}", window.mouse_position());
+                assert!(
+                    TextSelection::is_selectable_at(window.mouse_position(), window, cx),
+                    "{mode:?} 未命中记录标题 {:?}，视口 {viewport:?}",
+                    window.mouse_position()
+                );
             }
             window.refresh();
             window.draw(cx).clear(cx);
@@ -61,15 +106,21 @@ fn check_record_dialog(app: &Entity<LotteryApp>, mode: ViewMode, window: &mut Wi
         if drag {
             assert!(TextSelection::has_selection(window, cx));
             let selected = TextSelection::selected_text(window, cx);
-            assert!(!selected.trim().is_empty() && headline.contains(selected.trim()),
-                "{mode:?} 拖选文本 {selected:?} 不属于首条记录标题 {headline:?}");
+            assert!(
+                !selected.trim().is_empty() && headline.contains(selected.trim()),
+                "{mode:?} 拖选文本 {selected:?} 不属于首条记录标题 {headline:?}"
+            );
         }
         assert_eq!(window.has_active_dialog(cx), !drag, "{mode:?} drag={drag}");
         if !drag {
-            let raw = window.debug_a11y_tree_json().expect("详情弹窗绘制后应有无障碍树");
-            let tree: serde_json::Value = serde_json::from_str(&raw)
-                .expect("详情弹窗无障碍树应为有效 JSON");
-            let values: Vec<&str> = tree["nodes"].as_object().into_iter()
+            let raw = window
+                .debug_a11y_tree_json()
+                .expect("详情弹窗绘制后应有无障碍树");
+            let tree: serde_json::Value =
+                serde_json::from_str(&raw).expect("详情弹窗无障碍树应为有效 JSON");
+            let values: Vec<&str> = tree["nodes"]
+                .as_object()
+                .into_iter()
                 .flat_map(|nodes| nodes.values())
                 .filter_map(|node| node["aria"]["value"].as_str())
                 .collect();
@@ -135,10 +186,19 @@ fn check_page_feedback(app: &Entity<LotteryApp>, window: &mut Window, cx: &mut A
         let mut view = crate::model::View::default();
         assert!(ui.native.is_none() && ui.tray.is_none() && !ui.config.notifications_enabled);
         let id = ui.shared.lock().unwrap().log_with_id("测试事件");
-        enqueue(&mut view, &ui.config, Kind::Stopped(id), "监控已停止", "测试事件");
+        enqueue(
+            &mut view,
+            &ui.config,
+            Kind::Stopped(id),
+            "监控已停止",
+            "测试事件",
+        );
         ui.preview = false;
         ui.dispatch_notice(view.notifications.pop_front().unwrap(), None, None, cx);
-        assert_eq!(ui.footer.current.as_ref().unwrap().target, Some(Target::Log(id)));
+        assert_eq!(
+            ui.footer.current.as_ref().unwrap().target,
+            Some(Target::Log(id))
+        );
     });
     draw(window, cx);
     let [event_body, event_toast]: [_; 2] = PAGE_BOUNDS.take().try_into().unwrap();
@@ -148,9 +208,22 @@ fn check_page_feedback(app: &Entity<LotteryApp>, window: &mut Window, cx: &mut A
         use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
         let position = event_toast.center();
         for event in [
-            PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
-            PlatformInput::MouseDown(MouseDownEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
-            PlatformInput::MouseUp(MouseUpEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                ..Default::default()
+            }),
+            PlatformInput::MouseDown(MouseDownEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }),
         ] {
             window.dispatch_event(event, cx);
             draw(window, cx);
@@ -162,7 +235,8 @@ fn check_page_feedback(app: &Entity<LotteryApp>, window: &mut Window, cx: &mut A
         assert_eq!(ui.log_center.live_focus, Some(ui.logs.last().unwrap().id));
         assert!(!ui.log_following);
         ui.navigate(Page::Settings, window, cx);
-        ui.footer.warn("[2026-12-14 15:21:23] 测试警告".into(), Instant::now());
+        ui.footer
+            .warn("[2026-12-14 15:21:23] 测试警告".into(), Instant::now());
         ui.footer.hover(true, Instant::now());
         ui.log_following = false;
         ui.open_feedback_logs(window, cx);
@@ -173,7 +247,8 @@ fn check_page_feedback(app: &Entity<LotteryApp>, window: &mut Window, cx: &mut A
     draw(window, cx);
     assert!(logs.viewport_bounds().size.height > with_toast.1.size.height);
     app.update(cx, |ui, cx| {
-        ui.footer.show(super::FeedbackKind::Error, "操作失败", Instant::now());
+        ui.footer
+            .show(super::FeedbackKind::Error, "操作失败", Instant::now());
         ui.open_feedback_logs(window, cx);
         assert_eq!(ui.expanded_panel, Some(super::DashboardPanel::Logs));
         ui.toggle_panel(super::DashboardPanel::Logs, window, cx);
@@ -194,16 +269,26 @@ fn check_room_batch_selection(app: &Entity<LotteryApp>, window: &mut Window, cx:
         assert!(ui.room_batch_selection.contains(&10001));
         {
             let mut view = ui.shared.lock().unwrap();
-            let room = view.rooms.iter_mut().find(|room| room.source == 10001).unwrap();
+            let room = view
+                .rooms
+                .iter_mut()
+                .find(|room| room.source == 10001)
+                .unwrap();
             room.live = Some(0);
             view.rooms_revision += 1;
         }
         ui.refresh(window, cx);
-        assert!(ui.room_batch_selection.is_empty(),
-            "直播状态筛选下房间下播后，批量选择必须同步收缩");
+        assert!(
+            ui.room_batch_selection.is_empty(),
+            "直播状态筛选下房间下播后，批量选择必须同步收缩"
+        );
         {
             let mut view = ui.shared.lock().unwrap();
-            let room = view.rooms.iter_mut().find(|room| room.source == 10001).unwrap();
+            let room = view
+                .rooms
+                .iter_mut()
+                .find(|room| room.source == 10001)
+                .unwrap();
             room.live = Some(1);
             view.rooms_revision += 1;
         }
@@ -211,8 +296,10 @@ fn check_room_batch_selection(app: &Entity<LotteryApp>, window: &mut Window, cx:
         ui.toggle_room_batch_selection(10001, true, cx);
         ui.ui_preferences.room_filter.live = Some(Live::Offline);
         ui.room_filter_changed(cx);
-        assert!(ui.room_batch_selection.is_empty(),
-            "切换直播状态筛选后，不再可见的房间必须从批量选择中移除");
+        assert!(
+            ui.room_batch_selection.is_empty(),
+            "切换直播状态筛选后，不再可见的房间必须从批量选择中移除"
+        );
         ui.clear_room_filter(window, cx);
         ui.toggle_room_batch(cx);
     });
@@ -255,7 +342,10 @@ fn check_dashboard_and_drafts(app: &Entity<LotteryApp>, window: &mut Window, cx:
         ui.navigate(Page::Pending, window, cx);
         assert!(ui.pending_filter == PendingFilter::Skipped);
         ui.navigate(Page::Settings, window, cx);
-        let index = super::settings::SETTINGS.iter().position(|d| d.key == "log_auto_scroll").unwrap();
+        let index = super::settings::SETTINGS
+            .iter()
+            .position(|d| d.key == "log_auto_scroll")
+            .unwrap();
         let initial = ui.config.log_auto_scroll;
         for state in [initial, !initial, initial] {
             ui.editors[index] = SettingEditor::Bool(state);
@@ -311,15 +401,24 @@ fn check_notice_navigation(app: &Entity<LotteryApp>, window: &mut Window, cx: &m
         let mut state = ui.shared.lock().unwrap();
         let now = crate::model::now();
         state.records = vec![crate::ledger::Record {
-            uid: 123456, room: 10002, kind: "red".into(), id: 900002,
-            title: "通知跳转测试红包".into(), status: "found".into(),
-            detail: String::new(), info: Default::default(),
-            end: now.saturating_add(600), updated: now,
+            uid: 123456,
+            room: 10002,
+            kind: "red".into(),
+            id: 900002,
+            title: "通知跳转测试红包".into(),
+            status: "found".into(),
+            detail: String::new(),
+            info: Default::default(),
+            end: now.saturating_add(600),
+            updated: now,
         }];
         state.record_total = state.records.len();
         state.records_revision += 1;
         state.revision += 1;
-        let row = state.records.iter().find(|row| row.status == "found")
+        let row = state
+            .records
+            .iter()
+            .find(|row| row.status == "found")
             .expect("通知跳转测试必须安装未结束的 found 记录");
         RecordId::new(row)
     };
@@ -329,12 +428,18 @@ fn check_notice_navigation(app: &Entity<LotteryApp>, window: &mut Window, cx: &m
         ui.pending_filter = PendingFilter::Skipped;
         cx.notify();
     });
-    app.update(cx, |ui, cx| ui.activate_notice(Target::Record(target), window, cx));
+    app.update(cx, |ui, cx| {
+        ui.activate_notice(Target::Record(target), window, cx)
+    });
     {
         let ui = app.read(cx);
         assert!(ui.page == Page::Pending);
         assert_eq!(ui.pending_filter, PendingFilter::All);
-        assert!(ui.panels.pending.iter().any(|row| RecordId::new(&row.record) == target));
+        assert!(ui
+            .panels
+            .pending
+            .iter()
+            .any(|row| RecordId::new(&row.record) == target));
         assert!(window.has_active_dialog(cx));
     }
     window.close_dialog(cx);
@@ -657,7 +762,9 @@ fn hidden_restore_wizard_reloads_selected_backup() {
 
     let previous_appdata = env::var_os("LOCALAPPDATA");
     let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let root = env::temp_dir().join(format!("bili-restore-ui-{}-{stamp}", std::process::id()));
     let appdata = root.join("appdata");
     fs::create_dir_all(&appdata).unwrap();
@@ -666,7 +773,14 @@ fn hidden_restore_wizard_reloads_selected_backup() {
     let (mut config, shared, _) = preview::sample();
     config.auto_start_monitor = false;
     config.notifications_enabled = false;
-    let selected: Vec<_> = shared.lock().unwrap().records.iter().take(3).cloned().collect();
+    let selected: Vec<_> = shared
+        .lock()
+        .unwrap()
+        .records
+        .iter()
+        .take(3)
+        .cloned()
+        .collect();
     assert_eq!(selected.len(), 3);
     let retained_ids: Vec<_> = selected.iter().map(|row| row.id).collect();
     let extra_id = 9_999_999u64;
@@ -696,7 +810,8 @@ fn hidden_restore_wizard_reloads_selected_backup() {
                 show: false,
                 focus: false,
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    point(px(0.), px(0.)), size(px(960.), px(640.)),
+                    point(px(0.), px(0.)),
+                    size(px(960.), px(640.)),
                 ))),
                 ..Default::default()
             };
@@ -712,12 +827,17 @@ fn hidden_restore_wizard_reloads_selected_backup() {
                     Err(error) => Err(anyhow::anyhow!("创建隐藏窗口失败：{error:#}")),
                     Ok((handle, app)) => {
                         let result: anyhow::Result<()> = async {
-                            handle.update(cx, |_, window, _| {
-                                window.resize(size(px(960.), px(640.)));
-                            }).map_err(|_| anyhow::anyhow!("隐藏窗口已关闭"))?;
-                            cx.background_executor().timer(Duration::from_millis(60)).await;
+                            handle
+                                .update(cx, |_, window, _| {
+                                    window.resize(size(px(960.), px(640.)));
+                                })
+                                .map_err(|_| anyhow::anyhow!("隐藏窗口已关闭"))?;
+                            cx.background_executor()
+                                .timer(Duration::from_millis(60))
+                                .await;
                             cx.update(|cx| {
-                                let _ = handle.update(cx, |_, window, cx| window.bounds_changed(cx));
+                                let _ =
+                                    handle.update(cx, |_, window, cx| window.bounds_changed(cx));
                             });
                             let mut loaded = false;
                             for _ in 0..600 {
@@ -725,15 +845,21 @@ fn hidden_restore_wizard_reloads_selected_backup() {
                                     let ui = app.read(cx);
                                     ui.recovered.is_some() && !ui.restore.pending()
                                 });
-                                if loaded { break; }
-                                cx.background_executor().timer(Duration::from_millis(25)).await;
+                                if loaded {
+                                    break;
+                                }
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(25))
+                                    .await;
                             }
                             anyhow::ensure!(loaded, "初始参与记录未载入");
-                            let initial_rows = cx.update(|cx| {
-                                app.read(cx).recovered.as_ref().unwrap().rows.clone()
-                            });
-                            anyhow::ensure!(initial_rows.iter().any(|row| row.id == extra_id)
-                                && initial_rows.len() == 4, "未载入备份后的当前记录");
+                            let initial_rows = cx
+                                .update(|cx| app.read(cx).recovered.as_ref().unwrap().rows.clone());
+                            anyhow::ensure!(
+                                initial_rows.iter().any(|row| row.id == extra_id)
+                                    && initial_rows.len() == 4,
+                                "未载入备份后的当前记录"
+                            );
                             cx.update(|cx| {
                                 let _ = handle.update(cx, |_, window, cx| {
                                     app.update(cx, |ui, cx| ui.navigate(Page::Account, window, cx));
@@ -743,18 +869,28 @@ fn hidden_restore_wizard_reloads_selected_backup() {
                             for _ in 0..600 {
                                 listed = cx.update(|cx| {
                                     let ui = app.read(cx);
-                                    !ui.restore_list_busy && ui.restore_backups.len() == 1
+                                    !ui.restore_list_busy
+                                        && ui.restore_backups.len() == 1
                                         && ui.restore_backups[0].id == backup_name
                                 });
-                                if listed { break; }
-                                cx.background_executor().timer(Duration::from_millis(25)).await;
+                                if listed {
+                                    break;
+                                }
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(25))
+                                    .await;
                             }
                             anyhow::ensure!(listed, "恢复向导未列出唯一有效备份");
                             cx.update(|cx| {
                                 let _ = handle.update(cx, |_, window, cx| {
                                     app.update(cx, |_ui, cx| {
-                                        feature_host::preview_restore(_ui, backup_name.clone(), window, cx,
-                                            feature_host::BackupsHost::new(cx.weak_entity()));
+                                        feature_host::preview_restore(
+                                            _ui,
+                                            backup_name.clone(),
+                                            window,
+                                            cx,
+                                            feature_host::BackupsHost::new(cx.weak_entity()),
+                                        );
                                     });
                                 });
                             });
@@ -765,8 +901,12 @@ fn hidden_restore_wizard_reloads_selected_backup() {
                                     let dialog = ui.restore_dialog.borrow();
                                     dialog.preview.is_some() && !dialog.previewing && !dialog.done
                                 });
-                                if previewed { break; }
-                                cx.background_executor().timer(Duration::from_millis(25)).await;
+                                if previewed {
+                                    break;
+                                }
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(25))
+                                    .await;
                             }
                             anyhow::ensure!(previewed, "恢复预览未完成");
                             cx.update(|cx| {
@@ -774,25 +914,44 @@ fn hidden_restore_wizard_reloads_selected_backup() {
                                     let read = app.update(cx, |ui, cx| {
                                         ui.footer = Default::default();
                                         // 真实租约模拟后台读取存活；切页清 busy 后仍须等待连接任务归还租约。
-                                        let read = ui.begin_data_read(cx, false).expect("恢复确认前应允许读库");
+                                        let read = ui
+                                            .begin_data_read(cx, false)
+                                            .expect("恢复确认前应允许读库");
                                         ui.clear_history();
                                         assert!(!ui.history_busy && ui.data_reads.active() == 1);
                                         feature_host::confirm_restore(ui, cx);
-                                        assert!(ui.restore_busy && ui.restore_dialog.borrow().waiting);
+                                        assert!(
+                                            ui.restore_busy && ui.restore_dialog.borrow().waiting
+                                        );
                                         ui.confirm_exit(window, cx);
                                         assert!(!ui.exiting && ui.restore_busy);
-                                         feature_host::tick_restore(ui, window, cx);
-                                        assert!(!ui.restore_dialog.borrow().applying, "仍在读取时不应替换数据库");
+                                        feature_host::tick_restore(ui, window, cx);
+                                        assert!(
+                                            !ui.restore_dialog.borrow().applying,
+                                            "仍在读取时不应替换数据库"
+                                        );
                                         assert!(ui.begin_data_read(cx, false).is_none());
                                         assert_eq!(ui.data_reads.active(), 1);
                                         read
                                     });
-                                    super::claims::check_restore_rejects_reads(&app.downgrade(), window, cx);
-                                    super::trends::check_restore_rejects_reads(&app.downgrade(), window, cx);
+                                    super::claims::check_restore_rejects_reads(
+                                        &app.downgrade(),
+                                        window,
+                                        cx,
+                                    );
+                                    super::trends::check_restore_rejects_reads(
+                                        &app.downgrade(),
+                                        window,
+                                        cx,
+                                    );
                                     app.update(cx, |ui, cx| {
-                                        assert_eq!(ui.data_reads.active(), 1, "弹窗重试不得派发新的读任务");
+                                        assert_eq!(
+                                            ui.data_reads.active(),
+                                            1,
+                                            "弹窗重试不得派发新的读任务"
+                                        );
                                         drop(read);
-                                         feature_host::tick_restore(ui, window, cx);
+                                        feature_host::tick_restore(ui, window, cx);
                                         assert!(ui.restore_dialog.borrow().applying);
                                     });
                                 });
@@ -804,30 +963,58 @@ fn hidden_restore_wizard_reloads_selected_backup() {
                                     let dialog = ui.restore_dialog.borrow();
                                     (dialog.done, ui.restore_busy, dialog.error.clone())
                                 });
-                                anyhow::ensure!(state.2.is_none(), "恢复向导提示：{}", state.2.unwrap_or_default());
-                                if state.0 && !state.1 { finished = true; break; }
-                                cx.background_executor().timer(Duration::from_millis(25)).await;
+                                anyhow::ensure!(
+                                    state.2.is_none(),
+                                    "恢复向导提示：{}",
+                                    state.2.unwrap_or_default()
+                                );
+                                if state.0 && !state.1 {
+                                    finished = true;
+                                    break;
+                                }
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(25))
+                                    .await;
                             }
                             anyhow::ensure!(finished, "恢复或重新载入未完成");
                             let (rows, shared_ids, running, paused) = cx.update(|cx| {
                                 let ui = app.read(cx);
-                                let rows: Vec<_> = ui.recovered.as_ref().unwrap().rows.iter()
-                                    .map(|row| (row.id, row.status.clone())).collect();
-                                let shared: Vec<_> = ui.shared.lock().unwrap().records.iter()
-                                    .map(|row| (row.id, row.status.clone())).collect();
+                                let rows: Vec<_> = ui
+                                    .recovered
+                                    .as_ref()
+                                    .unwrap()
+                                    .rows
+                                    .iter()
+                                    .map(|row| (row.id, row.status.clone()))
+                                    .collect();
+                                let shared: Vec<_> = ui
+                                    .shared
+                                    .lock()
+                                    .unwrap()
+                                    .records
+                                    .iter()
+                                    .map(|row| (row.id, row.status.clone()))
+                                    .collect();
                                 (rows, shared, ui.runner.is_some(), ui.restore.pending())
                             });
-                            anyhow::ensure!(rows.len() == 3 && !rows.iter().any(|(id, _)| *id == extra_id),
-                                "未重新载入所选备份：{rows:?}");
-                            anyhow::ensure!(retained_ids.iter().all(|id| rows.iter().any(|(row, _)| row == id)),
-                                "恢复缺少备份中的记录：{rows:?}");
+                            anyhow::ensure!(
+                                rows.len() == 3 && !rows.iter().any(|(id, _)| *id == extra_id),
+                                "未重新载入所选备份：{rows:?}"
+                            );
+                            anyhow::ensure!(
+                                retained_ids
+                                    .iter()
+                                    .all(|id| rows.iter().any(|(row, _)| row == id)),
+                                "恢复缺少备份中的记录：{rows:?}"
+                            );
                             anyhow::ensure!(shared_ids == rows, "界面快照仍包含恢复前记录");
                             anyhow::ensure!(!running && !paused, "恢复后应保持暂停并完成重载");
                             cx.update(|cx| {
                                 let _ = handle.update(cx, |_, window, cx| window.close_dialog(cx));
                             });
                             Ok(())
-                        }.await;
+                        }
+                        .await;
                         let _ = handle.update(cx, |_, window, _| window.remove_window());
                         result
                     }
@@ -837,7 +1024,8 @@ fn hidden_restore_wizard_reloads_selected_backup() {
                     Err(error) => *outcome.borrow_mut() = Some(format!("{error:#}")),
                 }
                 cx.update(|cx| cx.quit());
-            }).detach();
+            })
+            .detach();
         });
     if let Some(previous) = previous_appdata {
         env::set_var("LOCALAPPDATA", previous);
@@ -847,7 +1035,10 @@ fn hidden_restore_wizard_reloads_selected_backup() {
     let _ = fs::remove_dir_all(&root);
     let message = report.borrow_mut().take();
     assert!(message.is_none(), "{}", message.unwrap_or_default());
-    assert!(restore_completed.get(), "恢复向导异步验证未全部完成，事件循环提前退出");
+    assert!(
+        restore_completed.get(),
+        "恢复向导异步验证未全部完成，事件循环提前退出"
+    );
 }
 
 fn webdav_draw(window: &mut Window, cx: &mut App) {
@@ -858,14 +1049,40 @@ fn webdav_draw(window: &mut Window, cx: &mut App) {
 fn webdav_click(position: gpui_kit::Point<Pixels>, window: &mut Window, cx: &mut App) {
     use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
     for event in [
-        PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
-        PlatformInput::MouseDown(MouseDownEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
-        PlatformInput::MouseUp(MouseUpEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
-    ] { window.dispatch_event(event, cx); webdav_draw(window, cx); }
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            ..Default::default()
+        }),
+        PlatformInput::MouseDown(MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        }),
+        PlatformInput::MouseUp(MouseUpEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        }),
+    ] {
+        window.dispatch_event(event, cx);
+        webdav_draw(window, cx);
+    }
 }
 
-fn webdav_target(app: &Entity<LotteryApp>, group: usize, index: usize, window: &mut Window, cx: &mut App) -> Bounds<Pixels> {
-    let bounds = || match group { 0 => WEBDAV_BOUNDS.take(), 1 => WEBDAV_ACTIONS.take(), _ => WEBDAV_SWITCH.take() };
+fn webdav_target(
+    app: &Entity<LotteryApp>,
+    group: usize,
+    index: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> Bounds<Pixels> {
+    let bounds = || match group {
+        0 => WEBDAV_BOUNDS.take(),
+        1 => WEBDAV_ACTIONS.take(),
+        _ => WEBDAV_SWITCH.take(),
+    };
     webdav_draw(window, cx);
     let target = bounds()[index];
     let scroll = app.read(cx).account_scroll.clone();
@@ -875,14 +1092,24 @@ fn webdav_target(app: &Entity<LotteryApp>, group: usize, index: usize, window: &
     let desired_top = viewport.center().y - target.size.height / 2.;
     scroll.set_offset(point(offset.x, offset.y - (target.top() - desired_top)));
     // 输入控件会在 prepaint 中提交光标可见性滚动，先让滚动/裁剪几何稳定再采样。
-    for _ in 0..3 { webdav_draw(window, cx); }
+    for _ in 0..3 {
+        webdav_draw(window, cx);
+    }
     let target = bounds()[index];
     eprintln!("WebDAV target group={group} index={index} bounds={target:?} scroll={:?} viewport={viewport:?} window={:?} scale={} footer_present={}", scroll.offset(), window.viewport_size(), window.scale_factor(), app.read(cx).footer.current.is_some());
-    assert!(target.left() >= px(0.) && target.right() <= window.viewport_size().width
-        && target.top() >= px(0.) && target.bottom() <= window.viewport_size().height,
-        "WebDAV 测试绘制边界必须位于真实窗口客户区：{target:?} / {:?}", window.viewport_size());
+    assert!(
+        target.left() >= px(0.)
+            && target.right() <= window.viewport_size().width
+            && target.top() >= px(0.)
+            && target.bottom() <= window.viewport_size().height,
+        "WebDAV 测试绘制边界必须位于真实窗口客户区：{target:?} / {:?}",
+        window.viewport_size()
+    );
     assert!(target.size.height > px(0.) && target.size.width > px(0.));
-    assert!(target.top() >= viewport.top() && target.bottom() <= viewport.bottom(), "WebDAV 控件不可滚动到视口：{target:?} / {viewport:?}");
+    assert!(
+        target.top() >= viewport.top() && target.bottom() <= viewport.bottom(),
+        "WebDAV 控件不可滚动到视口：{target:?} / {viewport:?}"
+    );
     assert!(target.left() >= viewport.left() && target.right() <= viewport.right());
     target
 }
@@ -1097,9 +1324,16 @@ fn hidden_webdav_controls_draw_input_save_test_and_upload() {
         }).detach();
     });
     WEBDAV_MINIMUM_VIEWPORT.set(false);
-    if let Some(previous) = previous { env::set_var("LOCALAPPDATA", previous); } else { env::remove_var("LOCALAPPDATA"); }
+    if let Some(previous) = previous {
+        env::set_var("LOCALAPPDATA", previous);
+    } else {
+        env::remove_var("LOCALAPPDATA");
+    }
     let error = outcome.borrow_mut().take();
-    assert!(finished.get(), "WebDAV GUI 异步测试未返回结果，事件循环提前退出");
+    assert!(
+        finished.get(),
+        "WebDAV GUI 异步测试未返回结果，事件循环提前退出"
+    );
     assert!(error.is_none(), "{}", error.unwrap_or_default());
     assert_eq!(completed.get(), 2, "WebDAV GUI 浅深主题必须均完成全部验证");
 }
@@ -1107,7 +1341,10 @@ fn hidden_webdav_controls_draw_input_save_test_and_upload() {
 #[test]
 #[ignore = "需要 Windows 图形环境，使用隔离数据目录单独运行 --ignored --nocapture"]
 fn hidden_storage_capacity_units_scroll_and_close_button() {
-    use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta, ScrollEvent};
+    use gpui_kit::{
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta,
+        ScrollEvent,
+    };
     use std::{env, fs};
 
     let previous_appdata = env::var_os("LOCALAPPDATA");
@@ -1301,72 +1538,130 @@ fn hidden_storage_capacity_units_scroll_and_close_button() {
 fn notification_burst_reaches_tray_without_gating_or_resource_blocking() {
     let outcome = Rc::new(RefCell::new(None));
     let report = outcome.clone();
-    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
-        gpui_kit::init(cx);
-        let open = gpui_kit::open_window(WindowOptions {
-            show: false, focus: false, ..Default::default()
-        }, cx, |window, cx| cx.new(|cx| {
-            let (mut config, shared, _) = preview::sample();
-            config.notifications_enabled = true;
-            config.notify_failed = true;
-            let mut ui = LotteryApp::new(config, shared,
-                Some(crate::ui::tray::Tray::detached()), true, None, window, cx);
-            ui.native = None;
-            ui
-        }));
-        cx.spawn(async move |cx| {
-            let opened = open.await;
-            if let Ok((handle, app)) = &opened {
-                let _ = handle.update(cx, |_, window, _| window.resize(size(px(960.), px(640.))));
-                // 与既有隐藏窗口用例一致：窗口操作在外层 handle 闭包，
-                // 强类型 LotteryApp 实体在里层，托盘借用逐轮取放避免与 tick 冲突。
-                let checked = handle.update(cx, |_, window, cx| {
-                    app.update(cx, |ui, cx| -> anyhow::Result<()> {
-                        use crate::notification::{enqueue, Kind, RecordId, Target};
-                        ui.preview = false;
-                        ui.exiting = false;
-                        // 最坏情况：可选资源槽位占满且有在途开播资料请求。
-                        ui.resource_slots = crate::ui::RESOURCE_SLOTS;
-                        ui.pending_live.push(Rc::new(u64::MAX));
-                        {
-                            let cfg = ui.config.clone();
-                            let mut view = ui.shared.lock().unwrap();
-                            view.notifications.clear();
-                            for id in 1..=32u64 {
-                                enqueue(&mut view, &cfg, Kind::Failed(RecordId { uid: 1, room: 2, red: false, id }),
-                                    format!("参与异常{id}"), "证据");
-                            }
-                        }
-                        let mut submitted: Vec<Target> = Vec::new();
-                        for _ in 0..64 {
-                            ui.tick(window, cx);
-                            submitted.extend(ui.tray.as_ref().expect("突发测试需要测试托盘").take_requests());
-                            if submitted.len() >= 32 { break; }
-                        }
-                        anyhow::ensure!(submitted.len() == 32,
-                            "32 条突发应全部进入托盘通道，实际 {}，队列剩余 {} 条",
-                            submitted.len(), ui.shared.lock().unwrap().notifications.len());
-                        let expected: Vec<Target> = (1..=32u64)
-                            .map(|id| Kind::Failed(RecordId { uid: 1, room: 2, red: false, id }).target())
-                            .collect();
-                        anyhow::ensure!(submitted == expected, "派发顺序与点击目标必须保持入队顺序：{submitted:?}");
-                        // 队列清空后没有重复派发或滞留。
-                        ui.tick(window, cx);
-                        anyhow::ensure!(ui.tray.as_ref().unwrap().take_requests().is_empty(), "队列清空后不应有重复请求");
-                        anyhow::ensure!(ui.shared.lock().unwrap().notifications.is_empty(), "突发后通知队列应清空");
-                        Ok(())
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let open = gpui_kit::open_window(
+                WindowOptions {
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        let (mut config, shared, _) = preview::sample();
+                        config.notifications_enabled = true;
+                        config.notify_failed = true;
+                        let mut ui = LotteryApp::new(
+                            config,
+                            shared,
+                            Some(crate::ui::tray::Tray::detached()),
+                            true,
+                            None,
+                            window,
+                            cx,
+                        );
+                        ui.native = None;
+                        ui
                     })
-                }).unwrap_or_else(|_| Err(anyhow::anyhow!("突发测试窗口在检查期间已关闭")));
-                if let Err(error) = checked {
-                    *report.borrow_mut() = Some(format!("{error:#}"));
+                },
+            );
+            cx.spawn(async move |cx| {
+                let opened = open.await;
+                if let Ok((handle, app)) = &opened {
+                    let _ =
+                        handle.update(cx, |_, window, _| window.resize(size(px(960.), px(640.))));
+                    // 与既有隐藏窗口用例一致：窗口操作在外层 handle 闭包，
+                    // 强类型 LotteryApp 实体在里层，托盘借用逐轮取放避免与 tick 冲突。
+                    let checked = handle
+                        .update(cx, |_, window, cx| {
+                            app.update(cx, |ui, cx| -> anyhow::Result<()> {
+                                use crate::notification::{enqueue, Kind, RecordId, Target};
+                                ui.preview = false;
+                                ui.exiting = false;
+                                // 最坏情况：可选资源槽位占满且有在途开播资料请求。
+                                ui.resource_slots = crate::ui::RESOURCE_SLOTS;
+                                ui.pending_live.push(Rc::new(u64::MAX));
+                                {
+                                    let cfg = ui.config.clone();
+                                    let mut view = ui.shared.lock().unwrap();
+                                    view.notifications.clear();
+                                    for id in 1..=32u64 {
+                                        enqueue(
+                                            &mut view,
+                                            &cfg,
+                                            Kind::Failed(RecordId {
+                                                uid: 1,
+                                                room: 2,
+                                                red: false,
+                                                id,
+                                            }),
+                                            format!("参与异常{id}"),
+                                            "证据",
+                                        );
+                                    }
+                                }
+                                let mut submitted: Vec<Target> = Vec::new();
+                                for _ in 0..64 {
+                                    ui.tick(window, cx);
+                                    submitted.extend(
+                                        ui.tray
+                                            .as_ref()
+                                            .expect("突发测试需要测试托盘")
+                                            .take_requests(),
+                                    );
+                                    if submitted.len() >= 32 {
+                                        break;
+                                    }
+                                }
+                                anyhow::ensure!(
+                                    submitted.len() == 32,
+                                    "32 条突发应全部进入托盘通道，实际 {}，队列剩余 {} 条",
+                                    submitted.len(),
+                                    ui.shared.lock().unwrap().notifications.len()
+                                );
+                                let expected: Vec<Target> = (1..=32u64)
+                                    .map(|id| {
+                                        Kind::Failed(RecordId {
+                                            uid: 1,
+                                            room: 2,
+                                            red: false,
+                                            id,
+                                        })
+                                        .target()
+                                    })
+                                    .collect();
+                                anyhow::ensure!(
+                                    submitted == expected,
+                                    "派发顺序与点击目标必须保持入队顺序：{submitted:?}"
+                                );
+                                // 队列清空后没有重复派发或滞留。
+                                ui.tick(window, cx);
+                                anyhow::ensure!(
+                                    ui.tray.as_ref().unwrap().take_requests().is_empty(),
+                                    "队列清空后不应有重复请求"
+                                );
+                                anyhow::ensure!(
+                                    ui.shared.lock().unwrap().notifications.is_empty(),
+                                    "突发后通知队列应清空"
+                                );
+                                Ok(())
+                            })
+                        })
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("突发测试窗口在检查期间已关闭")));
+                    if let Err(error) = checked {
+                        *report.borrow_mut() = Some(format!("{error:#}"));
+                    }
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                } else if let Err(error) = &opened {
+                    *report.borrow_mut() = Some(format!("创建通知突发测试窗口失败：{error:#}"));
                 }
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            } else if let Err(error) = &opened {
-                *report.borrow_mut() = Some(format!("创建通知突发测试窗口失败：{error:#}"));
-            }
-            cx.update(|cx| cx.quit());
-        }).detach();
-    });
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
     let error = outcome.borrow_mut().take();
     assert!(error.is_none(), "{}", error.unwrap_or_default());
 }
@@ -1384,93 +1679,186 @@ fn settings_image_test_notice_button_sends_detached_image_request() {
     std::fs::create_dir_all(&root).unwrap();
     let previous_appdata = std::env::var_os("LOCALAPPDATA");
     std::env::set_var("LOCALAPPDATA", &root);
-    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
-        gpui_kit::init(cx);
-        let open = gpui_kit::open_window(WindowOptions {
-            show: false, focus: false, ..Default::default()
-        }, cx, |window, cx| cx.new(|cx| {
-            let (mut config, shared, _) = preview::sample();
-            config.notifications_enabled = true;
-            let mut ui = LotteryApp::new(config, shared,
-                Some(crate::ui::tray::Tray::detached()), true, None, window, cx);
-            ui.native = None;
-            ui
-        }));
-        cx.spawn(async move |cx| {
-            let opened = open.await;
-            if let Ok((handle, app)) = &opened {
-                let _ = handle.update(cx, |_, window, _| window.resize(size(px(1200.), px(820.))));
-                // 隐藏窗口需等待一次真实布局周期后再读取客户区尺寸。
-                cx.background_executor().timer(Duration::from_millis(80)).await;
-                cx.update(|cx| { let _ = handle.update(cx, |_, window, cx| window.bounds_changed(cx)); });
-                let checked = handle.update(cx, |_, window, cx| -> anyhow::Result<()> {
-                    use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta, ScrollEvent};
-                    app.update(cx, |ui, cx| {
-                        ui.preview = false;
-                        ui.exiting = false;
-                        ui.setting_group = "系统通知";
-                        ui.navigate(Page::Settings, window, cx);
-                        cx.notify();
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let open = gpui_kit::open_window(
+                WindowOptions {
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        let (mut config, shared, _) = preview::sample();
+                        config.notifications_enabled = true;
+                        let mut ui = LotteryApp::new(
+                            config,
+                            shared,
+                            Some(crate::ui::tray::Tray::detached()),
+                            true,
+                            None,
+                            window,
+                            cx,
+                        );
+                        ui.native = None;
+                        ui
+                    })
+                },
+            );
+            cx.spawn(async move |cx| {
+                let opened = open.await;
+                if let Ok((handle, app)) = &opened {
+                    let _ =
+                        handle.update(cx, |_, window, _| window.resize(size(px(1200.), px(820.))));
+                    // 隐藏窗口需等待一次真实布局周期后再读取客户区尺寸。
+                    cx.background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
+                    cx.update(|cx| {
+                        let _ = handle.update(cx, |_, window, cx| window.bounds_changed(cx));
                     });
-                    window.bounds_changed(cx);
-                    let draw = |window: &mut Window, cx: &mut App| {
-                        window.refresh();
-                        window.draw(cx).clear(cx);
-                    };
-                    draw(window, cx);
-                    let viewport = window.viewport_size();
-                    let mut buttons = NOTICE_BUTTONS.take();
-                    anyhow::ensure!(buttons.len() == 2, "设置页应渲染文字与图片两个测试通知按钮，实际 {}", buttons.len());
-                    // 按钮位于设置卡片末尾，像用户一样滚动设置页把按钮带进视口。
-                    for _ in 0..12 {
-                        if buttons.iter().all(|b| b.top() >= px(0.) && b.bottom() <= viewport.height) { break; }
-                        window.dispatch_event(PlatformInput::Scroll(ScrollEvent {
-                            position: point(px(480.), px(320.)),
-                            delta: ScrollDelta::Pixels(point(px(0.), px(-220.))),
-                            ..Default::default()
-                        }), cx);
-                        draw(window, cx);
-                        buttons = NOTICE_BUTTONS.take();
-                        if buttons.len() != 2 { break; }
+                    let checked = handle
+                        .update(cx, |_, window, cx| -> anyhow::Result<()> {
+                            use gpui_kit::{
+                                MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+                                PlatformInput, ScrollDelta, ScrollEvent,
+                            };
+                            app.update(cx, |ui, cx| {
+                                ui.preview = false;
+                                ui.exiting = false;
+                                ui.setting_group = "系统通知";
+                                ui.navigate(Page::Settings, window, cx);
+                                cx.notify();
+                            });
+                            window.bounds_changed(cx);
+                            let draw = |window: &mut Window, cx: &mut App| {
+                                window.refresh();
+                                window.draw(cx).clear(cx);
+                            };
+                            draw(window, cx);
+                            let viewport = window.viewport_size();
+                            let mut buttons = NOTICE_BUTTONS.take();
+                            anyhow::ensure!(
+                                buttons.len() == 2,
+                                "设置页应渲染文字与图片两个测试通知按钮，实际 {}",
+                                buttons.len()
+                            );
+                            // 按钮位于设置卡片末尾，像用户一样滚动设置页把按钮带进视口。
+                            for _ in 0..12 {
+                                if buttons
+                                    .iter()
+                                    .all(|b| b.top() >= px(0.) && b.bottom() <= viewport.height)
+                                {
+                                    break;
+                                }
+                                window.dispatch_event(
+                                    PlatformInput::Scroll(ScrollEvent {
+                                        position: point(px(480.), px(320.)),
+                                        delta: ScrollDelta::Pixels(point(px(0.), px(-220.))),
+                                        ..Default::default()
+                                    }),
+                                    cx,
+                                );
+                                draw(window, cx);
+                                buttons = NOTICE_BUTTONS.take();
+                                if buttons.len() != 2 {
+                                    break;
+                                }
+                            }
+                            for button in &buttons {
+                                anyhow::ensure!(
+                                    button.left() >= px(0.)
+                                        && button.right() <= viewport.width
+                                        && button.top() >= px(0.)
+                                        && button.bottom() <= viewport.height,
+                                    "测试通知按钮应在视口内可见：{button:?} / {viewport:?}"
+                                );
+                            }
+                            anyhow::ensure!(
+                                buttons[1].left() >= buttons[0].right()
+                                    && (buttons[1].top() - buttons[0].top()).abs() < px(4.),
+                                "图片测试按钮应紧邻文字测试按钮并排展示：{:?}",
+                                buttons
+                            );
+                            let click = |position: gpui_kit::Point<Pixels>,
+                                         window: &mut Window,
+                                         cx: &mut App| {
+                                for event in [
+                                    PlatformInput::MouseMove(MouseMoveEvent {
+                                        position,
+                                        ..Default::default()
+                                    }),
+                                    PlatformInput::MouseDown(MouseDownEvent {
+                                        position,
+                                        button: MouseButton::Left,
+                                        click_count: 1,
+                                        ..Default::default()
+                                    }),
+                                    PlatformInput::MouseUp(MouseUpEvent {
+                                        position,
+                                        button: MouseButton::Left,
+                                        click_count: 1,
+                                        ..Default::default()
+                                    }),
+                                ] {
+                                    window.dispatch_event(event, cx);
+                                    draw(window, cx);
+                                }
+                            };
+                            click(buttons[0].center(), window, cx);
+                            let plain = app
+                                .read(cx)
+                                .tray
+                                .as_ref()
+                                .expect("测试托盘")
+                                .take_request_summaries();
+                            anyhow::ensure!(
+                                plain.len() == 1
+                                    && plain[0].0 == "通知测试"
+                                    && plain[0].1.is_none(),
+                                "点击文字测试按钮应入队无图测试通知：{plain:?}"
+                            );
+                            click(buttons[1].center(), window, cx);
+                            let image = app
+                                .read(cx)
+                                .tray
+                                .as_ref()
+                                .expect("测试托盘")
+                                .take_request_summaries();
+                            anyhow::ensure!(
+                                image.len() == 1
+                                    && image[0].0 == "图片通知测试"
+                                    && image[0].1.as_ref().is_some_and(|path| path.is_file()),
+                                "点击图片测试按钮应入队带本地示例图的测试通知：{image:?}"
+                            );
+                            let footer = app
+                                .read(cx)
+                                .footer
+                                .current
+                                .as_ref()
+                                .map(|f| f.message.clone())
+                                .unwrap_or_default();
+                            anyhow::ensure!(
+                                footer.contains("图片测试通知"),
+                                "点击后应提示正在发送图片测试通知：{footer:?}"
+                            );
+                            Ok(())
+                        })
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("测试窗口在检查期间已关闭")));
+                    if let Err(error) = checked {
+                        *report.borrow_mut() = Some(format!("{error:#}"));
                     }
-                    for button in &buttons {
-                        anyhow::ensure!(button.left() >= px(0.) && button.right() <= viewport.width
-                            && button.top() >= px(0.) && button.bottom() <= viewport.height,
-                            "测试通知按钮应在视口内可见：{button:?} / {viewport:?}");
-                    }
-                    anyhow::ensure!(buttons[1].left() >= buttons[0].right()
-                        && (buttons[1].top() - buttons[0].top()).abs() < px(4.),
-                        "图片测试按钮应紧邻文字测试按钮并排展示：{:?}", buttons);
-                    let click = |position: gpui_kit::Point<Pixels>, window: &mut Window, cx: &mut App| {
-                        for event in [
-                            PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
-                            PlatformInput::MouseDown(MouseDownEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
-                            PlatformInput::MouseUp(MouseUpEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
-                        ] { window.dispatch_event(event, cx); draw(window, cx); }
-                    };
-                    click(buttons[0].center(), window, cx);
-                    let plain = app.read(cx).tray.as_ref().expect("测试托盘").take_request_summaries();
-                    anyhow::ensure!(plain.len() == 1 && plain[0].0 == "通知测试" && plain[0].1.is_none(),
-                        "点击文字测试按钮应入队无图测试通知：{plain:?}");
-                    click(buttons[1].center(), window, cx);
-                    let image = app.read(cx).tray.as_ref().expect("测试托盘").take_request_summaries();
-                    anyhow::ensure!(image.len() == 1 && image[0].0 == "图片通知测试"
-                        && image[0].1.as_ref().is_some_and(|path| path.is_file()),
-                        "点击图片测试按钮应入队带本地示例图的测试通知：{image:?}");
-                    let footer = app.read(cx).footer.current.as_ref().map(|f| f.message.clone()).unwrap_or_default();
-                    anyhow::ensure!(footer.contains("图片测试通知"), "点击后应提示正在发送图片测试通知：{footer:?}");
-                    Ok(())
-                }).unwrap_or_else(|_| Err(anyhow::anyhow!("测试窗口在检查期间已关闭")));
-                if let Err(error) = checked {
-                    *report.borrow_mut() = Some(format!("{error:#}"));
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                } else if let Err(error) = &opened {
+                    *report.borrow_mut() = Some(format!("创建测试通知设置窗口失败：{error:#}"));
                 }
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            } else if let Err(error) = &opened {
-                *report.borrow_mut() = Some(format!("创建测试通知设置窗口失败：{error:#}"));
-            }
-            cx.update(|cx| cx.quit());
-        }).detach();
-    });
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
     if let Some(previous) = previous_appdata {
         std::env::set_var("LOCALAPPDATA", previous);
     } else {

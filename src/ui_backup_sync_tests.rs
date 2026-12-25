@@ -1,42 +1,129 @@
 //! 独立真实绘制/输入测试；只使用临时目录与本机回环服务。
-use super::{LotteryApp,Plan,Theme,theme_mode,apply_theme};
-use crate::ui::{Page,LedgerRestore};
-use gpui_kit::{App,AppContext,Bounds,Entity,Pixels,Point,Window,WindowBounds,WindowOptions,point,px,size};
+use super::{apply_theme, theme_mode, LotteryApp, Plan, Theme};
+use crate::ui::{LedgerRestore, Page};
 use gpui_kit::component::WindowExt as _;
-use std::{cell::{Cell,RefCell},collections::BTreeMap,rc::Rc,time::Duration};
+use gpui_kit::{
+    point, px, size, App, AppContext, Bounds, Entity, Pixels, Point, Window, WindowBounds,
+    WindowOptions,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    rc::Rc,
+    time::Duration,
+};
 
-thread_local!{static BOUNDS:RefCell<BTreeMap<&'static str,Bounds<Pixels>>>=const{RefCell::new(BTreeMap::new())};}
-pub(super) fn record(name:&'static str,bounds:Bounds<Pixels>){BOUNDS.with(|m|{m.borrow_mut().insert(name,bounds);});}
-fn draw(window:&mut Window,cx:&mut App){window.refresh();window.draw(cx).clear(cx);}
-fn target(name:&'static str,app:&Entity<LotteryApp>,window:&mut Window,cx:&mut App)->Bounds<Pixels>{
-    draw(window,cx);let initial=BOUNDS.with(|m|m.borrow()[name]);let scroll=app.read(cx).account_scroll.clone();
-    let viewport=scroll.bounds();let offset=scroll.offset();scroll.set_offset(point(offset.x,offset.y-(initial.center().y-viewport.center().y)));
-    for _ in 0..3{draw(window,cx);}
-    let b=BOUNDS.with(|m|m.borrow()[name]);
-    assert!(b.top()>=viewport.top() && b.bottom()<=viewport.bottom() && b.left()>=viewport.left() && b.right()<=viewport.right(),"{name}未能滚入真实视口：{b:?}/{viewport:?}");
-    assert!(b.right()<=window.viewport_size().width && b.bottom()<=window.viewport_size().height);b
+thread_local! {static BOUNDS:RefCell<BTreeMap<&'static str,Bounds<Pixels>>>=const{RefCell::new(BTreeMap::new())};}
+pub(super) fn record(name: &'static str, bounds: Bounds<Pixels>) {
+    BOUNDS.with(|m| {
+        m.borrow_mut().insert(name, bounds);
+    });
 }
-fn click(position:Point<Pixels>,window:&mut Window,cx:&mut App){
-    use gpui_kit::{PlatformInput,MouseMoveEvent,MouseDownEvent,MouseUpEvent,MouseButton};
-    for e in [PlatformInput::MouseMove(MouseMoveEvent{position,..Default::default()}),PlatformInput::MouseDown(MouseDownEvent{position,button:MouseButton::Left,click_count:1,..Default::default()}),PlatformInput::MouseUp(MouseUpEvent{position,button:MouseButton::Left,click_count:1,..Default::default()})]{window.dispatch_event(e,cx);draw(window,cx);}
+fn draw(window: &mut Window, cx: &mut App) {
+    window.refresh();
+    window.draw(cx).clear(cx);
+}
+fn target(
+    name: &'static str,
+    app: &Entity<LotteryApp>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Bounds<Pixels> {
+    draw(window, cx);
+    let initial = BOUNDS.with(|m| m.borrow()[name]);
+    let scroll = app.read(cx).account_scroll.clone();
+    let viewport = scroll.bounds();
+    let offset = scroll.offset();
+    scroll.set_offset(point(
+        offset.x,
+        offset.y - (initial.center().y - viewport.center().y),
+    ));
+    for _ in 0..3 {
+        draw(window, cx);
+    }
+    let b = BOUNDS.with(|m| m.borrow()[name]);
+    assert!(
+        b.top() >= viewport.top()
+            && b.bottom() <= viewport.bottom()
+            && b.left() >= viewport.left()
+            && b.right() <= viewport.right(),
+        "{name}未能滚入真实视口：{b:?}/{viewport:?}"
+    );
+    assert!(
+        b.right() <= window.viewport_size().width && b.bottom() <= window.viewport_size().height
+    );
+    b
+}
+fn click(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    for e in [
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            ..Default::default()
+        }),
+        PlatformInput::MouseDown(MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        }),
+        PlatformInput::MouseUp(MouseUpEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        }),
+    ] {
+        window.dispatch_event(e, cx);
+        draw(window, cx);
+    }
 }
 #[test]
-fn backup_sync_http_warning_covers_authenticated_and_anonymous_saved_endpoints(){
-    let mut config=crate::webdav::Config{directory:"http://example.invalid/backups/".into(),username:"fixture".into(),password:"fixture-secret".into(),automatic:false};
-    let warning=super::http_warning(Some(&config)).unwrap();assert!(warning.contains("用户名、密码") && warning.contains("网络功能已停用") && warning.contains("HTTPS"));assert!(!warning.contains(&config.password));
-    config.username.clear();config.password.clear();
-    let warning=super::http_warning(Some(&config)).unwrap();assert!(warning.contains("网络功能已停用") && warning.contains("HTTPS"));
-    config.directory="https://example.invalid/backups/".into();assert!(super::http_warning(Some(&config)).is_none());
-    config.directory="http://127.0.0.1/backups/".into();assert!(super::http_warning(Some(&config)).is_some_and(|warning|warning.contains("回环 IP") && warning.contains("绕过代理") && warning.contains("仍未加密") && warning.contains("凭据和数据以明文传输") && warning.contains("敏感数据建议使用可信本机服务")));
+fn backup_sync_http_warning_covers_authenticated_and_anonymous_saved_endpoints() {
+    let mut config = crate::webdav::Config {
+        directory: "http://example.invalid/backups/".into(),
+        username: "fixture".into(),
+        password: "fixture-secret".into(),
+        automatic: false,
+    };
+    let warning = super::http_warning(Some(&config)).unwrap();
+    assert!(
+        warning.contains("用户名、密码")
+            && warning.contains("网络功能已停用")
+            && warning.contains("HTTPS")
+    );
+    assert!(!warning.contains(&config.password));
+    config.username.clear();
+    config.password.clear();
+    let warning = super::http_warning(Some(&config)).unwrap();
+    assert!(warning.contains("网络功能已停用") && warning.contains("HTTPS"));
+    config.directory = "https://example.invalid/backups/".into();
+    assert!(super::http_warning(Some(&config)).is_none());
+    config.directory = "http://127.0.0.1/backups/".into();
+    assert!(
+        super::http_warning(Some(&config)).is_some_and(|warning| warning.contains("回环 IP")
+            && warning.contains("绕过代理")
+            && warning.contains("仍未加密")
+            && warning.contains("凭据和数据以明文传输")
+            && warning.contains("敏感数据建议使用可信本机服务"))
+    );
     assert!(super::http_warning(None).is_none());
 }
 #[test]
-#[ignore="需要Windows图形环境，临时数据/回环服务；单独 --ignored --test-threads=1"]
-fn hidden_backup_sync_options_package_preview_merge_conflicts_and_close(){
-    use gpui_kit::{KeyDownEvent,Keystroke,PlatformInput,ScrollDelta,ScrollEvent};
-    let previous=std::env::var_os("LOCALAPPDATA");let sandbox=crate::webdav::tests::Sandbox::new();std::env::set_var("LOCALAPPDATA",&sandbox.0);
-    let dir=crate::store::dir();drop(crate::database::open(&dir).unwrap());
-    let result=Rc::new(RefCell::new(None::<String>));let report=result.clone();let finished=Rc::new(Cell::new(false));let finish=finished.clone();let completed=Rc::new(Cell::new(0));let count=completed.clone();
+#[ignore = "需要Windows图形环境，临时数据/回环服务；单独 --ignored --test-threads=1"]
+fn hidden_backup_sync_options_package_preview_merge_conflicts_and_close() {
+    use gpui_kit::{KeyDownEvent, Keystroke, PlatformInput, ScrollDelta, ScrollEvent};
+    let previous = std::env::var_os("LOCALAPPDATA");
+    let sandbox = crate::webdav::tests::Sandbox::new();
+    std::env::set_var("LOCALAPPDATA", &sandbox.0);
+    let dir = crate::store::dir();
+    drop(crate::database::open(&dir).unwrap());
+    let result = Rc::new(RefCell::new(None::<String>));
+    let report = result.clone();
+    let finished = Rc::new(Cell::new(false));
+    let finish = finished.clone();
+    let completed = Rc::new(Cell::new(0));
+    let count = completed.clone();
     super::super::render_tests::WEBDAV_MINIMUM_VIEWPORT.set(true);
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move|cx|{
         gpui_kit::init(cx);cx.spawn(async move|cx|{
@@ -143,6 +230,13 @@ fn hidden_backup_sync_options_package_preview_merge_conflicts_and_close(){
         }).detach();
     });
     super::super::render_tests::WEBDAV_MINIMUM_VIEWPORT.set(false);
-    if let Some(value)=previous{std::env::set_var("LOCALAPPDATA",value);}else{std::env::remove_var("LOCALAPPDATA");}
-    assert!(finished.get(),"异步验证未返回，事件循环提前退出");let error=result.borrow_mut().take();assert!(error.is_none(),"{}",error.unwrap_or_default());assert_eq!(completed.get(),2,"浅深主题都必须完成");
+    if let Some(value) = previous {
+        std::env::set_var("LOCALAPPDATA", value);
+    } else {
+        std::env::remove_var("LOCALAPPDATA");
+    }
+    assert!(finished.get(), "异步验证未返回，事件循环提前退出");
+    let error = result.borrow_mut().take();
+    assert!(error.is_none(), "{}", error.unwrap_or_default());
+    assert_eq!(completed.get(), 2, "浅深主题都必须完成");
 }

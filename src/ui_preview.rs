@@ -188,7 +188,9 @@ pub(super) fn sample() -> (crate::model::Config, crate::model::Shared, Option<St
     // 样例记录与房间按位置一一对应。增删或重排时要同步两组数据，以免奖品详情显示另一位主播。
     for (record, (_, name, ..)) in records.iter_mut().zip(rooms.iter()) {
         // 留一条未保存附加信息的旧记录，便于检查兼容展示。
-        if record.id == 900006 { continue; }
+        if record.id == 900006 {
+            continue;
+        }
         let sample = if record.kind == "red" {
             serde_json::json!({
                 "sender_name": "星光寄件人",
@@ -199,7 +201,11 @@ pub(super) fn sample() -> (crate::model::Config, crate::model::Shared, Option<St
         } else {
             serde_json::json!({"award_num": 3, "require_text": "需要关注主播"})
         };
-        record.info = crate::lottery_info::LotteryInfo::capture(&record.kind, name.trim_start_matches("示例 · "), &sample);
+        record.info = crate::lottery_info::LotteryInfo::capture(
+            &record.kind,
+            name.trim_start_matches("示例 · "),
+            &sample,
+        );
     }
     // source 和 id 在样例中相同；真实数据允许短号与实际房间号不同，业务操作不能依赖样例的相等关系。
     let mut view = View {
@@ -255,11 +261,14 @@ pub(super) fn sample() -> (crate::model::Config, crate::model::Shared, Option<St
             12 | 13 => LogEvent::Skipped,
             _ => LogEvent::Monitor,
         };
-        view.event(event, format!(
-            "[示例日志 {:02}/40] {}",
-            index + 1,
-            messages[index % messages.len()]
-        ));
+        view.event(
+            event,
+            format!(
+                "[示例日志 {:02}/40] {}",
+                index + 1,
+                messages[index % messages.len()]
+            ),
+        );
     }
     // 返回与正式窗口相同的共享容器，但没有数据库连接、账号凭据或后台监控句柄。
     let shared: Shared = Arc::new(Mutex::new(view));

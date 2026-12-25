@@ -20,8 +20,8 @@ use gpui_kit::{
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
         scroll::ScrollbarMode,
         switch::Switch,
-        WindowExt as _,
         ActiveTheme, Colorize as _, Disableable, Icon, Sizable, Theme, ThemeMode, TitleBar,
+        WindowExt as _,
     },
     prelude::*,
     *,
@@ -34,20 +34,20 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+#[path = "ui_login.rs"]
+mod account_ui;
 #[path = "ui_data.rs"]
 mod data;
 #[path = "ui_data_reads.rs"]
 mod data_reads;
 #[path = "ui_feature_host.rs"]
 mod feature_host;
-#[path = "ui_room_batch.rs"]
-mod room_batch;
-#[path = "ui_login.rs"]
-mod account_ui;
 #[path = "ui_native.rs"]
 mod native;
 #[path = "ui_preview.rs"]
 mod preview;
+#[path = "ui_room_batch.rs"]
+mod room_batch;
 #[path = "tray.rs"]
 mod tray;
 #[path = "ui_view.rs"]
@@ -62,9 +62,12 @@ pub(crate) fn detail_click(event: &ClickEvent, window: &mut Window, cx: &mut App
         ClickEvent::Touch(tap) => !tap.long_press && tap.tap_count == 1,
         ClickEvent::Mouse(mouse) => {
             let delta = mouse.up.position - mouse.down.position;
-            mouse.down.button == MouseButton::Left && mouse.down.click_count <= 1
-                && !mouse.down.modifiers.shift && !mouse.up.modifiers.shift
-                && delta.x.abs() < px(4.) && delta.y.abs() < px(4.)
+            mouse.down.button == MouseButton::Left
+                && mouse.down.click_count <= 1
+                && !mouse.down.modifiers.shift
+                && !mouse.up.modifiers.shift
+                && delta.x.abs() < px(4.)
+                && delta.y.abs() < px(4.)
                 && !gpui_kit::base::TextSelection::has_selection(window, cx)
         }
     }
@@ -86,7 +89,12 @@ const RESOURCE_SLOTS: u8 = 4;
 
 // 移除后再添加的房间号可能相同。按 Rc 实例识别请求，防止旧回调清空新任务或发出过期提醒。
 fn finish_live_request(pending: &mut Vec<Rc<u64>>, request: &Rc<u64>) -> bool {
-    let Some(index) = pending.iter().position(|current| Rc::ptr_eq(current, request)) else { return false; };
+    let Some(index) = pending
+        .iter()
+        .position(|current| Rc::ptr_eq(current, request))
+    else {
+        return false;
+    };
     pending.remove(index);
     true
 }
@@ -183,7 +191,9 @@ impl Footer {
     fn show_notice(&mut self, notice: &crate::notification::Notice, now: Instant) {
         use crate::notification::Kind;
         let kind = match notice.kind {
-            Kind::Stopped(_) | Kind::Failed(_) | Kind::Verification(_) | Kind::LoginExpired => FeedbackKind::Warning,
+            Kind::Stopped(_) | Kind::Failed(_) | Kind::Verification(_) | Kind::LoginExpired => {
+                FeedbackKind::Warning
+            }
             _ => FeedbackKind::Info,
         };
         let mut message = notice.title.clone();
@@ -211,7 +221,10 @@ impl Footer {
     fn expire(&mut self, now: Instant) -> bool {
         self.last_warning.take_if(|(_, until)| now >= *until);
         self.hovered_since.is_none()
-            && self.current.take_if(|f| f.deadline.is_some_and(|end| now >= end)).is_some()
+            && self
+                .current
+                .take_if(|f| f.deadline.is_some_and(|end| now >= end))
+                .is_some()
     }
 
     // 阅读中、操作失败或等待安全停止时，最新警告留在日志缓冲区，避免抢占提示。
@@ -226,13 +239,16 @@ impl Footer {
         let crate::logging::LogWarning { id, line } = warning;
         let (time, body) = data::log_fields(&line);
         // 只与最近一次展示的警告正文比较。连续重复不延长一分钟的冷却，另一条警告会替换比较对象。
-        if self.last_warning.as_ref().is_some_and(|(last, until)| {
-            now < *until && data::log_fields(last).1 == body
-        }) {
+        if self
+            .last_warning
+            .as_ref()
+            .is_some_and(|(last, until)| now < *until && data::log_fields(last).1 == body)
+        {
             return false;
         }
         let clock = time.rsplit(' ').next().unwrap_or(time);
-        let mut feedback = Feedback::new(FeedbackKind::Warning, format!("警告  {clock}  {body}"), now);
+        let mut feedback =
+            Feedback::new(FeedbackKind::Warning, format!("警告  {clock}  {body}"), now);
         feedback.target = id.map(crate::notification::Target::Log);
         self.current = Some(feedback);
         self.last_warning = Some((line, now + Duration::from_secs(60)));
@@ -261,7 +277,12 @@ struct PreferenceWrite {
 }
 
 impl PreferenceWrite {
-    fn flush(&mut self, now: Instant, exiting: bool, save: impl FnOnce() -> Result<()>) -> Result<()> {
+    fn flush(
+        &mut self,
+        now: Instant,
+        exiting: bool,
+        save: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         if !self.dirty || (!exiting && self.retry_at.is_some_and(|at| now < at)) {
             return Ok(());
         }
@@ -376,8 +397,14 @@ enum DailyBackup {
     #[default]
     Pending,
     Working,
-    Done { day: jiff::civil::Date, created: bool, check_at: Instant },
-    Failed { retry_at: Instant },
+    Done {
+        day: jiff::civil::Date,
+        created: bool,
+        check_at: Instant,
+    },
+    Failed {
+        retry_at: Instant,
+    },
 }
 
 #[derive(Default)]
@@ -455,17 +482,31 @@ impl DataDirectoryGate {
 }
 
 /// 返回（配置来源号，规范房号）。无已配置来源时以规范号作为新增目标。
-fn resolve_medal_room(medal: &crate::medal::Medal, recent: Option<crate::api::RoomRead>,
-    configured: &[u64], rooms: &[crate::model::RoomSnapshot]) -> Result<(u64, u64)> {
+fn resolve_medal_room(
+    medal: &crate::medal::Medal,
+    recent: Option<crate::api::RoomRead>,
+    configured: &[u64],
+    rooms: &[crate::model::RoomSnapshot],
+) -> Result<(u64, u64)> {
     let anchor = medal.anchor;
     let requested = medal.link_room();
     let conflict = "直播间主播身份已变化，请刷新勋章墙后重试";
-    ensure!(anchor > 0 && recent.is_none_or(|read| read.anchor == anchor), "{conflict}");
-    let active = rooms.iter().filter(|r| configured.binary_search(&r.source).is_ok());
-    let confirmed = active.clone().filter(|r| r.anchor == anchor)
+    ensure!(
+        anchor > 0 && recent.is_none_or(|read| read.anchor == anchor),
+        "{conflict}"
+    );
+    let active = rooms
+        .iter()
+        .filter(|r| configured.binary_search(&r.source).is_ok());
+    let confirmed = active
+        .clone()
+        .filter(|r| r.anchor == anchor)
         .min_by_key(|r| (r.source != requested, r.id != requested, r.id == 0));
-    let canonical = confirmed.map(|r| r.id).filter(|id| *id > 0)
-        .or_else(|| recent.map(|r| r.room).filter(|id| *id > 0)).unwrap_or(requested);
+    let canonical = confirmed
+        .map(|r| r.id)
+        .filter(|id| *id > 0)
+        .or_else(|| recent.map(|r| r.room).filter(|id| *id > 0))
+        .unwrap_or(requested);
     let matches = |id| id != 0 && (id == requested || id == canonical);
     let mut source = confirmed.map(|r| r.source);
     for row in active {
@@ -474,7 +515,16 @@ fn resolve_medal_room(medal: &crate::medal::Medal, recent: Option<crate::api::Ro
             source.get_or_insert(row.source);
         }
     }
-    Ok((source.unwrap_or_else(|| if configured.contains(&requested) { requested } else { canonical }), canonical))
+    Ok((
+        source.unwrap_or_else(|| {
+            if configured.contains(&requested) {
+                requested
+            } else {
+                canonical
+            }
+        }),
+        canonical,
+    ))
 }
 
 /// 主窗口拥有的交互状态；shared 是后台真实状态，rooms/logs/panels 是可重建展示快照。
@@ -519,7 +569,11 @@ struct LotteryApp {
     history_search: Entity<InputState>,
     log_center: view::log_center::LogCenter,
     history_query: crate::database::Query,
-    saved_history: [(crate::database::Query, String, crate::ui_scroll::LazyRows<crate::notification::RecordId>); 2],
+    saved_history: [(
+        crate::database::Query,
+        String,
+        crate::ui_scroll::LazyRows<crate::notification::RecordId>,
+    ); 2],
     history_exporting: bool,
     history_result: crate::database::History,
     history_reader: crate::database::HistoryReader,
@@ -599,11 +653,17 @@ pub fn run() -> Result<()> {
         let initial = Arc::new(config.clone());
         shared.lock().unwrap().configure_logs(initial.clone());
         if let Err(e) = crate::medal_avatar::migrate_live_avatars(&store::dir()) {
-            shared.lock().unwrap().log(format!("迁移开播头像缓存失败：{e:#}"));
+            shared
+                .lock()
+                .unwrap()
+                .log(format!("迁移开播头像缓存失败：{e:#}"));
         }
         match crate::log_archive::Worker::start(store::dir(), &shared, initial) {
             Ok(worker) => log_worker = Some(worker),
-            Err(error) => shared.lock().unwrap().log(format!("运行日志仅保留在内存，无法启动日志线程：{error}")),
+            Err(error) => shared
+                .lock()
+                .unwrap()
+                .log(format!("运行日志仅保留在内存，无法启动日志线程：{error}")),
         }
         (config, shared, None)
     };
@@ -621,7 +681,8 @@ pub fn run() -> Result<()> {
         Some(tray::Tray::new()?)
     };
     // 初始化/迁移失败时必须让用户看见错误，不可把它藏在托盘。
-    let start_hidden = !is_preview && tray.is_some() && config.start_to_tray && initial_feedback.is_none();
+    let start_hidden =
+        !is_preview && tray.is_some() && config.start_to_tray && initial_feedback.is_none();
     let startup_error = Rc::new(RefCell::new(None));
     let error_result = startup_error.clone();
     let exit_view = shared.clone();
@@ -642,8 +703,14 @@ pub fn run() -> Result<()> {
             let bounds = Bounds::centered(None, window_size(&config, display_size), cx);
             // 小屏幕使用适配后的尺寸作为下限，避免常规最小宽高导致窗口超出屏幕。
             let minimum_size = size(
-                bounds.size.width.min(px(crate::model::MIN_WINDOW_WIDTH as f32)),
-                bounds.size.height.min(px(crate::model::MIN_WINDOW_HEIGHT as f32)),
+                bounds
+                    .size
+                    .width
+                    .min(px(crate::model::MIN_WINDOW_WIDTH as f32)),
+                bounds
+                    .size
+                    .height
+                    .min(px(crate::model::MIN_WINDOW_HEIGHT as f32)),
             );
             let title = if is_preview {
                 "B站直播抽奖助手 · 示例预览"
@@ -691,7 +758,10 @@ pub fn run() -> Result<()> {
             .detach();
         });
     if let Some(worker) = log_worker {
-        exit_view.lock().unwrap().event(LogEvent::Monitor, "程序退出");
+        exit_view
+            .lock()
+            .unwrap()
+            .event(LogEvent::Monitor, "程序退出");
         drop(worker);
     }
     if let Some(error) = error_result.borrow_mut().take() {
@@ -778,16 +848,24 @@ impl LotteryApp {
             history_export: self.history_exporting,
             log_center: self.log_center.busy(),
             claim_save: self.claim_saving,
-            backup: self.backup_busy || self.webdav.busy || (self.backup_sync.busy && !self.backup_sync.applying),
+            backup: self.backup_busy
+                || self.webdav.busy
+                || (self.backup_sync.busy && !self.backup_sync.applying),
             restore_pending: self.restore.pending(),
             restore_busy: self.restore_busy,
         }
     }
 
     // 所有真实读库入口在修改 Loading/草稿前同步准入；展示 busy 清除不影响已发任务的租约。
-    pub(super) fn begin_data_read(&self, cx: &App, additionally_blocked: bool) -> Option<data_reads::Lease> {
+    pub(super) fn begin_data_read(
+        &self,
+        cx: &App,
+        additionally_blocked: bool,
+    ) -> Option<data_reads::Lease> {
         let gate = self.data_directory_gate(cx);
-        self.data_reads.try_acquire(self.preview || self.exiting || gate.restore_pending_or_busy() || additionally_blocked)
+        self.data_reads.try_acquire(
+            self.preview || self.exiting || gate.restore_pending_or_busy() || additionally_blocked,
+        )
     }
 
     fn new(
@@ -818,7 +896,8 @@ impl LotteryApp {
                 .placeholder("房间号、主播、标题或 #配置号")
                 .default_value(ui_preferences.room_search.clone())
         });
-        let history_search = cx.new(|cx| InputState::new(window, cx).placeholder("房间号、抽奖 ID、主播或奖品"));
+        let history_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("房间号、抽奖 ID、主播或奖品"));
         let cookie_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("粘贴 B 站 Cookie")
@@ -832,11 +911,18 @@ impl LotteryApp {
         let saved_fields: Vec<_> = settings::editor_values(&config).collect();
         let editors = Self::make_editors(&saved_fields, window, cx);
         let initial_color = picker_color(&config.accent_color, cx.theme().mode == ThemeMode::Dark);
-        let accent_picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(initial_color));
+        let accent_picker =
+            cx.new(|cx| ColorPickerState::new(window, cx).default_value(initial_color));
         let mut subscriptions = vec![cx.subscribe_in(
-            &accent_picker, window, |ui, picker, event: &ColorPickerEvent, window, cx| {
-                let ColorPickerEvent::Change(Some(color)) = event else { return };
-                if ui.exiting { return; }
+            &accent_picker,
+            window,
+            |ui, picker, event: &ColorPickerEvent, window, cx| {
+                let ColorPickerEvent::Change(Some(color)) = event else {
+                    return;
+                };
+                if ui.exiting {
+                    return;
+                }
                 let opaque = Hsla { a: 1., ..*color };
                 if color.a != 1. {
                     picker.update(cx, |state, cx| state.set_value(opaque, window, cx));
@@ -844,15 +930,20 @@ impl LotteryApp {
                 ui.select_accent(opaque.to_hex(), cx);
             },
         )];
-        let setting_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索所有设置  Ctrl+F"));
+        let setting_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索所有设置  Ctrl+F"));
         let webdav = view::webdav::WebDav::new(is_preview, window, cx, &mut subscriptions);
         let backup_sync = view::backup_sync::BackupSync::new(is_preview, window, cx);
-        subscriptions.push(cx.subscribe_in(&setting_search, window, |ui, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                ui.settings_scroll.set_offset(point(px(0.), px(0.)));
-                cx.notify();
-            }
-        }));
+        subscriptions.push(cx.subscribe_in(
+            &setting_search,
+            window,
+            |ui, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    ui.settings_scroll.set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                }
+            },
+        ));
         for editor in &editors {
             let subscription = match editor {
                 SettingEditor::Bool(_) | SettingEditor::Choice(_) => continue,
@@ -892,12 +983,18 @@ impl LotteryApp {
             },
         ));
         subscriptions.push(cx.subscribe_in(
-            &history_search, window, |ui, _, event: &InputEvent, window, cx| {
+            &history_search,
+            window,
+            |ui, _, event: &InputEvent, window, cx| {
                 match event {
-                    InputEvent::PressEnter { .. } => ui.search_history(ui.history_query.wins, window, cx),
+                    InputEvent::PressEnter { .. } => {
+                        ui.search_history(ui.history_query.wins, window, cx)
+                    }
                     // 清空已用关键词立即解除筛选。只删除未提交的草稿时保留当前页。
-                    InputEvent::Change if !ui.history_query.search.is_empty()
-                        && ui.history_search.read(cx).value().trim().is_empty() => {
+                    InputEvent::Change
+                        if !ui.history_query.search.is_empty()
+                            && ui.history_search.read(cx).value().trim().is_empty() =>
+                    {
                         ui.search_history(ui.history_query.wins, window, cx);
                     }
                     InputEvent::Change => cx.notify(),
@@ -911,7 +1008,8 @@ impl LotteryApp {
             window,
             |ui, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
-                    ui.json_dirty = ui.json_input.read(cx).value().as_str() != config_json(&ui.config);
+                    ui.json_dirty =
+                        ui.json_input.read(cx).value().as_str() != config_json(&ui.config);
                     cx.notify();
                 }
             },
@@ -952,10 +1050,18 @@ impl LotteryApp {
         let mut footer = Footer::default();
         let now = Instant::now();
         match (initial_feedback, &native) {
-            (_, Err(_)) if start_hidden => footer.show(FeedbackKind::Error, "原生窗口初始化失败，已自动显示", now),
+            (_, Err(_)) if start_hidden => {
+                footer.show(FeedbackKind::Error, "原生窗口初始化失败，已自动显示", now)
+            }
             (Some(message), _) => footer.show(FeedbackKind::Error, message, now),
-            (_, Err(error)) => footer.show(FeedbackKind::Error, format!("窗口接线失败：{error:#}"), now),
-            _ if is_preview => footer.show(FeedbackKind::Info, "示例预览 · 使用模拟数据，编辑仅保留在本次窗口", now),
+            (_, Err(error)) => {
+                footer.show(FeedbackKind::Error, format!("窗口接线失败：{error:#}"), now)
+            }
+            _ if is_preview => footer.show(
+                FeedbackKind::Info,
+                "示例预览 · 使用模拟数据，编辑仅保留在本次窗口",
+                now,
+            ),
             _ => footer.show(FeedbackKind::Waiting, "正在恢复参与记录…", now),
         }
         let account_client = Rc::new(Account::new(is_preview, &config));
@@ -980,7 +1086,8 @@ impl LotteryApp {
         subscriptions.push(cx.subscribe(
             &medal_panel,
             |ui, _, filters: &crate::ui_layout::MedalFilters, cx| {
-                let scope_changed = ui.ui_preferences.medal_filters.task_scope != filters.task_scope;
+                let scope_changed =
+                    ui.ui_preferences.medal_filters.task_scope != filters.task_scope;
                 ui.ui_preferences.medal_filters.clone_from(filters);
                 if scope_changed {
                     ui.save_ui_preferences(cx);
@@ -1104,7 +1211,9 @@ impl LotteryApp {
         };
         window.set_rem_size(px(crate::ui_layout::rem_size(ui.config.ui_font_size)));
         ui.workspace_focus.focus(window, cx);
-        if ui.restore.pending() {ui.restore_ledger(cx);}
+        if ui.restore.pending() {
+            ui.restore_ledger(cx);
+        }
         ui.refresh(window, cx);
         ui
     }
@@ -1197,11 +1306,18 @@ impl LotteryApp {
     fn flush_ui_preferences(&mut self, exiting: bool, cx: &mut Context<Self>) {
         let retrying = self.preference_write.retry_at.is_some();
         let result = self.preference_write.flush(Instant::now(), exiting, || {
-            if self.preview { Ok(()) } else { self.ui_preferences.save(&store::dir()) }
+            if self.preview {
+                Ok(())
+            } else {
+                self.ui_preferences.save(&store::dir())
+            }
         });
         if let Err(error) = result {
             if exiting {
-                self.shared.lock().unwrap().log(format!("退出时补存界面偏好失败：{error:#}"));
+                self.shared
+                    .lock()
+                    .unwrap()
+                    .log(format!("退出时补存界面偏好失败：{error:#}"));
             } else if !retrying {
                 self.report(Err(error.context("界面偏好尚未保存，将自动重试")), "", cx);
             }
@@ -1212,7 +1328,12 @@ impl LotteryApp {
         let next = (self.expanded_panel != Some(panel)).then_some(panel);
         if self.expanded_panel == Some(DashboardPanel::Logs) || next == Some(DashboardPanel::Logs) {
             let position = LogPosition::capture(&self.log_scroll, &self.logs);
-            position.restore(&self.log_scroll, &self.logs, self.log_following, &self.config);
+            position.restore(
+                &self.log_scroll,
+                &self.logs,
+                self.log_following,
+                &self.config,
+            );
         }
         self.expanded_panel = next;
         self.workspace_focus.focus(window, cx);
@@ -1232,7 +1353,10 @@ impl LotteryApp {
     }
 
     fn select_accent(&mut self, value: String, cx: &mut Context<Self>) {
-        if let Some(index) = settings::SETTINGS.iter().position(|d| d.key == "accent_color") {
+        if let Some(index) = settings::SETTINGS
+            .iter()
+            .position(|d| d.key == "accent_color")
+        {
             self.editors[index] = SettingEditor::Choice(value);
             self.form_changed(cx);
         }
@@ -1262,17 +1386,15 @@ impl LotteryApp {
         settings::SETTINGS
             .iter()
             .zip(saved_fields.iter().cloned())
-            .map(|(def,value)| {
-                match def.kind {
-                    SettingKind::Bool => SettingEditor::Bool(value == "true"),
-                    SettingKind::Choice { .. } => SettingEditor::Choice(value),
-                    SettingKind::Number { .. } => SettingEditor::Number(
-                        cx.new(|cx| InputState::new(window, cx).default_value(value)),
-                    ),
-                    SettingKind::Text { .. } => SettingEditor::Text(
-                        cx.new(|cx| TextareaState::new(window, cx).default_value(value)),
-                    ),
-                }
+            .map(|(def, value)| match def.kind {
+                SettingKind::Bool => SettingEditor::Bool(value == "true"),
+                SettingKind::Choice { .. } => SettingEditor::Choice(value),
+                SettingKind::Number { .. } => SettingEditor::Number(
+                    cx.new(|cx| InputState::new(window, cx).default_value(value)),
+                ),
+                SettingKind::Text { .. } => SettingEditor::Text(
+                    cx.new(|cx| TextareaState::new(window, cx).default_value(value)),
+                ),
             })
             .collect()
     }
@@ -1280,7 +1402,10 @@ impl LotteryApp {
         let now = Instant::now();
         match result {
             Ok(()) => self.footer.show(FeedbackKind::Info, success, now),
-            Err(error) => self.footer.show(FeedbackKind::Error, format!("操作失败：{error:#}"), now),
+            Err(error) => {
+                self.footer
+                    .show(FeedbackKind::Error, format!("操作失败：{error:#}"), now)
+            }
         }
         cx.notify();
     }
@@ -1289,13 +1414,20 @@ impl LotteryApp {
         self.sync_json(window, cx);
     }
     fn sync_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let color = picker_color(&self.config.accent_color, cx.theme().mode == ThemeMode::Dark);
+        let color = picker_color(
+            &self.config.accent_color,
+            cx.theme().mode == ThemeMode::Dark,
+        );
         self.accent_picker.update(cx, |picker, cx| {
             picker.set_open(false, cx);
             picker.set_value(color, window, cx);
         });
         self.saved_fields = settings::editor_values(&self.config).collect();
-        for (editor, value) in self.editors.iter_mut().zip(self.saved_fields.iter().cloned()) {
+        for (editor, value) in self
+            .editors
+            .iter_mut()
+            .zip(self.saved_fields.iter().cloned())
+        {
             match editor {
                 SettingEditor::Bool(checked) => *checked = value == "true",
                 SettingEditor::Choice(selected) => *selected = value,
@@ -1317,12 +1449,15 @@ impl LotteryApp {
     }
     /// 在配置副本上逐项校验，任何输入无效都不替换当前生效配置。
     fn draft(&self, cx: &App) -> Result<Config> {
-        settings::draft(&self.config, self.editors.iter().map(|editor| match editor {
+        settings::draft(
+            &self.config,
+            self.editors.iter().map(|editor| match editor {
                 SettingEditor::Bool(checked) => checked.to_string(),
                 SettingEditor::Choice(selected) => selected.clone(),
                 SettingEditor::Number(input) => input.read(cx).value().to_string(),
                 SettingEditor::Text(input) => input.read(cx).value().to_string(),
-        }))
+            }),
+        )
     }
     /// 统一校验、保存和热更新入口；预览仅应用内存状态，不写用户数据。
     /// 正式模式先应用变动的开机启动项，写配置失败时尝试恢复启动项。
@@ -1344,19 +1479,27 @@ impl LotteryApp {
             store::save(&next).map_err(|error| {
                 if startup_changed {
                     save_error(error, crate::startup::apply(self.config.start_with_windows))
-                } else { error }
+                } else {
+                    error
+                }
             })?;
         }
         if !self.preview && self.config.rooms != next.rooms {
             // 房间被移除后，在途开播资料请求由回调身份校验作废，排队提醒同步清理。
-            self.pending_live.retain(|source| next.rooms.contains(source));
-            self.shared.lock().unwrap().notifications.retain(|n| !matches!(n.kind,
-                crate::notification::Kind::Live { source, .. } if !next.rooms.contains(&source)));
+            self.pending_live
+                .retain(|source| next.rooms.contains(source));
+            self.shared.lock().unwrap().notifications.retain(|n| {
+                !matches!(n.kind,
+                crate::notification::Kind::Live { source, .. } if !next.rooms.contains(&source))
+            });
         }
         if let Some(runner) = &self.runner {
             runner.update_config(next.clone())?;
         } else {
-            self.shared.lock().unwrap().configure_logs(Arc::new(next.clone()));
+            self.shared
+                .lock()
+                .unwrap()
+                .configure_logs(Arc::new(next.clone()));
         }
         self.account_client.set_gaps(&next);
         if !self.preview && next != self.config {
@@ -1377,10 +1520,14 @@ impl LotteryApp {
                 self.log_scroll.scroll_to_end();
             }
         }
-        if next.rooms != self.config.rooms { self.removed_room = None; self.wall_rooms_revision = None; }
+        if next.rooms != self.config.rooms {
+            self.removed_room = None;
+            self.wall_rooms_revision = None;
+        }
         self.config = next;
         let room_opener = crate::room_open::RoomOpener::from_config(&self.config);
-        self.medal_panel.update(cx, |panel, _| panel.set_room_opener(room_opener));
+        self.medal_panel
+            .update(cx, |panel, _| panel.set_room_opener(room_opener));
         if appearance_changed {
             Theme::change(
                 theme_mode(&self.config, window.appearance()),
@@ -1397,7 +1544,8 @@ impl LotteryApp {
             let display_size = window.display(cx).map(|display| display.bounds().size);
             window.resize(window_size(&self.config, display_size));
         }
-        self.rooms.retain(|room| self.config.rooms.binary_search(&room.source).is_ok());
+        self.rooms
+            .retain(|room| self.config.rooms.binary_search(&room.source).is_ok());
         self.prune_room_batch_selection();
         self.last_rooms_revision = None;
         self.last_record_page = None;
@@ -1441,7 +1589,12 @@ impl LotteryApp {
             }
             .into();
             self.persist(next, window, cx)?;
-            for ((editor, saved), def) in self.editors.iter_mut().zip(&mut self.saved_fields).zip(settings::SETTINGS) {
+            for ((editor, saved), def) in self
+                .editors
+                .iter_mut()
+                .zip(&mut self.saved_fields)
+                .zip(settings::SETTINGS)
+            {
                 if def.key == "theme_mode" {
                     *editor = SettingEditor::Choice(self.config.theme_mode.clone());
                     saved.clone_from(&self.config.theme_mode);
@@ -1453,25 +1606,26 @@ impl LotteryApp {
         })();
         self.report(result, "主题已保存", cx);
     }
-    fn save_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_json(&mut self, exit_after: bool, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.json_input.read(cx).value();
-        let mut notice = None;
-        let result = (|| {
+        let result = (|| -> Result<()> {
             ensure!(!self.dirty, "设置表单有未保存修改，请先保存或放弃修改");
+            ensure!(
+                !self.stopping && !self.exiting && !self.restore_busy,
+                "当前操作尚未结束，请稍候"
+            );
             let (next, warning) = store::import_settings(&text, self.runner.is_some())?;
-            notice = warning;
-            self.persist(next, window, cx)
+            self.preview_json_import(next, warning, text.to_string(), exit_after, window, cx);
+            Ok(())
         })();
-        if result.is_ok() {
-            self.sync_editors(window, cx);
-        }
-        self.report(result, notice.unwrap_or("JSON 配置已应用，请核对参与设置"), cx);
+        self.report(result, "已打开配置差异预览；确认后才会应用 JSON", cx);
     }
     fn room_filter_changed(&mut self, cx: &mut Context<Self>) {
         self.ui_preferences.room_search = self.room_search.read(cx).value().to_string();
         self.prune_room_batch_selection();
         self.preference_write.dirty = true;
-        self.room_scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        self.room_scroll
+            .scroll_to_item_strict(0, ScrollStrategy::Top);
         cx.notify();
     }
     fn clear_room_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1504,47 +1658,93 @@ impl LotteryApp {
     }
     fn sync_wall_rooms(&mut self, cx: &mut Context<Self>) {
         let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if self.wall_rooms_revision == Some(shared.rooms_revision) { return; }
+        if self.wall_rooms_revision == Some(shared.rooms_revision) {
+            return;
+        }
         self.wall_rooms_revision = Some(shared.rooms_revision);
         let rooms = shared.rooms.clone();
         drop(shared);
-        self.medal_panel.update(cx, |panel, cx| panel.set_monitored_rooms(&self.config.rooms, &rooms, cx));
+        self.medal_panel.update(cx, |panel, cx| {
+            panel.set_monitored_rooms(&self.config.rooms, &rooms, cx)
+        });
     }
 
     fn linked_medal(&self, anchor: u64, room: u64, cx: &App) -> Option<crate::medal::Medal> {
         let api = self.account_client.current()?;
-        if self.preview || api.expired() { return None; }
-        self.medal_panel.read(cx).linked_medal(api.local_medal_uid()?, anchor, room)
+        if self.preview || api.expired() {
+            return None;
+        }
+        self.medal_panel
+            .read(cx)
+            .linked_medal(api.local_medal_uid()?, anchor, room)
     }
 
     fn go_to_medal(&mut self, anchor: u64, room: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.restore_busy || self.exiting || self.preview { return; }
-        let uid = self.account_client.current().filter(|api| !api.expired()).and_then(|api| api.local_medal_uid());
-        if uid.is_some_and(|uid| self.medal_panel.update(cx, |panel, cx| panel.locate_medal(uid, anchor, room, window, cx))) {
+        if self.restore_busy || self.exiting || self.preview {
+            return;
+        }
+        let uid = self
+            .account_client
+            .current()
+            .filter(|api| !api.expired())
+            .and_then(|api| api.local_medal_uid());
+        if uid.is_some_and(|uid| {
+            self.medal_panel.update(cx, |panel, cx| {
+                panel.locate_medal(uid, anchor, room, window, cx)
+            })
+        }) {
             self.navigate(Page::Medals, window, cx);
         } else {
-            self.report(Err(anyhow::anyhow!("账号或勋章已变化，请刷新勋章墙后重试")), "", cx);
+            self.report(
+                Err(anyhow::anyhow!("账号或勋章已变化，请刷新勋章墙后重试")),
+                "",
+                cx,
+            );
         }
     }
 
-    fn add_medal_room_to_monitor(&mut self, uid: u64, anchor: u64, room: u64, allow_add: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_medal_room_to_monitor(
+        &mut self,
+        uid: u64,
+        anchor: u64,
+        room: u64,
+        allow_add: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let result = (|| -> Result<(u64, bool)> {
             ensure!(!self.preview, "示例预览不修改直播列表");
             ensure!(uid > 0 && anchor > 0, "勋章主播信息无效，请刷新勋章墙");
             ensure!(!self.exiting, "正在退出");
             let api = self.account_client.api()?;
-            ensure!(!api.expired() && api.local_medal_uid() == Some(uid), "当前登录账号与勋章墙不一致或已过期，请刷新勋章墙后重试");
-            let medal = self.medal_panel.read(cx).room_detail_medal(uid, anchor, room)
+            ensure!(
+                !api.expired() && api.local_medal_uid() == Some(uid),
+                "当前登录账号与勋章墙不一致或已过期，请刷新勋章墙后重试"
+            );
+            let medal = self
+                .medal_panel
+                .read(cx)
+                .room_detail_medal(uid, anchor, room)
                 .ok_or_else(|| anyhow::anyhow!("勋章主播或房间已变化，请刷新勋章墙后重试"))?;
             let recent = api.recent_room(anchor, medal.link_room());
-            let (source, room) = resolve_medal_room(&medal, recent, &self.config.rooms,
-                &self.shared.lock().unwrap_or_else(|e| e.into_inner()).rooms)?;
-            ensure!(room > 0, "勋章墙没有可用的直播间号，暂时无法加入直播列表；请刷新勋章墙后重试");
+            let (source, room) = resolve_medal_room(
+                &medal,
+                recent,
+                &self.config.rooms,
+                &self.shared.lock().unwrap_or_else(|e| e.into_inner()).rooms,
+            )?;
+            ensure!(
+                room > 0,
+                "勋章墙没有可用的直播间号，暂时无法加入直播列表；请刷新勋章墙后重试"
+            );
             let added = if self.config.rooms.contains(&source) {
                 false
             } else {
                 ensure!(allow_add, "房间已移除，请重新打开详情");
-                ensure!(!self.json_dirty, "高级 JSON 有未应用修改，请先应用或重置 JSON");
+                ensure!(
+                    !self.json_dirty,
+                    "高级 JSON 有未应用修改，请先应用或重置 JSON"
+                );
                 ensure!(!self.stopping, "正在停止监控，请稍候");
                 let mut next = self.config.clone();
                 next.rooms.push(room);
@@ -1561,27 +1761,47 @@ impl LotteryApp {
                 // 复用工作台现有筛选定位，不自动开启开播提醒；用户仍可在对应行单独决定。
                 self.ui_preferences.room_group = None;
                 self.ui_preferences.room_filter = Default::default();
-                self.room_search.update(cx, |input, cx| input.set_value(format!("#{room}"), window, cx));
+                self.room_search.update(cx, |input, cx| {
+                    input.set_value(format!("#{room}"), window, cx)
+                });
                 self.navigate(Page::Dashboard, window, cx);
                 self.room_filter_changed(cx);
-                self.report(Ok(()), if added { "已加入直播列表；工作台开始监控后会更新状态，开播提醒默认关闭" } else { "该房间已在直播列表，已定位到工作台" }, cx);
+                self.report(
+                    Ok(()),
+                    if added {
+                        "已加入直播列表；工作台开始监控后会更新状态，开播提醒默认关闭"
+                    } else {
+                        "该房间已在直播列表，已定位到工作台"
+                    },
+                    cx,
+                );
             }
             Err(error) => self.report(Err(error), "", cx),
         }
     }
     fn toggle_live_notice(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let mut next=self.config.clone();
-        let enable=!next.live_notice_rooms.contains(&id);
-        let result=(|| -> Result<()> {
-            ensure!(!self.json_dirty,"请先应用或重置高级 JSON");
-            ensure!(next.rooms.contains(&id),"房间已移除");
-            if enable {next.live_notice_rooms.push(id);}else{next.live_notice_rooms.retain(|r|*r!=id);}
-            self.persist(next,window,cx)?;
-            self.sync_json(window,cx);
+        let mut next = self.config.clone();
+        let enable = !next.live_notice_rooms.contains(&id);
+        let result = (|| -> Result<()> {
+            ensure!(!self.json_dirty, "请先应用或重置高级 JSON");
+            ensure!(next.rooms.contains(&id), "房间已移除");
+            if enable {
+                next.live_notice_rooms.push(id);
+            } else {
+                next.live_notice_rooms.retain(|r| *r != id);
+            }
+            self.persist(next, window, cx)?;
+            self.sync_json(window, cx);
             Ok(())
         })();
-        let message=if !enable {"已关闭该房间的开播提醒"}else if !self.config.notify_live {"已保存，请在系统通知设置中开启开播提醒"}else{"已开启该房间的开播提醒"};
-        self.report(result,message,cx);
+        let message = if !enable {
+            "已关闭该房间的开播提醒"
+        } else if !self.config.notify_live {
+            "已保存，请在系统通知设置中开启开播提醒"
+        } else {
+            "已开启该房间的开播提醒"
+        };
+        self.report(result, message, cx);
     }
     fn remove_room(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let result = (|| -> Result<()> {
@@ -1608,7 +1828,10 @@ impl LotteryApp {
         let result = (|| -> Result<()> {
             ensure!(!self.preview, "示例预览不连接账号或网络");
             ensure!(!self.restore_busy, "正在恢复数据库，请稍候");
-            ensure!(!self.restore.pending() && !self.exiting, "正在恢复记录或退出，请稍候");
+            ensure!(
+                !self.restore.pending() && !self.exiting,
+                "正在恢复记录或退出，请稍候"
+            );
             ensure!(self.runner.is_none(), "监控已在运行");
             ensure!(
                 !self.dirty && !self.json_dirty,
@@ -1625,7 +1848,10 @@ impl LotteryApp {
             self.stopping = false;
             self.resume_at = None;
             self.started_at = Some(Instant::now());
-            self.shared.lock().unwrap().event(LogEvent::Monitor, "正在校验参与记录");
+            self.shared
+                .lock()
+                .unwrap()
+                .event(LogEvent::Monitor, "正在校验参与记录");
             Ok(())
         })();
         self.report(result, "正在启动监控", cx);
@@ -1639,7 +1865,11 @@ impl LotteryApp {
             self.stopping = true;
         }
         if self.stopping {
-            self.footer.show(FeedbackKind::Waiting, "正在暂停，等待后台请求安全结束", Instant::now());
+            self.footer.show(
+                FeedbackKind::Waiting,
+                "正在暂停，等待后台请求安全结束",
+                Instant::now(),
+            );
             cx.notify();
             return;
         }
@@ -1647,7 +1877,9 @@ impl LotteryApp {
     }
     /// 通知监控和勋章任务停止，后台任务结束后补存最后的界面偏好。
     fn request_exit(&mut self, cx: &mut Context<Self>) {
-        if self.restore_busy { return; }
+        if self.restore_busy {
+            return;
+        }
         self.resume_at = None;
         self.sign_in = None;
         self.exiting = true;
@@ -1660,7 +1892,11 @@ impl LotteryApp {
             self.flush_ui_preferences(true, cx);
             cx.quit();
         } else {
-            self.footer.show(FeedbackKind::Waiting, "正在安全退出，等待后台任务结束…", Instant::now());
+            self.footer.show(
+                FeedbackKind::Waiting,
+                "正在安全退出，等待后台任务结束…",
+                Instant::now(),
+            );
             cx.notify();
         }
     }
@@ -1668,7 +1904,9 @@ impl LotteryApp {
         !self.data_directory_gate(cx).blocks_exit()
     }
     fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.restore_busy { return; }
+        if self.restore_busy {
+            return;
+        }
         let result = (|| -> Result<()> {
             let tray = self.tray.as_ref().context("示例预览不隐藏到托盘")?;
             // 必须先确认托盘可用再隐藏，避免主窗口隐藏后失去恢复入口。
@@ -1701,7 +1939,8 @@ impl LotteryApp {
         if background {
             self.footer.hover(false, Instant::now());
         }
-        self.idle_reclaim.visibility_changed(background, Instant::now());
+        self.idle_reclaim
+            .visibility_changed(background, Instant::now());
         self.last_rooms_revision = None;
         self.last_records_revision = u64::MAX;
         self.last_record_page = None;
@@ -1721,10 +1960,7 @@ impl LotteryApp {
             self.clear_history();
             // 房间虚拟列表的句柄只记偏移和行高，保留它即可恢复原来的阅读位置。
             self.record_scroll.suspend();
-            for scroll in [
-                &mut self.settings_scroll,
-                &mut self.account_scroll,
-            ] {
+            for scroll in [&mut self.settings_scroll, &mut self.account_scroll] {
                 let offset = scroll.offset();
                 *scroll = ScrollHandle::new();
                 scroll.set_offset(offset);
@@ -1767,11 +2003,7 @@ impl LotteryApp {
                 .context("示例预览不发送系统通知")?
                 .send_test(&self.config, None)
         })();
-        self.report(
-            result,
-            "正在发送测试通知…",
-            cx,
-        );
+        self.report(result, "正在发送测试通知…", cx);
     }
     // 图片测试通知复用系统通知链路：生成一张离线示例图并作为 hero 图发送，便于验证带图横幅显示。
     fn test_notice_image(&mut self, cx: &mut Context<Self>) {
@@ -1788,13 +2020,17 @@ impl LotteryApp {
     }
     /// 两类账号任务均结束后才替换凭据，并清理旧 Api、勋章视图及任务弹幕草稿。
     fn save_cookie(&mut self, verified: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.restore_busy { return; }
+        if self.restore_busy {
+            return;
+        }
         let result = (|| -> Result<()> {
             ensure!(!self.preview && !self.exiting, "当前无法保存账号");
             ensure!(self.runner.is_none(), "请先暂停监控");
             ensure!(!self.medal_panel.read(cx).busy(), "请先停止勋章任务");
             if verified {
-                let Some(crate::login::Step::Ready(candidate)) = self.sign_in.as_ref().map(|login| &login.step) else {
+                let Some(crate::login::Step::Ready(candidate)) =
+                    self.sign_in.as_ref().map(|login| &login.step)
+                else {
                     anyhow::bail!("请先完成登录并核对账号");
                 };
                 store::save_cookie(&candidate.session)?;
@@ -1826,7 +2062,10 @@ impl LotteryApp {
     }
     fn import_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let result = (|| -> Result<()> {
-            ensure!(!path.as_os_str().is_empty(), "请先选择配置文件或输入文件路径");
+            ensure!(
+                !path.as_os_str().is_empty(),
+                "请先选择配置文件或输入文件路径"
+            );
             ensure!(self.runner.is_none(), "请先暂停监控");
             ensure!(!self.medal_panel.read(cx).busy(), "请先结束勋章任务");
             ensure!(
@@ -1842,7 +2081,9 @@ impl LotteryApp {
             self.preview_import(next, warning, window, cx);
             Ok(())
         })();
-        if result.is_err() { self.report(result, "", cx); }
+        if result.is_err() {
+            self.report(result, "", cx);
+        }
     }
     /// 文件选择器只填写路径，不自动导入；用户取消不作为错误提示。
     fn browse_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1885,14 +2126,26 @@ impl LotteryApp {
             let _ = cx.update(|window, cx| {
                 weak.update(cx, |ui, cx| match result {
                     Ok(Ok(Some(paths))) => {
-                        let Some(path) = paths.first() else { return; };
-                        let Some(index) = settings::SETTINGS.iter().position(|def| def.key == "room_open_program") else { return; };
-                        let SettingEditor::Text(input) = &ui.editors[index] else { return; };
+                        let Some(path) = paths.first() else {
+                            return;
+                        };
+                        let Some(index) = settings::SETTINGS
+                            .iter()
+                            .position(|def| def.key == "room_open_program")
+                        else {
+                            return;
+                        };
+                        let SettingEditor::Text(input) = &ui.editors[index] else {
+                            return;
+                        };
                         input.update(cx, |input, cx| {
                             input.set_value(path.to_string_lossy().to_string(), window, cx)
                         });
                         if ui.config.room_open_mode == "browser" {
-                            if let Some(mode) = settings::SETTINGS.iter().position(|def| def.key == "room_open_mode") {
+                            if let Some(mode) = settings::SETTINGS
+                                .iter()
+                                .position(|def| def.key == "room_open_mode")
+                            {
                                 ui.editors[mode] = SettingEditor::Choice("custom".into());
                             }
                         }
@@ -1908,22 +2161,18 @@ impl LotteryApp {
     }
     /// 导出当前生效配置，不导出表单/JSON 草稿；Cookie 单独保存，不属于 Config。
     fn export(&mut self, cx: &mut Context<Self>) {
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<std::path::PathBuf> {
             ensure!(!self.preview, "示例预览不写入数据目录");
             ensure!(!self.restore_busy, "正在恢复数据库，请稍候");
             store::export_config(&self.config, &store::dir())
         })();
-        self.report(
-            result,
-            format!(
-                "配置已导出到 {}",
-                store::dir().join("export-config.json").display()
-            ),
-            cx,
-        );
+        match result {
+            Ok(path) => self.report(Ok(()), format!("配置已导出到 {}", path.display()), cx),
+            Err(error) => self.report(Err(error), "", cx),
+        }
     }
-    fn backup_database(&mut self,cx:&mut Context<Self>) {
-        self.create_backup_bundle(false,cx);
+    fn backup_database(&mut self, cx: &mut Context<Self>) {
+        self.create_backup_bundle(false, cx);
     }
     fn open_data(&mut self, cx: &mut Context<Self>) {
         let result = (|| -> Result<()> {
@@ -1950,8 +2199,13 @@ impl LotteryApp {
         if let Some((uid, anchor, room)) = self.pending_medal_detail.take() {
             self.open_medal_room_detail(uid, anchor, room, window, cx);
         }
-        if self.inbox.expire(Instant::now()) { cx.notify(); }
-        if self.removed_room.is_some_and(|(_, _, at)| at.elapsed() >= Duration::from_secs(30)) {
+        if self.inbox.expire(Instant::now()) {
+            cx.notify();
+        }
+        if self
+            .removed_room
+            .is_some_and(|(_, _, at)| at.elapsed() >= Duration::from_secs(30))
+        {
             self.removed_room = None;
             cx.notify();
         }
@@ -1972,18 +2226,25 @@ impl LotteryApp {
                     }
                 }
                 tray::Event::Activate(target) => self.activate_notice(target, window, cx),
-                tray::Event::TestSent { native, image } => self.report(Ok(()), match (native, image) {
-                    (true, true) => "Windows 已接受图片测试通知，图片与显示效果受系统设置影响",
-                    (true, false) => "Windows 已接受测试通知，显示与声音受系统设置影响",
-                    (false, true) => "已使用兼容托盘通知；兼容气泡不支持图片，仅显示文字",
-                    (false, false) => "已使用兼容托盘通知，显示时长由系统决定",
-                }, cx),
+                tray::Event::TestSent { native, image } => self.report(
+                    Ok(()),
+                    match (native, image) {
+                        (true, true) => "Windows 已接受图片测试通知，图片与显示效果受系统设置影响",
+                        (true, false) => "Windows 已接受测试通知，显示与声音受系统设置影响",
+                        (false, true) => "已使用兼容托盘通知；兼容气泡不支持图片，仅显示文字",
+                        (false, false) => "已使用兼容托盘通知，显示时长由系统决定",
+                    },
+                    cx,
+                ),
                 tray::Event::TaskNotificationError(error) => {
                     // 任务通知失败不降级为普通提醒，避免每秒占用页脚；保留日志供诊断。
                     self.shared.lock().unwrap().log(error);
                 }
                 tray::Event::NoticeError(error, fallback) => {
-                    self.shared.lock().unwrap().log(format!("系统通知发送失败：{error}"));
+                    self.shared
+                        .lock()
+                        .unwrap()
+                        .log(format!("系统通知发送失败：{error}"));
                     if let Some(notice) = fallback {
                         if notice.eligible(&self.config) && !self.exiting {
                             notice.defer_in_app(&mut self.shared.lock().unwrap());
@@ -1997,14 +2258,39 @@ impl LotteryApp {
                         notice.defer_in_app(&mut self.shared.lock().unwrap());
                     }
                 }
-                tray::Event::Pause if self.runner.is_some() && !self.stopping && !self.exiting && !self.restore_busy => self.stop(cx),
-                tray::Event::Start if self.runner.is_none() && !self.stopping && !self.exiting && !self.restore_busy => self.start(cx),
-                tray::Event::PauseFor(minutes) if matches!(minutes, 30 | 60) && self.runner.is_some() && !self.stopping && !self.exiting && !self.restore_busy => {
+                tray::Event::Pause
+                    if self.runner.is_some()
+                        && !self.stopping
+                        && !self.exiting
+                        && !self.restore_busy =>
+                {
+                    self.stop(cx)
+                }
+                tray::Event::Start
+                    if self.runner.is_none()
+                        && !self.stopping
+                        && !self.exiting
+                        && !self.restore_busy =>
+                {
+                    self.start(cx)
+                }
+                tray::Event::PauseFor(minutes)
+                    if matches!(minutes, 30 | 60)
+                        && self.runner.is_some()
+                        && !self.stopping
+                        && !self.exiting
+                        && !self.restore_busy =>
+                {
                     self.stop(cx);
                     self.resume_at = Some(Instant::now() + Duration::from_secs(minutes * 60));
                 }
-                tray::Event::CancelResume if self.resume_at.take().is_some() => self.report(Ok(()), "已取消定时恢复，监控保持暂停", cx),
-                tray::Event::Pause | tray::Event::Start | tray::Event::PauseFor(_) | tray::Event::CancelResume => (),
+                tray::Event::CancelResume if self.resume_at.take().is_some() => {
+                    self.report(Ok(()), "已取消定时恢复，监控保持暂停", cx)
+                }
+                tray::Event::Pause
+                | tray::Event::Start
+                | tray::Event::PauseFor(_)
+                | tray::Event::CancelResume => (),
                 tray::Event::Exit if !self.restore_busy => self.confirm_exit(window, cx),
                 tray::Event::Exit => (),
                 tray::Event::Error(error) => {
@@ -2021,7 +2307,9 @@ impl LotteryApp {
         if !self.exiting && self.idle_reclaim.take_due(Instant::now()) {
             native::reclaim_idle_memory();
         }
-        if self.page == Page::Medals && !self.ui_suspended { self.sync_wall_rooms(cx); }
+        if self.page == Page::Medals && !self.ui_suspended {
+            self.sync_wall_rooms(cx);
+        }
         let medals_finished = self.medal_panel.update(cx, |panel, cx| {
             let busy = panel.busy();
             panel.tick(window, cx, !self.ui_suspended && self.page == Page::Medals);
@@ -2057,7 +2345,11 @@ impl LotteryApp {
             self.runner.take();
             self.started_at = None;
             if !self.exiting && !self.footer.current.as_ref().is_some_and(Feedback::is_error) {
-                let message = if self.stopping { "监控已暂停" } else { "监控已结束，详情见运行动态" };
+                let message = if self.stopping {
+                    "监控已暂停"
+                } else {
+                    "监控已结束，详情见运行动态"
+                };
                 self.footer.show(FeedbackKind::Info, message, now);
             }
             self.stopping = false;
@@ -2078,19 +2370,31 @@ impl LotteryApp {
         let (notice, warning) = {
             let mut state = self.shared.lock().unwrap();
             // 先移除过期和已关闭分类的提醒；登录恢复后不再发送过期的失效提醒。
-            state.notifications.retain(|notice| notice.eligible(&self.config)
-                && (notice.kind != crate::notification::Kind::LoginExpired || self.health.expired));
+            state.notifications.retain(|notice| {
+                notice.eligible(&self.config)
+                    && (notice.kind != crate::notification::Kind::LoginExpired
+                        || self.health.expired)
+            });
             // 系统通知不再被页内提示的 10 秒节流或可选资源阻塞：可选资源只占用有界并发
             // 槽位，槽位占满时带图提醒暂缓出队，其余提醒每秒照常派发。
             let notice = if !self.exiting && !self.preview {
-                crate::notification::take_ready(&mut state, &self.config, background,
-                    self.tray.is_some(), self.inbox.muted() || (!self.ui_suspended && self.footer.current.is_none()),
-                    self.resource_slots < RESOURCE_SLOTS)
+                crate::notification::take_ready(
+                    &mut state,
+                    &self.config,
+                    background,
+                    self.tray.is_some(),
+                    self.inbox.muted() || (!self.ui_suspended && self.footer.current.is_none()),
+                    self.resource_slots < RESOURCE_SLOTS,
+                )
             } else {
                 None
             };
             // 留给事件提示的显示位置不能被同一轮日志警告抢占。
-            let warning = if notice.is_some() || self.ui_suspended || self.exiting || !self.footer.accepts_warning() {
+            let warning = if notice.is_some()
+                || self.ui_suspended
+                || self.exiting
+                || !self.footer.accepts_warning()
+            {
                 None
             } else {
                 state.logs.take_warning()
@@ -2101,9 +2405,17 @@ impl LotteryApp {
             cx.notify();
         }
         if let Some(mut notice) = notice {
-            if self.inbox.muted() || self.tray.is_none() || notice.channel(&self.config, background) == crate::notification::Channel::InApp {
+            if self.inbox.muted()
+                || self.tray.is_none()
+                || notice.channel(&self.config, background) == crate::notification::Channel::InApp
+            {
                 self.dispatch_notice(notice, None, None, cx);
-            } else if let crate::notification::Kind::Live { source, room, anchor } = notice.kind {
+            } else if let crate::notification::Kind::Live {
+                source,
+                room,
+                anchor,
+            } = notice.kind
+            {
                 let request = Rc::new(source);
                 self.pending_live.push(request.clone());
                 self.resource_slots += 1;
@@ -2114,22 +2426,43 @@ impl LotteryApp {
                     let (name, avatar) = task.await;
                     let _ = weak.update(cx, |ui, cx| {
                         ui.resource_slots = ui.resource_slots.saturating_sub(1);
-                        if !finish_live_request(&mut ui.pending_live, &request) { return; }
-                        if !ui.config.rooms.contains(&source) || ui.exiting { return; }
-                        if !name.trim().is_empty() { notice.title = crate::notification::live_title(&name); }
+                        if !finish_live_request(&mut ui.pending_live, &request) {
+                            return;
+                        }
+                        if !ui.config.rooms.contains(&source) || ui.exiting {
+                            return;
+                        }
+                        if !name.trim().is_empty() {
+                            notice.title = crate::notification::live_title(&name);
+                        }
                         ui.dispatch_notice(notice, avatar, None, cx);
                     });
-                }).detach();
-            } else if matches!(notice.kind, crate::notification::Kind::Win(_) | crate::notification::Kind::RedDiscovery(_)) {
+                })
+                .detach();
+            } else if matches!(
+                notice.kind,
+                crate::notification::Kind::Win(_) | crate::notification::Kind::RedDiscovery(_)
+            ) {
                 let image_url = notice.image_url.clone();
-                let use_default = matches!(notice.kind, crate::notification::Kind::RedDiscovery(_)
-                    | crate::notification::Kind::Win(crate::notification::RecordId { red: true, .. }));
+                let use_default = matches!(
+                    notice.kind,
+                    crate::notification::Kind::RedDiscovery(_)
+                        | crate::notification::Kind::Win(crate::notification::RecordId {
+                            red: true,
+                            ..
+                        })
+                );
                 if image_url.is_some() || use_default {
                     self.resource_slots += 1;
                     let directory = store::dir().join("prize-images");
                     let task = cx.background_executor().spawn(async move {
-                        image_url.and_then(|url| crate::prize_image::cached_image(&directory, &url))
-                            .or_else(|| use_default.then(|| crate::prize_image::default_red_image(&directory)).flatten())
+                        image_url
+                            .and_then(|url| crate::prize_image::cached_image(&directory, &url))
+                            .or_else(|| {
+                                use_default
+                                    .then(|| crate::prize_image::default_red_image(&directory))
+                                    .flatten()
+                            })
                     });
                     cx.spawn(async move |weak, cx| {
                         let image = task.await;
@@ -2138,7 +2471,8 @@ impl LotteryApp {
                             // 迟到图片只参与本次派发，不产生第二条系统横幅。
                             ui.dispatch_notice(notice, None, image, cx);
                         });
-                    }).detach();
+                    })
+                    .detach();
                 } else {
                     self.dispatch_notice(notice, None, None, cx);
                 }
@@ -2147,20 +2481,28 @@ impl LotteryApp {
             }
         }
         if !self.ui_suspended
-            && self.last_refresh.is_none_or(|last| last.elapsed().as_secs() >= self.config.ui_refresh_seconds)
+            && self
+                .last_refresh
+                .is_none_or(|last| last.elapsed().as_secs() >= self.config.ui_refresh_seconds)
         {
             self.refresh(window, cx);
         }
     }
     fn notification_background(&self) -> bool {
-        self.config.notification_background_only && self.native.is_some_and(NativeWindow::notification_background)
+        self.config.notification_background_only
+            && self
+                .native
+                .is_some_and(NativeWindow::notification_background)
     }
     /// 每秒从共享勋章状态复制轻量任务快照；不读取 MedalPanel 的可见 `view`。
     /// 任务通知只尊重总开关并强制后台，前台、预览、退出或无托盘时撤回已展示批次。
     fn sync_task_notification(&mut self, cx: &mut Context<Self>) {
         let allowed = self.config.notifications_enabled
-            && self.native.is_some_and(NativeWindow::notification_background)
-            && !self.exiting && !self.preview;
+            && self
+                .native
+                .is_some_and(NativeWindow::notification_background)
+            && !self.exiting
+            && !self.preview;
         // 无论是否允许展示都读取轻量快照：前台完成/终止的批次必须被记录并抑制，避免切后台补发过期完成通知。
         let progress = self.medal_panel.read(cx).task_progress();
         let Some(tray) = self.tray.as_ref() else {
@@ -2173,113 +2515,165 @@ impl LotteryApp {
             &mut self.last_task_progress,
             &mut self.suppressed_terminal_task,
         ) {
-            Some(crate::notification::TaskNotification::Update(progress)) => tray.publish_task_progress(progress),
+            Some(crate::notification::TaskNotification::Update(progress)) => {
+                tray.publish_task_progress(progress)
+            }
             Some(crate::notification::TaskNotification::Clear) => tray.clear_task_progress(),
             None => {}
         }
     }
     // 获取开播头像期间用户可能已切回应用或关闭提醒。重新核对有效期和分类开关，再决定显示渠道。
-    fn dispatch_notice(&mut self, notice: crate::notification::Notice, avatar: Option<std::path::PathBuf>, prize_image: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
-        if self.exiting || self.preview || !notice.eligible(&self.config) { return; }
+    fn dispatch_notice(
+        &mut self,
+        notice: crate::notification::Notice,
+        avatar: Option<std::path::PathBuf>,
+        prize_image: Option<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.exiting || self.preview || !notice.eligible(&self.config) {
+            return;
+        }
         let now = Instant::now();
         if self.inbox.collect(&notice, now) {
             cx.notify();
             return;
         }
-        if !self.ui_suspended { cx.notify(); }
+        if !self.ui_suspended {
+            cx.notify();
+        }
         if let Some(tray) = self.tray.as_ref().filter(|_| {
-            notice.channel(&self.config, self.notification_background()) == crate::notification::Channel::System
+            notice.channel(&self.config, self.notification_background())
+                == crate::notification::Channel::System
         }) {
-            if let Err((error, fallback)) = tray.send_event(notice, avatar, prize_image, &self.config) {
+            if let Err((error, fallback)) =
+                tray.send_event(notice, avatar, prize_image, &self.config)
+            {
                 let mut state = self.shared.lock().unwrap();
                 state.log(format!("系统通知发送失败：{error:#}"));
-                if let Some(notice) = fallback { notice.defer_in_app(&mut state); }
+                if let Some(notice) = fallback {
+                    notice.defer_in_app(&mut state);
+                }
             }
-        } else if self.ui_suspended || self.native.is_some_and(NativeWindow::background) || self.footer.current.is_some() {
+        } else if self.ui_suspended
+            || self.native.is_some_and(NativeWindow::background)
+            || self.footer.current.is_some()
+        {
             notice.defer_in_app(&mut self.shared.lock().unwrap());
         } else {
             self.footer.show_notice(&notice, now);
             cx.notify();
         }
     }
-    fn paged(&self)->bool { !self.preview && matches!(self.page,Page::History|Page::Ended) }
+    fn paged(&self) -> bool {
+        !self.preview && matches!(self.page, Page::History | Page::Ended)
+    }
     // 递增代次使旧查询的回调失效，无需等待后台读库结束。保留查询条件供窗口恢复或翻页时复用。
     fn clear_history(&mut self) {
-        self.history_generation+=1;
-        self.history_busy=false;
-        self.history_error=false;
-        self.history_result=Default::default();
-        self.history_clock=Default::default();
+        self.history_generation += 1;
+        self.history_busy = false;
+        self.history_error = false;
+        self.history_result = Default::default();
+        self.history_clock = Default::default();
         self.panels.history.clear();
         self.panels.ended.clear();
     }
     fn search_history(&mut self, wins: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.paged() || self.exiting || self.ui_suspended { return; }
+        if !self.paged() || self.exiting || self.ui_suspended {
+            return;
+        }
         let draft = self.history_search.read(cx).value();
         let search = draft.trim();
-        if self.history_busy && self.history_query.wins == wins && self.history_query.search == search {
+        if self.history_busy
+            && self.history_query.wins == wins
+            && self.history_query.search == search
+        {
             return;
         }
         self.history_query.wins = wins;
-        if wins { self.history_query.status = None; }
+        if wins {
+            self.history_query.status = None;
+        }
         self.history_query.search = search.to_owned();
         self.history_page(0, window, cx);
     }
-    fn history_page(&mut self,page:usize,window:&mut Window,cx:&mut Context<Self>) {
-        self.history_query.page=page;
+    fn history_page(&mut self, page: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_query.page = page;
         self.clear_history();
         self.record_scroll.top();
-        self.last_record_page=None;
-        self.refresh(window,cx);
+        self.last_record_page = None;
+        self.refresh(window, cx);
         cx.notify();
     }
-    fn query_history(&mut self,cx:&mut Context<Self>) {
-        let Some(lease)=self.begin_data_read(cx,self.ui_suspended || self.history_busy) else {return;};
-        self.history_query.ended=self.page==Page::Ended;
-        self.history_query.limit=self.config.history_display_limit as usize;
-        let query=self.history_query.clone();
-        let generation=self.history_generation;
-        let revision=self.last_records_revision;
-        self.history_busy=true;
-        self.history_error=false;
-        let mut reader=std::mem::take(&mut self.history_reader);
-        let task=cx.background_executor().spawn(async move {
-            let result=reader.page(&store::dir(),&query,crate::model::now());
-            data_reads::Completion {reader,result,lease}
+    fn query_history(&mut self, cx: &mut Context<Self>) {
+        let Some(lease) = self.begin_data_read(cx, self.ui_suspended || self.history_busy) else {
+            return;
+        };
+        self.history_query.ended = self.page == Page::Ended;
+        self.history_query.limit = self.config.history_display_limit as usize;
+        let query = self.history_query.clone();
+        let generation = self.history_generation;
+        let revision = self.last_records_revision;
+        self.history_busy = true;
+        self.history_error = false;
+        let mut reader = std::mem::take(&mut self.history_reader);
+        let task = cx.background_executor().spawn(async move {
+            let result = reader.page(&store::dir(), &query, crate::model::now());
+            data_reads::Completion {
+                reader,
+                result,
+                lease,
+            }
         });
-        cx.spawn(async move |weak,cx| {
-            let completed=task.await;
-            let _=weak.update(cx,|ui,cx| {
+        cx.spawn(async move |weak, cx| {
+            let completed = task.await;
+            let _ = weak.update(cx, |ui, cx| {
                 // 旧页面的回调不能清除新查询的忙碌标记。成功回包是一个一致的数据库快照：
                 // 即使等待期间账本又更新，也先显示这页，再标记为待重查，避免持续写入使页面永远被丢弃。
-                let keep=completed.result.is_ok();
-                let Some((result,_lease))=completed.accept(ui.history_generation==generation,&mut ui.history_reader,&mut ui.history_busy,keep) else {return;};
-                let stale=ui.shared.lock().unwrap().records_revision!=revision;
+                let keep = completed.result.is_ok();
+                let Some((result, _lease)) = completed.accept(
+                    ui.history_generation == generation,
+                    &mut ui.history_reader,
+                    &mut ui.history_busy,
+                    keep,
+                ) else {
+                    return;
+                };
+                let stale = ui.shared.lock().unwrap().records_revision != revision;
                 if stale && result.is_err() {
-                    ui.last_records_revision=u64::MAX;
-                    ui.last_refresh=None;
+                    ui.last_records_revision = u64::MAX;
+                    ui.last_refresh = None;
                     cx.notify();
                     return;
                 }
                 match result {
-                    Ok(mut history)=>{
+                    Ok(mut history) => {
                         ui.remember_record_position();
-                        ui.history_query.page=history.page;
+                        ui.history_query.page = history.page;
                         let now = crate::model::now();
-                        let rows = ui.history_clock.load(std::mem::take(&mut history.rows), now);
-                        if ui.page == Page::Ended { ui.panels.ended = rows; } else { ui.panels.history = rows; }
+                        let rows = ui
+                            .history_clock
+                            .load(std::mem::take(&mut history.rows), now);
+                        if ui.page == Page::Ended {
+                            ui.panels.ended = rows;
+                        } else {
+                            ui.panels.history = rows;
+                        }
                         ui.history_clock.schedule(&mut ui.next_record_refresh, now);
-                        ui.history_result=history;
+                        ui.history_result = history;
                         if stale {
-                            ui.last_records_revision=u64::MAX;
-                            ui.last_refresh=None;
+                            ui.last_records_revision = u64::MAX;
+                            ui.last_refresh = None;
                         }
                     }
-                    Err(error)=>{ui.history_error=true;ui.report(Err(error),"",cx);}
+                    Err(error) => {
+                        ui.history_error = true;
+                        ui.report(Err(error), "", cx);
+                    }
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
     /// 按版本及时间边界更新可见页；无变化不请求重绘，也不为非记录页构建记录行。
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2300,10 +2694,15 @@ impl LotteryApp {
                 log_position = Some(self.saved_log_position.take().unwrap_or_else(|| {
                     LogPosition::capture(&self.log_scroll, self.visible_logs())
                 }));
-                if self.last_logs_revision.is_some_and(|(_,layout)|layout==state.logs.revision().1) {
-                    log_tail=self.logs.last().map(|entry|entry.id);
+                if self
+                    .last_logs_revision
+                    .is_some_and(|(_, layout)| layout == state.logs.revision().1)
+                {
+                    log_tail = self.logs.last().map(|entry| entry.id);
                 }
-                state.logs.sync_rows(&mut self.logs, self.last_logs_revision);
+                state
+                    .logs
+                    .sync_rows(&mut self.logs, self.last_logs_revision);
                 self.last_logs_revision = Some(state.logs.revision());
                 changed = true;
             }
@@ -2314,15 +2713,24 @@ impl LotteryApp {
         if refresh_rooms && self.page != Page::Dashboard {
             // 切页会释放房间列表，侧栏只保留筛选后的数量。
             self.last_rooms_revision = Some(room_revision);
-            let matching = self.config.rooms.iter().copied().filter(|&id| self.ui_preferences.matches_group(id));
+            let matching = self
+                .config
+                .rooms
+                .iter()
+                .copied()
+                .filter(|&id| self.ui_preferences.matches_group(id));
             let count = self.ui_preferences.room_filter.count_configured(
-                matching, &state.rooms, running, &self.ui_preferences.room_search,
+                matching,
+                &state.rooms,
+                running,
+                &self.ui_preferences.room_search,
             );
             changed |= self.sidebar_room_count != count;
             self.sidebar_room_count = count;
         } else if refresh_rooms {
             self.last_rooms_revision = Some(room_revision);
-            changed |= crate::room_filter::sync_rooms(&mut self.rooms, &self.config.rooms, &state.rooms);
+            changed |=
+                crate::room_filter::sync_rooms(&mut self.rooms, &self.config.rooms, &state.rooms);
         }
         let page = match self.page {
             Page::Pending => RecordPage::Pending(self.pending_filter),
@@ -2332,68 +2740,109 @@ impl LotteryApp {
             _ => RecordPage::Counts,
         };
         let now = crate::model::now();
-        let paged=self.paged();
-        let mut query=false;
-        let revision=state.records_revision;
+        let paged = self.paged();
+        let mut query = false;
+        let revision = state.records_revision;
         // 账本只把已结束的旧记录移出内存。它们仍计入历史和已结束总数，具体行由分页查询读取。
-        let archived=state.record_total.saturating_sub(state.records.len());
+        let archived = state.record_total.saturating_sub(state.records.len());
         // 工作台和分页查询只要计数，账本已保证身份唯一，无需克隆和排序整个工作集。
-        let counts_only=paged || page==RecordPage::Counts;
-        let rebuild=self.last_records_revision!=revision || self.last_record_page!=Some(page)
-            || self.next_record_refresh.is_some_and(|deadline|now>=deadline);
-        let counts=(counts_only && rebuild).then(||crate::lottery_display::ordered_panels(
-            &state.records,now,0,RecordPage::Counts));
-        let fresh=(!counts_only && self.record_snapshot.as_ref().is_none_or(|s|s.revision!=revision))
-            .then(||state.records.clone());
+        let counts_only = paged || page == RecordPage::Counts;
+        let rebuild = self.last_records_revision != revision
+            || self.last_record_page != Some(page)
+            || self
+                .next_record_refresh
+                .is_some_and(|deadline| now >= deadline);
+        let counts = (counts_only && rebuild).then(|| {
+            crate::lottery_display::ordered_panels(&state.records, now, 0, RecordPage::Counts)
+        });
+        let fresh = (!counts_only
+            && self
+                .record_snapshot
+                .as_ref()
+                .is_none_or(|s| s.revision != revision))
+        .then(|| state.records.clone());
         drop(state);
         // 直播/连接状态或监控启停会改变可见房间；在释放共享锁后同步收缩批量选择，
         // 避免操作按钮仍指向当前筛选之外、无法在列表中取消的房间。
         if refresh_rooms && self.page == Page::Dashboard {
             changed |= self.prune_room_batch_selection();
         }
-        if counts_only {self.record_snapshot=None;}
+        if counts_only {
+            self.record_snapshot = None;
+        }
         // 在释放后台状态锁后筛选，滚动锚点和虚拟列表始终使用同一组可见行。
         if let Some(position) = log_position {
             if !position.at_bottom {
                 self.log_following = false;
             }
             if self.page == Page::LogCenter {
-                self.log_center.update_live_rows(&self.logs,log_tail);
+                self.log_center.update_live_rows(&self.logs, log_tail);
             }
-            position.restore(&self.log_scroll, self.visible_logs(), self.log_following, &self.config);
+            position.restore(
+                &self.log_scroll,
+                self.visible_logs(),
+                self.log_following,
+                &self.config,
+            );
         }
-        if let Some(rows)=fresh {
-            let mut snapshot = crate::lottery_display::RecordSnapshot::new(revision,rows);
-            if self.ui_preferences.soon_first && matches!(self.page, Page::Pending | Page::Active) { snapshot.soon_first(); }
-            self.record_snapshot=Some(snapshot);
+        if let Some(rows) = fresh {
+            let mut snapshot = crate::lottery_display::RecordSnapshot::new(revision, rows);
+            if self.ui_preferences.soon_first && matches!(self.page, Page::Pending | Page::Active) {
+                snapshot.soon_first();
+            }
+            self.record_snapshot = Some(snapshot);
         }
         if rebuild {
-            let (mut panels, next_refresh) = counts.unwrap_or_else(||self.record_snapshot.as_ref().unwrap()
-                .panels(now,self.config.history_display_limit as usize,page));
+            let (mut panels, next_refresh) = counts.unwrap_or_else(|| {
+                self.record_snapshot.as_ref().unwrap().panels(
+                    now,
+                    self.config.history_display_limit as usize,
+                    page,
+                )
+            });
             // 在锁外构造记录行期间后台仍能更新账本。版本变化时只保留本轮已同步的账号、房间和日志。
-            let state=self.shared.lock().unwrap();
-            if state.records_revision!=revision {
+            let state = self.shared.lock().unwrap();
+            if state.records_revision != revision {
                 drop(state);
-                self.last_refresh=None;
-                if changed {cx.notify();}
+                self.last_refresh = None;
+                if changed {
+                    cx.notify();
+                }
                 return;
             }
             drop(state);
-            panels.history_count+=archived;
-            panels.ended_count+=archived;
-            query=paged && (self.last_records_revision!=revision || self.last_record_page!=Some(page)
-                || (self.page==Page::Ended && panels.ended_count!=self.panels.ended_count));
+            panels.history_count += archived;
+            panels.ended_count += archived;
+            query = paged
+                && (self.last_records_revision != revision
+                    || self.last_record_page != Some(page)
+                    || (self.page == Page::Ended && panels.ended_count != self.panels.ended_count));
             self.last_records_revision = revision;
             self.last_record_page = Some(page);
             self.next_record_refresh = next_refresh;
             if paged {
                 // 查询回包前保留现有页。分组计数独立刷新，计时无需重排或重置滚动位置。
-                let rows = if self.page == Page::Ended { &mut self.panels.ended } else { &mut self.panels.history };
+                let rows = if self.page == Page::Ended {
+                    &mut self.panels.ended
+                } else {
+                    &mut self.panels.history
+                };
                 changed |= self.history_clock.tick(rows, now);
-                self.history_clock.schedule(&mut self.next_record_refresh, now);
-                changed |= (self.panels.pending_count, self.panels.skipped_count, self.panels.active_count,
-                    self.panels.ended_count, self.panels.history_count) != (panels.pending_count, panels.skipped_count,
-                    panels.active_count, panels.ended_count, panels.history_count);
+                self.history_clock
+                    .schedule(&mut self.next_record_refresh, now);
+                changed |= (
+                    self.panels.pending_count,
+                    self.panels.skipped_count,
+                    self.panels.active_count,
+                    self.panels.ended_count,
+                    self.panels.history_count,
+                ) != (
+                    panels.pending_count,
+                    panels.skipped_count,
+                    panels.active_count,
+                    panels.ended_count,
+                    panels.history_count,
+                );
                 panels.history = std::mem::take(&mut self.panels.history);
                 panels.ended = std::mem::take(&mut self.panels.ended);
                 self.panels = panels;
@@ -2403,9 +2852,16 @@ impl LotteryApp {
                 changed = true;
             }
         }
-        query |= paged && !self.history_busy && !self.history_error && self.history_result.next_day.is_some_and(|at| now >= at);
+        query |= paged
+            && !self.history_busy
+            && !self.history_error
+            && self.history_result.next_day.is_some_and(|at| now >= at);
         if query {
-            if self.history_busy {self.last_records_revision=u64::MAX;}else{self.query_history(cx);}
+            if self.history_busy {
+                self.last_records_revision = u64::MAX;
+            } else {
+                self.query_history(cx);
+            }
         }
         if changed {
             cx.notify();
@@ -2439,13 +2895,12 @@ fn task_notification_decision(
                 None
             }
         }
-        (true, None) => {
-            last.take().map(|_| TaskNotification::Clear)
-        }
+        (true, None) => last.take().map(|_| TaskNotification::Clear),
         (false, Some(progress)) => {
-            if matches!(progress.phase,
-                TaskPhase::Completed | TaskPhase::Stopped | TaskPhase::Failed)
-            {
+            if matches!(
+                progress.phase,
+                TaskPhase::Completed | TaskPhase::Stopped | TaskPhase::Failed
+            ) {
                 *suppressed_terminal = Some(progress.batch_id);
             } else {
                 // 运行中/暂停的任务未被抑制：回后台后应重新展示当前进度。
@@ -2460,7 +2915,9 @@ fn task_notification_decision(
 fn save_error(error: anyhow::Error, rollback: Result<()>) -> anyhow::Error {
     match rollback {
         Ok(()) => error,
-        Err(restore) => error.context(format!("保存配置失败，恢复 Windows 开机启动项也失败（{restore:#}），原保存错误")),
+        Err(restore) => error.context(format!(
+            "保存配置失败，恢复 Windows 开机启动项也失败（{restore:#}），原保存错误"
+        )),
     }
 }
 
@@ -2496,7 +2953,11 @@ mod tests {
     use gpui_kit::{px, ListAlignment, ListOffset, ListState};
     use std::time::{Duration, Instant};
 
-    fn task_progress(batch_id: u64, phase: crate::notification::TaskPhase, done: u64) -> crate::notification::TaskProgress {
+    fn task_progress(
+        batch_id: u64,
+        phase: crate::notification::TaskPhase,
+        done: u64,
+    ) -> crate::notification::TaskProgress {
         crate::notification::TaskProgress {
             batch_id,
             kind: crate::notification::TaskKind::Like,
@@ -2517,21 +2978,33 @@ mod tests {
         let mut last = None;
         let mut suppressed = None;
         // 后台运行：首次展示，稳定状态不重复提交。
-        assert_eq!(task_notification_decision(true, Some(&running), &mut last, &mut suppressed),
-            Some(TaskNotification::Update(running.clone())));
-        assert_eq!(task_notification_decision(true, Some(&running), &mut last, &mut suppressed), None);
+        assert_eq!(
+            task_notification_decision(true, Some(&running), &mut last, &mut suppressed),
+            Some(TaskNotification::Update(running.clone()))
+        );
+        assert_eq!(
+            task_notification_decision(true, Some(&running), &mut last, &mut suppressed),
+            None
+        );
         // 前台完成：先撤回已展示任务，并记录终态抑制。
-        assert_eq!(task_notification_decision(false, Some(&finished), &mut last, &mut suppressed),
-            Some(TaskNotification::Clear));
+        assert_eq!(
+            task_notification_decision(false, Some(&finished), &mut last, &mut suppressed),
+            Some(TaskNotification::Clear)
+        );
         assert_eq!(last, None);
         assert_eq!(suppressed, Some(1));
         // 切回后台：同批完成不补发。
-        assert_eq!(task_notification_decision(true, Some(&finished), &mut last, &mut suppressed), None);
+        assert_eq!(
+            task_notification_decision(true, Some(&finished), &mut last, &mut suppressed),
+            None
+        );
         assert_eq!(suppressed, Some(1));
         // 新批次清除抑制并可重新展示。
         let next = task_progress(2, TaskPhase::Preparing, 0);
-        assert_eq!(task_notification_decision(true, Some(&next), &mut last, &mut suppressed),
-            Some(TaskNotification::Update(next)));
+        assert_eq!(
+            task_notification_decision(true, Some(&next), &mut last, &mut suppressed),
+            Some(TaskNotification::Update(next))
+        );
         assert_eq!(suppressed, None);
     }
 
@@ -2543,27 +3016,42 @@ mod tests {
         let mut last = Some(task_progress(3, TaskPhase::Running, 1));
         let mut suppressed = None;
         // 运行中任务回到前台：撤回展示，但不再抑制后续后台更新。
-        assert_eq!(task_notification_decision(false, Some(&paused), &mut last, &mut suppressed),
-            Some(TaskNotification::Clear));
-        assert_eq!((last.as_ref().map(|p| p.batch_id), suppressed), (None, None));
+        assert_eq!(
+            task_notification_decision(false, Some(&paused), &mut last, &mut suppressed),
+            Some(TaskNotification::Clear)
+        );
+        assert_eq!(
+            (last.as_ref().map(|p| p.batch_id), suppressed),
+            (None, None)
+        );
         let resumed = task_progress(3, TaskPhase::Running, 2);
-        assert_eq!(task_notification_decision(true, Some(&resumed), &mut last, &mut suppressed),
-            Some(TaskNotification::Update(resumed)));
+        assert_eq!(
+            task_notification_decision(true, Some(&resumed), &mut last, &mut suppressed),
+            Some(TaskNotification::Update(resumed))
+        );
         // 已展示的运行中任务进入终态：撤回已展示通知并抑制同批终态。
         let failed = task_progress(3, TaskPhase::Failed, 2);
-        assert_eq!(task_notification_decision(false, Some(&failed), &mut last, &mut suppressed),
-            Some(TaskNotification::Clear), "已展示的运行中通知必须随终态撤回");
+        assert_eq!(
+            task_notification_decision(false, Some(&failed), &mut last, &mut suppressed),
+            Some(TaskNotification::Clear),
+            "已展示的运行中通知必须随终态撤回"
+        );
         assert_eq!(last, None);
         assert_eq!(suppressed, Some(3));
         // 从未展示过的终态不产生通知，只记录抑制。
         let mut last = None;
         let terminal = task_progress(4, TaskPhase::Completed, 4);
-        assert_eq!(task_notification_decision(false, Some(&terminal), &mut last, &mut suppressed), None);
+        assert_eq!(
+            task_notification_decision(false, Some(&terminal), &mut last, &mut suppressed),
+            None
+        );
         assert_eq!(suppressed, Some(4));
         // 无任务时撤回已展示通知。
         last = Some(task_progress(3, TaskPhase::Running, 2));
-        assert_eq!(task_notification_decision(false, None, &mut last, &mut suppressed),
-            Some(TaskNotification::Clear));
+        assert_eq!(
+            task_notification_decision(false, None, &mut last, &mut suppressed),
+            Some(TaskNotification::Clear)
+        );
         assert_eq!(last, None);
     }
 
@@ -2571,40 +3059,61 @@ mod tests {
     fn preference_write_retries_with_capped_backoff_and_resets_after_success() {
         let mut write = super::PreferenceWrite::default();
         let mut now = Instant::now();
-        write.flush(now, false, || panic!("未修改时不应写入")).unwrap();
+        write
+            .flush(now, false, || panic!("未修改时不应写入"))
+            .unwrap();
         write.dirty = true;
         for seconds in [5, 10, 20, 40, 60, 60] {
-            let error = write.flush(now, false, || anyhow::bail!("磁盘已满")).unwrap_err();
+            let error = write
+                .flush(now, false, || anyhow::bail!("磁盘已满"))
+                .unwrap_err();
             assert_eq!(error.to_string(), "磁盘已满");
             assert!(write.dirty);
             now += Duration::from_secs(seconds);
             assert_eq!(write.retry_at, Some(now));
-            write.flush(now - Duration::from_millis(1), false, || panic!("退避中不应重试")).unwrap();
+            write
+                .flush(now - Duration::from_millis(1), false, || {
+                    panic!("退避中不应重试")
+                })
+                .unwrap();
         }
         write.flush(now, false, || Ok(())).unwrap();
         assert!(!write.dirty && write.retry_at.is_none());
         write.dirty = true;
-        assert!(write.flush(now, false, || anyhow::bail!("再次失败")).is_err());
+        assert!(write
+            .flush(now, false, || anyhow::bail!("再次失败"))
+            .is_err());
         assert_eq!(write.retry_at, Some(now + Duration::from_secs(5)));
     }
 
     #[test]
     fn preference_write_flushes_latest_changes_on_exit_during_backoff() {
         let now = Instant::now();
-        let mut write = super::PreferenceWrite { dirty: true, ..Default::default() };
+        let mut write = super::PreferenceWrite {
+            dirty: true,
+            ..Default::default()
+        };
         let mut prefs = super::Preferences::default();
-        assert!(write.flush(now, false, || anyhow::bail!("临时文件占用")).is_err());
+        assert!(write
+            .flush(now, false, || anyhow::bail!("临时文件占用"))
+            .is_err());
         prefs.room_search = "最新筛选".into();
         write.dirty = true;
-        write.flush(now, false, || panic!("新输入不应绕过退避")).unwrap();
+        write
+            .flush(now, false, || panic!("新输入不应绕过退避"))
+            .unwrap();
         let mut saved = None;
-        write.flush(now, true, || {
-            saved = Some(prefs.clone());
-            Ok(())
-        }).unwrap();
+        write
+            .flush(now, true, || {
+                saved = Some(prefs.clone());
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(saved, Some(prefs));
         assert!(!write.dirty);
-        write.flush(now, true, || panic!("保存成功后不重复补写")).unwrap();
+        write
+            .flush(now, true, || panic!("保存成功后不重复补写"))
+            .unwrap();
     }
 
     #[test]
@@ -2621,7 +3130,10 @@ mod tests {
 
     #[test]
     fn startup_monitor_requires_successful_restore_and_runs_once() {
-        let config = Config { rooms: vec![42], ..Default::default() };
+        let config = Config {
+            rooms: vec![42],
+            ..Default::default()
+        };
         let mut restore = LedgerRestore::new(false, &config);
         assert!(restore.pending());
         assert!(restore.finish(true));
@@ -2639,7 +3151,11 @@ mod tests {
 
     #[test]
     fn disabled_auto_start_still_restores_records_and_allows_manual_start() {
-        let mut config = Config { rooms: vec![42], auto_start_monitor: false, ..Default::default() };
+        let mut config = Config {
+            rooms: vec![42],
+            auto_start_monitor: false,
+            ..Default::default()
+        };
         let mut restore = LedgerRestore::new(false, &config);
         assert!(restore.pending());
         assert!(!restore.finish(true));
@@ -2652,7 +3168,10 @@ mod tests {
 
     #[test]
     fn pause_during_restore_cancels_only_automatic_start() {
-        let config = Config { rooms: vec![42], ..Default::default() };
+        let config = Config {
+            rooms: vec![42],
+            ..Default::default()
+        };
         let mut restore = LedgerRestore::new(false, &config);
         restore.cancel_auto_start();
         assert!(restore.pending());
@@ -2664,10 +3183,16 @@ mod tests {
 
     #[test]
     fn failed_config_save_retains_both_causes() {
-        let error = super::save_error(anyhow::anyhow!("磁盘已满"), Err(anyhow::anyhow!("注册表拒绝访问")));
+        let error = super::save_error(
+            anyhow::anyhow!("磁盘已满"),
+            Err(anyhow::anyhow!("注册表拒绝访问")),
+        );
         let message = format!("{error:#}");
         assert!(message.contains("磁盘已满") && message.contains("注册表拒绝访问"));
-        assert_eq!(super::save_error(anyhow::anyhow!("保存失败"), Ok(())).to_string(), "保存失败");
+        assert_eq!(
+            super::save_error(anyhow::anyhow!("保存失败"), Ok(())).to_string(),
+            "保存失败"
+        );
     }
 
     #[test]
@@ -2683,14 +3208,62 @@ mod tests {
         assert!(!idle.backup_controls_blocked());
 
         let occupants = [
-            ("runner", DataDirectoryGate { runner: true, ..Default::default() }),
-            ("medal", DataDirectoryGate { medal: true, ..Default::default() }),
-            ("history_read", DataDirectoryGate { history_read: true, ..Default::default() }),
-            ("active_reads", DataDirectoryGate { active_reads: 1, ..Default::default() }),
-            ("history_export", DataDirectoryGate { history_export: true, ..Default::default() }),
-            ("log_center", DataDirectoryGate { log_center: true, ..Default::default() }),
-            ("claim_save", DataDirectoryGate { claim_save: true, ..Default::default() }),
-            ("backup", DataDirectoryGate { backup: true, ..Default::default() }),
+            (
+                "runner",
+                DataDirectoryGate {
+                    runner: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "medal",
+                DataDirectoryGate {
+                    medal: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "history_read",
+                DataDirectoryGate {
+                    history_read: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "active_reads",
+                DataDirectoryGate {
+                    active_reads: 1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "history_export",
+                DataDirectoryGate {
+                    history_export: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "log_center",
+                DataDirectoryGate {
+                    log_center: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "claim_save",
+                DataDirectoryGate {
+                    claim_save: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "backup",
+                DataDirectoryGate {
+                    backup: true,
+                    ..Default::default()
+                },
+            ),
         ];
         for (name, gate) in occupants {
             assert!(gate.blocks_restore(), "{name} 必须阻止数据库替换");
@@ -2722,7 +3295,10 @@ mod tests {
     fn data_directory_gate_preserves_original_guard_semantics() {
         use super::DataDirectoryGate;
 
-        let pending = DataDirectoryGate { restore_pending: true, ..Default::default() };
+        let pending = DataDirectoryGate {
+            restore_pending: true,
+            ..Default::default()
+        };
         assert!(pending.restore_pending());
         assert!(pending.restore_pending_or_busy());
         assert!(!pending.restore_busy());
@@ -2730,7 +3306,10 @@ mod tests {
         assert!(pending.blocks_exit());
         assert!(!pending.blocks_restore());
 
-        let busy = DataDirectoryGate { restore_busy: true, ..Default::default() };
+        let busy = DataDirectoryGate {
+            restore_busy: true,
+            ..Default::default()
+        };
         assert!(!busy.restore_pending());
         assert!(busy.restore_pending_or_busy());
         assert!(busy.restore_busy());
@@ -2738,20 +3317,29 @@ mod tests {
         assert!(!busy.blocks_restore());
         assert!(!busy.blocks_exit());
 
-        let backup = DataDirectoryGate { backup: true, ..Default::default() };
+        let backup = DataDirectoryGate {
+            backup: true,
+            ..Default::default()
+        };
         assert!(backup.backup_controls_blocked());
         assert!(backup.blocks_restore());
         assert!(backup.blocks_exit());
         assert!(!backup.restore_pending());
         assert!(!backup.restore_pending_or_busy());
 
-        let history_read = DataDirectoryGate { history_read: true, ..Default::default() };
+        let history_read = DataDirectoryGate {
+            history_read: true,
+            ..Default::default()
+        };
         assert!(history_read.blocks_restore());
         assert!(!history_read.blocks_exit(), "只读历史查询不阻止退出");
         assert!(!history_read.backup_controls_blocked());
         assert!(!history_read.restore_pending());
 
-        let history_export = DataDirectoryGate { history_export: true, ..Default::default() };
+        let history_export = DataDirectoryGate {
+            history_export: true,
+            ..Default::default()
+        };
         assert!(history_export.blocks_restore());
         assert!(history_export.blocks_exit());
         assert!(!history_export.backup_controls_blocked());
@@ -2759,8 +3347,15 @@ mod tests {
         let reads = super::data_reads::Reads::default();
         let first = reads.acquire();
         let second = reads.acquire();
-        let gate = || DataDirectoryGate { active_reads: reads.active(), history_read: false, ..Default::default() };
-        assert!(gate().blocks_restore(), "切页清掉展示 busy 后仍有真实读任务");
+        let gate = || DataDirectoryGate {
+            active_reads: reads.active(),
+            history_read: false,
+            ..Default::default()
+        };
+        assert!(
+            gate().blocks_restore(),
+            "切页清掉展示 busy 后仍有真实读任务"
+        );
         assert!(!gate().blocks_exit(), "真实只读任务不增加退出等待范围");
         drop(first);
         assert!(gate().blocks_restore());
@@ -2807,28 +3402,53 @@ mod tests {
         let cfg = Config::default();
         let scroll = ListState::new(0, ListAlignment::Top, px(60.));
         scroll.reset_with_uniform_height(rows.len(), log_row_height(&cfg));
-        scroll.scroll_to(ListOffset { item_ix: 7, offset_in_item: px(16.) });
+        scroll.scroll_to(ListOffset {
+            item_ix: 7,
+            offset_in_item: px(16.),
+        });
         let position = LogPosition::capture(&scroll, &rows);
         scroll.reset(0);
         rows.remove(3);
         position.restore(&scroll, &rows, cfg.log_auto_scroll, &cfg);
         assert_eq!(scroll.item_count(), rows.len());
-        assert_eq!(scroll.logical_scroll_top(), ListOffset { item_ix: 6, offset_in_item: px(16.) });
+        assert_eq!(
+            scroll.logical_scroll_top(),
+            ListOffset {
+                item_ix: 6,
+                offset_in_item: px(16.)
+            }
+        );
 
         let position = LogPosition::capture(&scroll, &rows);
         rows.remove(6);
         position.restore(&scroll, &rows, cfg.log_auto_scroll, &cfg);
-        assert_eq!(scroll.logical_scroll_top(), ListOffset { item_ix: 6, offset_in_item: px(0.) });
+        assert_eq!(
+            scroll.logical_scroll_top(),
+            ListOffset {
+                item_ix: 6,
+                offset_in_item: px(0.)
+            }
+        );
     }
 
     #[test]
     fn dashboard_shortcuts_target_rooms_logs_and_current_panel() {
         use super::DashboardPanel::{self, Logs, Rooms};
         let plain = super::Modifiers::default();
-        let logs = super::Modifiers { control: true, alt: true, ..plain };
-        let rooms = super::Modifiers { shift: true, ..logs };
+        let logs = super::Modifiers {
+            control: true,
+            alt: true,
+            ..plain
+        };
+        let rooms = super::Modifiers {
+            shift: true,
+            ..logs
+        };
         for current in [None, Some(Rooms), Some(Logs)] {
-            assert_eq!(DashboardPanel::shortcut("enter", rooms, current), Some(Rooms));
+            assert_eq!(
+                DashboardPanel::shortcut("enter", rooms, current),
+                Some(Rooms)
+            );
             assert_eq!(DashboardPanel::shortcut("enter", logs, current), Some(Logs));
             assert_eq!(DashboardPanel::shortcut("escape", plain, current), current);
             assert_eq!(DashboardPanel::shortcut("enter", plain, current), None);

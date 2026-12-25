@@ -100,10 +100,11 @@ impl LotteryApp {
         row()
             .gap_1()
             .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .child(Input::new(&self.setting_search).aria_label("搜索所有设置").cleanable(true)),
+                div().min_w_0().flex_1().child(
+                    Input::new(&self.setting_search)
+                        .aria_label("搜索所有设置")
+                        .cleanable(true),
+                ),
             )
             .child(toggle("unsaved-only", "仅未保存", true, self.changed_only))
             .child(toggle("custom-only", "非默认值", false, self.custom_only))
@@ -170,12 +171,17 @@ impl LotteryApp {
                             r.child(
                                 Button::new("exit-save")
                                     .primary()
-                                    .label("保存并退出")
+                                    .label(if json {
+                                        "预览后退出"
+                                    } else {
+                                        "保存并退出"
+                                    })
                                     .on_click(move |_, w, cx| {
                                         w.close_dialog(cx);
                                         let _ = save.update(cx, |ui, cx| {
                                             if json {
-                                                ui.save_json(w, cx);
+                                                ui.save_json(true, w, cx);
+                                                return;
                                             } else {
                                                 ui.save_settings(w, cx);
                                             }

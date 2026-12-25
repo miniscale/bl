@@ -25,7 +25,9 @@ impl LotteryApp {
     // 一次查询准备三十天快照和两份汇总，普通周期切换只选切片；跨本地日期后切换才重查。
     // 新的中奖写入不会自动刷新现有快照，用户可主动刷新，以查询时间辨认统计版本。
     pub(super) fn show_trends(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(lease) = self.begin_data_read(cx, self.ui_suspended) else { return; };
+        let Some(lease) = self.begin_data_read(cx, self.ui_suspended) else {
+            return;
+        };
         let owner = cx.weak_entity();
         let state = Rc::new(RefCell::new(Panel {
             thirty_days: false,
@@ -44,8 +46,14 @@ impl LotteryApp {
                 let state = state.clone();
                 let owner = owner.clone();
                 let selected = panel.thirty_days == thirty_days;
-                Button::new(id).small().label(label)
-                    .accessibility_label(if selected { format!("{label}，已选中") } else { label.to_owned() })
+                Button::new(id)
+                    .small()
+                    .label(label)
+                    .accessibility_label(if selected {
+                        format!("{label}，已选中")
+                    } else {
+                        label.to_owned()
+                    })
                     .when(selected, |b| b.primary())
                     .disabled(busy)
                     .on_click(move |_, window, cx| {
@@ -54,79 +62,147 @@ impl LotteryApp {
             };
             let refresh = state.clone();
             let refresh_owner = owner.clone();
-            let actions = row().gap_2().flex_wrap()
+            let actions = row()
+                .gap_2()
+                .flex_wrap()
                 .child(period("trends-week", "近 7 天", false))
                 .child(period("trends-month", "近 30 天", true))
                 .child(chart_switch(&state, &owner, panel.chart_mode, p))
-                .child(Button::new("trends-refresh").small().ml_auto()
-                    .label(if matches!(panel.data, Data::Failed(_)) { "重试" } else { "刷新" })
-                    .disabled(busy)
-                    .on_click(move |_, window, cx| {
-                        if !matches!(refresh.borrow().data, Data::Loading) {
-                            load(&refresh, &refresh_owner, None, window, cx);
-                        }
-                    }));
+                .child(
+                    Button::new("trends-refresh")
+                        .small()
+                        .ml_auto()
+                        .label(if matches!(panel.data, Data::Failed(_)) {
+                            "重试"
+                        } else {
+                            "刷新"
+                        })
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            if !matches!(refresh.borrow().data, Data::Loading) {
+                                load(&refresh, &refresh_owner, None, window, cx);
+                            }
+                        }),
+                );
             #[cfg(test)]
             let actions = actions.on_children_prepainted(|bounds, _, _| tests::ACTIONS.set(bounds));
-            let body = col().gap_2().text_sm().text_color(p.ink).pr_3()
-                .child(text("本机所有账号，按记录最后更新的本地日期统计，含今天，不受列表筛选影响。")
-                    .text_color(p.muted));
+            let body = col().gap_2().text_sm().text_color(p.ink).pr_3().child(
+                text("本机所有账号，按记录最后更新的本地日期统计，含今天，不受列表筛选影响。")
+                    .text_color(p.muted),
+            );
             let body = match &panel.data {
                 Data::Loading => body.child(text("正在读取中奖记录…").text_color(p.muted)),
                 Data::Failed(message) => body.child(text(message.clone()).text_color(p.danger)),
-                Data::Ready(data) => body.child(report(data, panel.thirty_days, panel.chart_mode, p)),
+                Data::Ready(data) => {
+                    body.child(report(data, panel.thirty_days, panel.chart_mode, p))
+                }
             };
-            dialog.title("中奖趋势")
+            dialog
+                .title("中奖趋势")
                 .width((cx.theme().font_size * 46.).min(window.viewport_size().width * 0.92))
                 .child(actions)
-                .child(dialog_scroll_area("trends-scroll", &panel.scroll, window.viewport_size().height * 0.57, body))
+                .child(dialog_scroll_area(
+                    "trends-scroll",
+                    &panel.scroll,
+                    window.viewport_size().height * 0.57,
+                    body,
+                ))
         });
     }
 }
 
-fn chart_switch(state: &Handle, owner: &WeakEntity<LotteryApp>, current: TrendChartMode, p: Palette) -> Div {
-    let switch = row().flex_shrink_0().gap_1().p_1().rounded_lg()
-        .border_1().border_color(p.line).bg(p.panel)
-        .children([
-            (TrendChartMode::Bar, IconName::ChartColumn, "柱状图"),
-            (TrendChartMode::Line, IconName::ChartLine, "折线图"),
-        ].into_iter().enumerate().map(|(index, (mode, icon, label))| {
-            let state = state.clone();
-            let owner = owner.clone();
-            Button::new(("trends-chart-mode", index)).ghost().small().icon(icon)
-                .tooltip(label)
-                .accessibility_label(if current == mode { format!("{label}，已选中") } else { label.into() })
-                .toggled(current == mode).rounded_md()
-                .when(current == mode, |button| button.bg(p.tint).text_color(p.accent))
-                .when(current != mode, |button| button.text_color(p.muted))
-                .on_click(move |_, window, cx| {
-                    if state.borrow().chart_mode == mode { return; }
-                    // 复用主实体的预览隔离、错误提示及 dirty 自动重试；不触及数据读取入口。
-                    if owner.update(cx, |ui, cx| {
-                        ui.ui_preferences.trends_chart_mode = mode;
-                        ui.save_ui_preferences(cx);
-                    }).is_ok() {
-                        state.borrow_mut().chart_mode = mode;
-                        window.refresh();
-                    }
-                })
-        }));
+fn chart_switch(
+    state: &Handle,
+    owner: &WeakEntity<LotteryApp>,
+    current: TrendChartMode,
+    p: Palette,
+) -> Div {
+    let switch = row()
+        .flex_shrink_0()
+        .gap_1()
+        .p_1()
+        .rounded_lg()
+        .border_1()
+        .border_color(p.line)
+        .bg(p.panel)
+        .children(
+            [
+                (TrendChartMode::Bar, IconName::ChartColumn, "柱状图"),
+                (TrendChartMode::Line, IconName::ChartLine, "折线图"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (mode, icon, label))| {
+                let state = state.clone();
+                let owner = owner.clone();
+                Button::new(("trends-chart-mode", index))
+                    .ghost()
+                    .small()
+                    .icon(icon)
+                    .tooltip(label)
+                    .accessibility_label(if current == mode {
+                        format!("{label}，已选中")
+                    } else {
+                        label.into()
+                    })
+                    .toggled(current == mode)
+                    .rounded_md()
+                    .when(current == mode, |button| {
+                        button.bg(p.tint).text_color(p.accent)
+                    })
+                    .when(current != mode, |button| button.text_color(p.muted))
+                    .on_click(move |_, window, cx| {
+                        if state.borrow().chart_mode == mode {
+                            return;
+                        }
+                        // 复用主实体的预览隔离、错误提示及 dirty 自动重试；不触及数据读取入口。
+                        if owner
+                            .update(cx, |ui, cx| {
+                                ui.ui_preferences.trends_chart_mode = mode;
+                                ui.save_ui_preferences(cx);
+                            })
+                            .is_ok()
+                        {
+                            state.borrow_mut().chart_mode = mode;
+                            window.refresh();
+                        }
+                    })
+            }),
+        );
     #[cfg(test)]
     let switch = switch.on_children_prepainted(|bounds, _, _| tests::MODES.set(bounds));
     switch
 }
 
 // 初次加载之外的每次入口都重新向主实体准入；被恢复门禁拒绝时不清掉旧快照或切换周期。
-fn load(state: &Handle, owner: &WeakEntity<LotteryApp>, period: Option<bool>, window: &mut Window, cx: &mut App) {
-    if matches!(state.borrow().data, Data::Loading) { return; }
-    let lease = owner.update(cx, |ui, cx| ui.begin_data_read(cx, ui.ui_suspended)).ok().flatten();
-    let Some(lease) = lease else { return; };
+fn load(
+    state: &Handle,
+    owner: &WeakEntity<LotteryApp>,
+    period: Option<bool>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if matches!(state.borrow().data, Data::Loading) {
+        return;
+    }
+    let lease = owner
+        .update(cx, |ui, cx| ui.begin_data_read(cx, ui.ui_suspended))
+        .ok()
+        .flatten();
+    let Some(lease) = lease else {
+        return;
+    };
     if let Some(period) = period {
         let mut panel = state.borrow_mut();
         let expired = matches!(&panel.data, Data::Ready(data) if data.expired(crate::model::now()));
         panel.thirty_days = period;
         panel.scroll.set_offset(point(px(0.), px(0.)));
-        if !expired { drop(panel); drop(lease); window.refresh(); return; }
+        if !expired {
+            drop(panel);
+            drop(lease);
+            window.refresh();
+            return;
+        }
     }
     start_load(state, lease, window, cx);
 }
@@ -141,13 +217,11 @@ fn start_load(state: &Handle, lease: data_reads::Lease, window: &mut Window, cx:
     window.refresh();
     // 关闭后不持有弹窗，也不把上次查询结果送到新打开的弹窗。
     let target = Rc::downgrade(state);
-    let task = cx
-        .background_executor()
-        .spawn(async move {
-            let result = db::load(&store::dir());
-            drop(lease);
-            result
-        });
+    let task = cx.background_executor().spawn(async move {
+        let result = db::load(&store::dir());
+        drop(lease);
+        result
+    });
     window
         .spawn(cx, async move |cx| {
             let result = task.await;
@@ -264,60 +338,90 @@ fn chart(days: &[Day], battery: bool, mode: TrendChartMode, p: Palette) -> Div {
         .w_full()
         .h(rems(2.75))
         .flex_shrink_0()
-        .when(mode == TrendChartMode::Bar, |plot| plot.border_b_1().border_color(p.line));
+        .when(mode == TrendChartMode::Bar, |plot| {
+            plot.border_b_1().border_color(p.line)
+        });
     if mode == TrendChartMode::Line {
         // 折线和日命中区域使用同样的列中心；零值在基线，全部为零时也不会产生 NaN。
         let values: Vec<_> = days.iter().rev().map(value).collect();
-        plot = plot.child(canvas(|_, _, _| (), move |bounds, _, window, _| {
-            let points = line_points(&values, bounds);
-            // 基线与零值节点中心重合；两像素下边距容纳节点半径，避免零值节点被裁切。
-            window.paint_quad(fill(Bounds::new(point(bounds.left(), bounds.bottom() - px(2.)),
-                size(bounds.size.width, px(1.))), p.line));
-            let mut path = PathBuilder::stroke(px(2.));
-            for (index, &position) in points.iter().enumerate() {
-                if index == 0 { path.move_to(position); } else { path.line_to(position); }
-            }
-            if points.len() > 1 {
-                if let Ok(path) = path.build() { window.paint_path(path, color); }
-            }
-            for position in &points {
-                window.paint_quad(fill(Bounds::new(*position - point(px(2.), px(2.)), size(px(4.), px(4.))), color)
-                    .corner_radii(px(2.)));
-            }
-            #[cfg(test)]
-            tests::LINES.with(|lines| lines.borrow_mut().push((battery, bounds, points)));
-        }).absolute().inset_0());
+        plot = plot.child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let points = line_points(&values, bounds);
+                    // 基线与零值节点中心重合；两像素下边距容纳节点半径，避免零值节点被裁切。
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.left(), bounds.bottom() - px(2.)),
+                            size(bounds.size.width, px(1.)),
+                        ),
+                        p.line,
+                    ));
+                    let mut path = PathBuilder::stroke(px(2.));
+                    for (index, &position) in points.iter().enumerate() {
+                        if index == 0 {
+                            path.move_to(position);
+                        } else {
+                            path.line_to(position);
+                        }
+                    }
+                    if points.len() > 1 {
+                        if let Ok(path) = path.build() {
+                            window.paint_path(path, color);
+                        }
+                    }
+                    for position in &points {
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(
+                                    *position - point(px(2.), px(2.)),
+                                    size(px(4.), px(4.)),
+                                ),
+                                color,
+                            )
+                            .corner_radii(px(2.)),
+                        );
+                    }
+                    #[cfg(test)]
+                    tests::LINES.with(|lines| lines.borrow_mut().push((battery, bounds, points)));
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
     }
     plot = plot.children(days.iter().rev().enumerate().map(|(i, day)| {
-            let n = value(day);
-            let hint = format!("{} · {}", day.date, summary(day.totals));
-            div()
-                .id((id, i))
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .items_end()
-                .justify_center()
-                .when(mode == TrendChartMode::Bar, |day| day.hover(|s| s.bg(p.soft)))
-                .role(Role::Label)
-                .aria_value(hint.clone())
-                .tooltip(move |window, cx| {
-                    #[cfg(test)]
-                    tests::HINTS.with(|hints| hints.borrow_mut().push(hint.clone()));
-                    Tooltip::new(hint.clone()).build(window, cx)
-                })
-                .when(mode == TrendChartMode::Bar && n > 0, |bar| {
-                    bar.child(
-                        div()
-                            .w(relative(0.7))
-                            .bg(color)
-                            .rounded_md()
-                            .h(relative(n as f32 / peak as f32))
-                            .min_h(px(2.)),
-                    )
-                })
-        }));
+        let n = value(day);
+        let hint = format!("{} · {}", day.date, summary(day.totals));
+        div()
+            .id((id, i))
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .items_end()
+            .justify_center()
+            .when(mode == TrendChartMode::Bar, |day| {
+                day.hover(|s| s.bg(p.soft))
+            })
+            .role(Role::Label)
+            .aria_value(hint.clone())
+            .tooltip(move |window, cx| {
+                #[cfg(test)]
+                tests::HINTS.with(|hints| hints.borrow_mut().push(hint.clone()));
+                Tooltip::new(hint.clone()).build(window, cx)
+            })
+            .when(mode == TrendChartMode::Bar && n > 0, |bar| {
+                bar.child(
+                    div()
+                        .w(relative(0.7))
+                        .bg(color)
+                        .rounded_md()
+                        .h(relative(n as f32 / peak as f32))
+                        .min_h(px(2.)),
+                )
+            })
+    }));
     #[cfg(test)]
     let plot = plot.on_children_prepainted(move |bounds, _, _| {
         tests::DAYS.with(|days| days.borrow_mut().push((battery, mode, bounds)));
@@ -333,18 +437,34 @@ fn chart(days: &[Day], battery: bool, mode: TrendChartMode, p: Palette) -> Div {
 fn line_points(values: &[u64], bounds: Bounds<Pixels>) -> Vec<Point<Pixels>> {
     let peak = values.iter().copied().max().unwrap_or_default();
     let height = (bounds.size.height - px(4.)).max(px(0.));
-    values.iter().enumerate().map(|(index, &value)| {
-        let ratio = if peak == 0 { 0. } else { value as f32 / peak as f32 };
-        point(bounds.left() + bounds.size.width * ((index as f32 + 0.5) / values.len() as f32),
-            bounds.bottom() - px(2.) - height * ratio)
-    }).collect()
+    values
+        .iter()
+        .enumerate()
+        .map(|(index, &value)| {
+            let ratio = if peak == 0 {
+                0.
+            } else {
+                value as f32 / peak as f32
+            };
+            point(
+                bounds.left() + bounds.size.width * ((index as f32 + 0.5) / values.len() as f32),
+                bounds.bottom() - px(2.) - height * ratio,
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
-pub(in crate::ui) fn check_restore_rejects_reads(owner: &WeakEntity<LotteryApp>, window: &mut Window, cx: &mut App) {
+pub(in crate::ui) fn check_restore_rejects_reads(
+    owner: &WeakEntity<LotteryApp>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let state = Rc::new(RefCell::new(Panel {
-        thirty_days: false, chart_mode: TrendChartMode::Bar,
-        scroll: ScrollHandle::new(), data: Data::Failed("保留原趋势结果".into()),
+        thirty_days: false,
+        chart_mode: TrendChartMode::Bar,
+        scroll: ScrollHandle::new(),
+        data: Data::Failed("保留原趋势结果".into()),
     }));
     let before = owner.update(cx, |ui, _| ui.data_reads.active()).unwrap();
     // 实际刷新/重试与周期切换入口均要重新准入，拒绝时保留数据状态和原周期。
@@ -353,18 +473,28 @@ pub(in crate::ui) fn check_restore_rejects_reads(owner: &WeakEntity<LotteryApp>,
         let panel = state.borrow();
         assert!(!panel.thirty_days);
         assert!(matches!(&panel.data, Data::Failed(message) if message == "保留原趋势结果"));
-        assert_eq!(owner.update(cx, |ui, _| ui.data_reads.active()).unwrap(), before);
+        assert_eq!(
+            owner.update(cx, |ui, _| ui.data_reads.active()).unwrap(),
+            before
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{line_points, summary, Data, Handle, Panel, Totals, TrendChartMode};
-    use crate::{model::{Config, View}, store, ui::LotteryApp, ui_layout::Preferences};
-    use gpui_kit::{point, px, size, App, AppContext, Bounds, MouseButton, MouseDownEvent,
-        MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, Window, WindowBounds, WindowOptions,
-        ScrollDelta, ScrollEvent, KeyDownEvent, Keystroke};
+    use crate::{
+        model::{Config, View},
+        store,
+        ui::LotteryApp,
+        ui_layout::Preferences,
+    };
     use gpui_kit::component::WindowExt as _;
+    use gpui_kit::{
+        point, px, size, App, AppContext, Bounds, KeyDownEvent, Keystroke, MouseButton,
+        MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta,
+        ScrollEvent, Window, WindowBounds, WindowOptions,
+    };
     use std::{cell::RefCell, rc::Rc, time::Duration};
 
     thread_local! {
@@ -380,8 +510,21 @@ mod tests {
     fn trend_line_points_align_days_and_preserve_zero_baseline() {
         let bounds = Bounds::new(point(px(10.), px(20.)), size(px(300.), px(60.)));
         let points = line_points(&[0, 10, 5], bounds);
-        assert_eq!(points, vec![point(px(60.), px(78.)), point(px(160.), px(22.)), point(px(260.), px(50.))]);
-        assert_eq!(line_points(&[0, 0, 0], bounds).iter().map(|p| p.y).collect::<Vec<_>>(), vec![px(78.); 3]);
+        assert_eq!(
+            points,
+            vec![
+                point(px(60.), px(78.)),
+                point(px(160.), px(22.)),
+                point(px(260.), px(50.))
+            ]
+        );
+        assert_eq!(
+            line_points(&[0, 0, 0], bounds)
+                .iter()
+                .map(|p| p.y)
+                .collect::<Vec<_>>(),
+            vec![px(78.); 3]
+        );
         assert!(line_points(&[], bounds).is_empty());
         assert_eq!(line_points(&[u64::MAX, 0], bounds)[1].y, px(78.));
     }
@@ -395,14 +538,32 @@ mod tests {
 
     fn click(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
         for event in [
-            PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
-            PlatformInput::MouseDown(MouseDownEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
-            PlatformInput::MouseUp(MouseUpEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
-        ] { window.dispatch_event(event, cx); draw(window, cx); }
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                ..Default::default()
+            }),
+            PlatformInput::MouseDown(MouseDownEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }),
+        ] {
+            window.dispatch_event(event, cx);
+            draw(window, cx);
+        }
     }
 
     fn panel() -> Handle {
-        PANEL.with(|p| p.borrow().upgrade()).expect("中奖趋势未打开")
+        PANEL
+            .with(|p| p.borrow().upgrade())
+            .expect("中奖趋势未打开")
     }
 
     fn verify_plots(mode: TrendChartMode, count: usize, window: &Window) {
@@ -414,18 +575,28 @@ mod tests {
                 // 折线图多一个绝对定位画布，不参与日单元的布局。
                 let cells = &bounds[usize::from(mode == TrendChartMode::Line)..];
                 assert_eq!(cells.len(), count);
-                assert!(cells.windows(2).all(|pair| pair[0].right() <= pair[1].left() + px(1.)));
-                assert!(cells[0].left() >= px(0.) && cells[count - 1].right() <= window.viewport_size().width);
+                assert!(cells
+                    .windows(2)
+                    .all(|pair| pair[0].right() <= pair[1].left() + px(1.)));
+                assert!(
+                    cells[0].left() >= px(0.)
+                        && cells[count - 1].right() <= window.viewport_size().width
+                );
                 assert!(cells[0].size.height > px(20.), "{battery}: 图表高度不足");
             }
         });
         LINES.with(|v| {
             let lines = v.borrow();
-            assert_eq!(lines.len(), if mode == TrendChartMode::Line { 2 } else { 0 });
+            assert_eq!(
+                lines.len(),
+                if mode == TrendChartMode::Line { 2 } else { 0 }
+            );
             for (_, bounds, points) in lines.iter() {
                 assert_eq!(points.len(), count);
-                assert!(points.iter().all(|p| p.x >= bounds.left() && p.x <= bounds.right()
-                    && p.y >= bounds.top() && p.y <= bounds.bottom()));
+                assert!(points.iter().all(|p| p.x >= bounds.left()
+                    && p.x <= bounds.right()
+                    && p.y >= bounds.top()
+                    && p.y <= bounds.bottom()));
             }
         });
     }
@@ -435,23 +606,35 @@ mod tests {
     fn hidden_trends_switch_persists_and_preserves_snapshot() {
         use std::{env, fs};
         let previous = env::var_os("LOCALAPPDATA");
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let root = env::temp_dir().join(format!("bili-trends-ui-{}-{stamp}", std::process::id()));
         let appdata = root.join("appdata");
         fs::create_dir_all(&appdata).unwrap();
         env::set_var("LOCALAPPDATA", &appdata);
         let dir = store::dir();
         let mut db = crate::database::open(&dir).unwrap();
-        let records: Vec<_> = (0..30).map(|i| {
-            let mut row = crate::ledger::Record {
-                uid: 123, room: 7, id: i + 1, kind: "red".into(), title: "隔离趋势样例".into(),
-                status: "win".into(), updated: crate::model::now().saturating_sub(i * 86400),
-                end: 1, detail: String::new(), info: Default::default(),
-            };
-            // 保持第二项全零，验证折线在全零情况下仍有完整的安全基线。
-            row.info.personal_amount = Some(crate::lottery_info::PersonalAmount::Battery(0));
-            row
-        }).collect();
+        let records: Vec<_> = (0..30)
+            .map(|i| {
+                let mut row = crate::ledger::Record {
+                    uid: 123,
+                    room: 7,
+                    id: i + 1,
+                    kind: "red".into(),
+                    title: "隔离趋势样例".into(),
+                    status: "win".into(),
+                    updated: crate::model::now().saturating_sub(i * 86400),
+                    end: 1,
+                    detail: String::new(),
+                    info: Default::default(),
+                };
+                // 保持第二项全零，验证折线在全零情况下仍有完整的安全基线。
+                row.info.personal_amount = Some(crate::lottery_info::PersonalAmount::Battery(0));
+                row
+            })
+            .collect();
         crate::database::save(&mut db, &records).unwrap();
         drop(db);
         let result = Rc::new(RefCell::new(None::<String>));
@@ -618,8 +801,11 @@ mod tests {
                 cx.update(|cx| cx.quit());
             }).detach();
         });
-        if let Some(previous) = previous { env::set_var("LOCALAPPDATA", previous); }
-        else { env::remove_var("LOCALAPPDATA"); }
+        if let Some(previous) = previous {
+            env::set_var("LOCALAPPDATA", previous);
+        } else {
+            env::remove_var("LOCALAPPDATA");
+        }
         let _ = fs::remove_dir_all(&root);
         let message = result.borrow_mut().take();
         assert!(message.is_none(), "{}", message.unwrap_or_default());
