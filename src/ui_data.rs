@@ -195,6 +195,11 @@ pub fn display_log<'a>(line: &'a str, shared: &crate::model::Shared) -> std::bor
     Cow::Owned(format!("{stamp}{before}{text}"))
 }
 
+/// 列表只显示和检索一致的白名单元信息，不能从可能含凭据的详情模板提取地址。
+pub fn network_metadata(request: crate::logging::RequestInfo) -> String {
+    request.search_suffix().trim_start_matches(" · ").to_owned()
+}
+
 /// 点击的可能是排队或发送日志。按请求信息在保留的行中查找正文，不能假设同一请求的各阶段相邻。
 pub fn log_response<'a>(
     line: &crate::logging::LogEntry,

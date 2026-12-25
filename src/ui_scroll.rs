@@ -8,7 +8,7 @@ use gpui_kit::{
     component::{
         button::{Button, ButtonVariants},
         scroll::{Scrollbar, ScrollbarHandle},
-        Sizable,
+        ActiveTheme, Sizable,
     },
     prelude::*,
     *,
@@ -154,6 +154,32 @@ pub fn row_range(row: usize, columns: u16, len: usize) -> std::ops::Range<usize>
     start..(start + columns).min(len)
 }
 
+// 将描边向视口外扩展，内沿恰好落在内容边界；矩形裁剪后仅四角可见。
+// 不给滚动内容增加 padding，也不改变虚拟行测量或滚动条命中位置。
+pub fn viewport_corners(surface: Option<Hsla>) -> impl IntoElement + Styled {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            let radius = (window.rem_size() * if surface.is_some() { 0.75 } else { 0.5 })
+                .min(bounds.size.width * 0.5)
+                .min(bounds.size.height * 0.5);
+            if radius <= px(0.) {
+                return;
+            }
+            let color = surface.unwrap_or_else(|| cx.theme().background);
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                window.paint_quad(
+                    outline(bounds.dilate(radius), color, Default::default())
+                        .corner_radii(radius * 2.)
+                        .border_widths(radius),
+                );
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 /// 为已经配置好滚动行为的内容包裹固定的滚动条层，本函数不替内容启用滚动。
 ///
 /// scrollbar_id 必须由调用方显式提供，以区分多个独立滚动句柄，避免元素身份冲突。
@@ -209,6 +235,7 @@ pub fn dialog_scroll_area(
     scroll_area(id, scroll, content)
         .flex_initial()
         .max_h(max_height)
+        .child(viewport_corners(None))
 }
 
 /// 普通页面和虚拟列表共用回到顶部操作。

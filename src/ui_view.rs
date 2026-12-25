@@ -714,9 +714,33 @@ fn card(p: Palette) -> Div {
 const LIST_INSET_REM: f32 = 0.25;
 fn list_frame(panel: Div, p: Palette) -> Div {
     p.panel_frame(panel)
+        .relative()
         .p(rems(LIST_INSET_REM))
         .gap_0()
         .overflow_hidden()
+}
+
+// 最后绘制在固定面板上，而不是给首末数据行设圆角：半行滚出视口时也保持弧线。
+// 绝对定位画布位于 1px 边框内，不参与布局和鼠标命中，透明中心保留列表内容。
+fn list_corner_mask(p: Palette) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let rem = window.rem_size();
+            let radius = (rem * 0.75 - px(1.))
+                .min(bounds.size.width * 0.5)
+                .min(bounds.size.height * 0.5);
+            if radius > px(0.) {
+                window.paint_quad(
+                    outline(bounds, p.panel, Default::default())
+                        .corner_radii(radius)
+                        .border_widths((rem * LIST_INSET_REM).min(radius)),
+                );
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 #[track_caller]
 fn badge(label: impl Into<SharedString>, color: Hsla, p: Palette) -> Div {
@@ -978,8 +1002,8 @@ impl Page {
     fn help(self) -> &'static str {
         match self {
             Self::Dashboard => "工作台 · 管理监控房间，查看直播状态和运行日志。",
-            Self::LogCenter | Self::LogArchive => {
-                "日志中心 · 查看运行动态，查询、导出或清理历史日志。"
+            Self::LogCenter | Self::LogArchive | Self::LogNetwork => {
+                "日志中心 · 查看运行动态和网络请求，查询、导出或清理历史日志。"
             }
             Self::Pending => "待参与 · 尚未开奖的未参与和已跳过活动。打开列表不会提交参与。",
             Self::Active => "正在参与 · 查看已参与或提交后仍待确认的活动。",
@@ -1049,7 +1073,7 @@ impl LotteryApp {
         match target {
             Target::Room(_) => self.navigate(Page::Dashboard, window, cx),
             Target::Account => {
-                self.account_scroll.set_offset(point(px(0.), px(0.)));
+                self.select_account_tab(AccountTab::Login, window, cx);
                 self.navigate(Page::Account, window, cx);
             }
             Target::Settings => {
@@ -1352,7 +1376,7 @@ impl LotteryApp {
         ];
         let nav = pages.into_iter().map(|(page, name, label)| {
             let selected =
-                self.page == page || (page == Page::LogCenter && self.page == Page::LogArchive);
+                self.page == page || (page == Page::LogCenter && matches!(self.page, Page::LogArchive | Page::LogNetwork));
             // 从侧栏进入日志中心时打开运行动态，工作台的历史入口直达归档。
             let pending_edit = (page == Page::Settings && self.dirty)
                 || (page == Page::Account && self.json_dirty);
@@ -1532,7 +1556,7 @@ impl LotteryApp {
                         })
                         .child(button)
                 })),
-            ))
+            ).child(crate::ui_scroll::viewport_corners(Some(p.panel))))
             .child(
                 row()
                     .id("free-activities")
@@ -2517,7 +2541,8 @@ impl LotteryApp {
                             .child(text("操作")),
                     ),
             ))
-            .child(room_list);
+            .child(room_list)
+            .child(list_corner_mask(p));
         if expanded {
             return rooms;
         }
@@ -2608,6 +2633,7 @@ impl LotteryApp {
                     ),
             )
             .child(self.logs(p, cx))
+            .child(list_corner_mask(p))
     }
     fn logs(&self, p: Palette, cx: &Context<Self>) -> Stateful<Div> {
         if self.visible_logs().is_empty() {
@@ -2658,7 +2684,9 @@ impl LotteryApp {
                         LogEvent::RoomStatus => ("房间", p.muted),
                         LogEvent::Room => ("连接", p.muted),
                         LogEvent::Queue(_) => ("排队", p.muted),
-                        LogEvent::Start(_) | LogEvent::End(_) => ("请求", p.muted),
+                        LogEvent::End(_) if line.restored => ("网络", p.muted),
+                        LogEvent::Start(_) => ("请求", p.accent),
+                        LogEvent::End(_) => ("状态", p.muted),
                         LogEvent::Response(_) => ("响应", p.muted),
                     };
                     let item = row()
@@ -2689,7 +2717,12 @@ impl LotteryApp {
                                 .flex_1()
                                 .min_w_0()
                                 .text_sm()
-                                .child(text(message.to_string())),
+                                .child(text(message.to_string()))
+                                .when(ui.page == Page::LogNetwork, |body| {
+                                    body.when_some(line.request, |body, request| {
+                                        body.child(text(data::network_metadata(request)).text_xs().text_color(p.muted))
+                                    })
+                                }),
                         );
                     let button = Button::new(("log-details", line.id))
                         .small()
@@ -3279,7 +3312,10 @@ impl LotteryApp {
         let body = div()
             .size_full()
             .pr_3()
-            .child(content.when(mode == ViewMode::List, |list| list_frame(list, p)));
+            .child(match mode {
+                ViewMode::List => list_frame(content, p).child(list_corner_mask(p)),
+                ViewMode::Cards => content.relative().child(crate::ui_scroll::viewport_corners(Some(p.bg))),
+            });
         col()
             .size_full()
             .min_h_0()
@@ -3516,7 +3552,7 @@ impl LotteryApp {
                 let changed = self.dirty && self.field_changed(index, cx);
                 row().id(("setting-card", index))
                     .w_full().flex_shrink_0().py_3().gap_4().px_2()
-                    .hover(move |s| s.bg(p.soft))
+                    .hover(move |s| s.bg(p.soft).rounded_lg())
                     .when(stack, |r| r.flex_col().items_stretch().gap_2())
                     .when(def.section.is_some() || !log_page, |r| r.border_t_1().border_color(p.line))
                     .child(col().min_w_0().gap_1().when(!stack, |d| d.flex_1())
@@ -4082,17 +4118,59 @@ impl LotteryApp {
         )
     }
 
+    fn select_account_tab(&mut self, tab: AccountTab, window: &mut Window, cx: &mut Context<Self>) {
+        gpui_kit::base::TextSelection::clear(window, cx);
+        self.account_tab = tab;
+        self.account_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    fn account_tabs(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let tabs = [
+            (AccountTab::Login, "账号登录"),
+            (AccountTab::Config, "配置与数据"),
+            (AccountTab::Backup, "本机备份"),
+            (AccountTab::WebDav, "WebDAV"),
+            (AccountTab::Sync, "备份内容与同步"),
+            (AccountTab::Restore, "数据库恢复"),
+            (AccountTab::Json, "高级 JSON"),
+        ];
+        let buttons = tabs.into_iter().enumerate().map(|(index, (tab, label))| {
+            let changed = match tab {
+                AccountTab::Json => self.json_dirty,
+                AccountTab::WebDav => self.webdav.dirty(cx),
+                AccountTab::Sync => self.backup_sync.saved.as_ref() != Some(&self.backup_sync.draft),
+                _ => false,
+            };
+            p.segment(Button::new(("account-tab", index)), self.account_tab == tab)
+                .label(label)
+                .when(changed, |button| {
+                    button.icon(IconName::Pencil)
+                        .accessibility_label(format!("{label}，有未保存的修改"))
+                })
+                .on_click(cx.listener(move |ui, _, window, cx| {
+                    ui.select_account_tab(tab, window, cx);
+                }))
+        });
+        let bar = p.segment_bar().flex_wrap().children(buttons);
+        #[cfg(test)]
+        let bar = bar.on_children_prepainted(|items, _, _| render_tests::ACCOUNT_TABS.set(items));
+        col().mx_5().mb_2().flex_shrink_0().child(bar)
+    }
+
     fn account(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let active = self.runner.is_some()
             || self.medal_panel.read(cx).busy()
             || self.exiting
             || self.restore_busy;
         let heading = |name, title| section_heading(name, title, p);
-        col().w_full().gap_3().max_w(rems(72.)).mx_auto()
-            .when(active, |page| page.child(row().rounded_lg().bg(p.wash(p.amber)).text_color(p.amber)
+        let page = col().w_full().gap_3().max_w(rems(72.)).mx_auto()
+            .when(active && matches!(self.account_tab, AccountTab::Login | AccountTab::Config), |page| page.child(row().rounded_lg().bg(p.wash(p.amber)).text_color(p.amber)
                 .px_4().py_2().text_sm().child(icon(IconName::LockKeyhole))
-                .child(text("暂停监控并结束勋章任务后，即可更新账号或导入配置。"))))
-            .child(card(p).p_4().gap_3()
+                .child(text("暂停监控并结束勋章任务后，即可更新账号或导入配置。"))));
+        let panel = card(p).p_4().gap_3();
+        page.child(match self.account_tab {
+            AccountTab::Login => panel
                 .child(heading(IconName::UserRound, "账号登录").flex_wrap()
                     .child(badge("Windows DPAPI 加密", p.green, p).ml_auto()))
                 .child(self.login_controls(p, active, cx))
@@ -4103,8 +4181,8 @@ impl LotteryApp {
                     .child(div().text_xs().text_color(p.muted).child(text("保存成功后自动清空输入，导出配置不含 Cookie。")))
                     .child(Button::new("save-cookie").icon(IconName::LockKeyhole).label("加密保存账号").disabled(active || self.preview)
                         .tooltip("替换本机保存的账号凭据，并清空勋章墙的弹幕草稿。\n请先暂停监控并结束勋章任务。")
-                        .on_click(cx.listener(|ui, _, window, cx| ui.save_cookie(false, window, cx)))))))
-            .child(card(p).p_4().gap_3()
+                        .on_click(cx.listener(|ui, _, window, cx| ui.save_cookie(false, window, cx)))))),
+            AccountTab::Config => panel
                 .child(heading(IconName::Database, "配置与本地数据"))
                 .child(div().text_sm().text_color(p.muted).child(text("支持桌面配置或脚本 JSON。先预览差异，再选择仅合并房间或替换配置。请核对自动参与和关注开关。")))
                 .child(row().gap_2().child(div().flex_1().min_w_0().child(Input::new(&self.import_input).aria_label("配置文件路径").disabled(active)))
@@ -4122,28 +4200,29 @@ impl LotteryApp {
                 .child(row().flex_wrap().pt_3().border_t_1().border_color(p.line).child(Button::new("export-config").icon(IconName::Download).label("导出已保存配置").disabled(self.preview || self.exiting || self.restore_busy)
                         .tooltip("已有导出时另存带时间戳的副本，不覆盖旧文件。\n只导出已保存的配置，不含账号凭据、草稿或抽奖记录。")
                         .on_click(cx.listener(|ui, _, _, cx| ui.export(cx))))
-                    .child(Button::new("backup-data").icon(IconName::Download).label(if self.backup_busy || self.backup_sync.busy {"备份中…"}else{"按已保存内容备份"}).disabled(self.preview || self.exiting || self.data_directory_gate(cx).backup_controls_blocked())
-                        .tooltip("生成所选内容的 .blb 包，并保留完整 .db 安全副本。登录凭据永不进入包。")
-                        .on_click(cx.listener(|ui,_,_,cx|ui.backup_database(cx))))
                     .child(Button::new("storage-usage").label("数据占用").disabled(self.preview || self.exiting || self.restore_busy)
                         .on_click(cx.listener(|ui, _, window, cx| ui.show_storage(window,cx))))
                     .child(Button::new("open-data").icon(IconName::FolderOpen).label("打开数据目录").disabled(self.preview || self.exiting || self.restore_busy)
                         .tooltip("在资源管理器中查看配置、导出文件和本地记录。请勿分享整个目录。")
-                        .on_click(cx.listener(|ui, _, _, cx| ui.open_data(cx)))))
-                .child(self.backup_controls(p, cx))
-                .child(self.webdav_controls(p, cx))
-                .child(self.backup_sync_controls(p, cx)))
-            .child(card(p).p_4().gap_3()
+                        .on_click(cx.listener(|ui, _, _, cx| ui.open_data(cx))))),
+            AccountTab::Backup => panel
+                .child(heading(IconName::Database, "本机备份"))
+                .child(text("在「备份内容与同步」选择要打包的数据。每次备份还会保留完整数据库副本，可在「数据库恢复」中预览。").text_sm().text_color(p.muted))
+                .child(row().child(Button::new("backup-data").icon(IconName::Download).label(if self.backup_busy || self.backup_sync.busy {"备份中…"}else{"按已保存内容备份"}).disabled(self.preview || self.exiting || self.data_directory_gate(cx).backup_controls_blocked())
+                    .tooltip("生成所选内容的 .blb 包，并保留完整 .db 安全副本。登录凭据永不进入包。")
+                    .on_click(cx.listener(|ui,_,_,cx|ui.backup_database(cx)))))
+                .child(self.backup_controls(p, cx)),
+            AccountTab::WebDav => panel
+                .child(heading(IconName::Upload, "WebDAV"))
+                .child(self.webdav_controls(p, cx)),
+            AccountTab::Sync => panel
+                .child(heading(IconName::Database, "备份包与同步"))
+                .child(self.backup_sync_controls(p, cx)),
+            AccountTab::Restore => panel
                 .child(heading(IconName::Clock, "恢复本机数据库"))
-                .child(self.restore_controls(p, cx)))
-            .child(card(p).p_4().gap_3()
-                .child(row().justify_between().flex_wrap().child(heading(IconName::Settings2, "高级 JSON 编辑器")
-                    .when(self.json_dirty, |r| r.child(badge("未应用", p.amber, p))))
-                    .child(Button::new("expand-json").ghost().disabled(self.restore_busy).icon(if self.json_expanded { IconName::ChevronUp } else { IconName::ChevronDown })
-                        .aria_expanded(self.json_expanded)
-                        .tooltip(if self.json_expanded { "收起编辑器并保留草稿，修改尚未应用。" } else { "查看或编辑完整配置。应用前请先处理偏好设置中的修改。" })
-                        .label(if self.json_expanded { "收起" } else { "展开" }).on_click(cx.listener(|ui, _, _, cx| { ui.json_expanded = !ui.json_expanded; cx.notify(); }))))
-                .when(self.json_expanded, |container| container
+                .child(self.restore_controls(p, cx)),
+            AccountTab::Json => panel
+                    .child(heading(IconName::Settings2, "高级 JSON 编辑器"))
                     .child(row().justify_between().flex_wrap()
                         .child(div().text_xs().text_color(p.accent).child(text(if self.json_dirty { "JSON 有未应用修改" } else { "JSON 与已保存配置一致" })))
                         .child(Button::new("reset-json").ghost().label("重置为已保存配置").disabled(self.exiting || self.restore_busy)
@@ -4155,7 +4234,8 @@ impl LotteryApp {
                     .child(Textarea::new(&self.json_input).aria_label("配置 JSON").h(px(300.)).disabled(self.exiting || self.restore_busy))
                     .child(Button::new("save-json").primary().icon(IconName::Save).label("校验并预览 JSON").disabled(self.exiting || self.restore_busy || self.stopping || self.dirty)
                         .tooltip(if self.dirty { "请先保存或放弃偏好设置中的修改。" } else { "预览差异，确认后才替换配置。取消保留草稿。" })
-                        .on_click(cx.listener(|ui, _, window, cx| ui.save_json(false, window, cx))))))
+                        .on_click(cx.listener(|ui, _, window, cx| ui.save_json(false, window, cx)))),
+        })
     }
 }
 impl Render for LotteryApp {
@@ -4216,7 +4296,7 @@ impl Render for LotteryApp {
                             .read(cx)
                             .focus_handle(cx)
                             .focus(window, cx),
-                        "f" if matches!(ui.page, Page::LogArchive | Page::LogCenter) => {
+                        "f" if matches!(ui.page, Page::LogArchive | Page::LogCenter | Page::LogNetwork) => {
                             ui.focus_log_search(window, cx)
                         }
                         "f" if ui.page == Page::Medals => ui
@@ -4273,7 +4353,7 @@ impl Render for LotteryApp {
                 .flex_shrink_0()
         } else if render_tests::WEBDAV_MINIMUM_VIEWPORT.get() {
             root.w(px(960.)).h(px(640.)).flex_shrink_0()
-        } else if matches!(self.page, Page::LogCenter | Page::LogArchive)
+        } else if matches!(self.page, Page::LogCenter | Page::LogArchive | Page::LogNetwork)
             || (matches!(self.page, Page::Dashboard | Page::Settings)
                 && self.config.ui_font_size == crate::model::MAX_UI_FONT_SIZE)
         {
@@ -4298,7 +4378,7 @@ impl Render for LotteryApp {
                 room_count = visible.len();
                 self.dashboard(visible, p, window, cx)
             }
-            Page::LogCenter | Page::LogArchive => self.log_center_view(p, cx),
+            Page::LogCenter | Page::LogArchive | Page::LogNetwork => self.log_center_view(p, cx),
             Page::Pending | Page::Active | Page::Ended | Page::History => {
                 self.records(p, window, cx)
             }
@@ -4336,6 +4416,7 @@ impl Render for LotteryApp {
                 scroll,
                 page_content,
             )
+            .child(crate::ui_scroll::viewport_corners(Some(p.bg)).left_5().right_5())
             .into_any_element()
         } else {
             page_content.into_any_element()
@@ -4362,7 +4443,7 @@ impl Render for LotteryApp {
                                 .flex_shrink_0()
                                 .child(self.header(p, self.content_width(window) < 640., cx)),
                         )
-                        .when(self.health.expired && self.page != Page::Account, |d| {
+                        .when(self.health.expired && !(self.page == Page::Account && self.account_tab == AccountTab::Login), |d| {
                             d.child(
                                 row()
                                     .mx_5()
@@ -4381,7 +4462,7 @@ impl Render for LotteryApp {
                                             .small()
                                             .label("重新登录")
                                             .on_click(cx.listener(|ui, _, window, cx| {
-                                                ui.account_scroll.set_offset(point(px(0.), px(0.)));
+                                                ui.select_account_tab(AccountTab::Login, window, cx);
                                                 ui.navigate(Page::Account, window, cx);
                                             })),
                                     ),
@@ -4414,6 +4495,9 @@ impl Render for LotteryApp {
                         )
                         .when(self.page == Page::Settings, |d| {
                             d.child(self.settings_tabs(p, cx))
+                        })
+                        .when(self.page == Page::Account, |d| {
+                            d.child(self.account_tabs(p, cx))
                         })
                         .child(self.page_body(page_content, p, cx)),
                 ),

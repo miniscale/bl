@@ -382,7 +382,7 @@ pub(super) fn panel(
                     .gap_2()
                     .border_b_1()
                     .border_color(p.line)
-                    .hover(|style| style.bg(p.soft))
+                    .hover(|style| style.bg(p.soft).rounded_lg())
                     .p_2()
                     .text_xs()
                     .child(text("最近开播").text_color(p.muted))
@@ -393,6 +393,7 @@ pub(super) fn panel(
         })
         .child(
             scroll_area("room-stream-history", scroll, list)
+                .child(crate::ui_scroll::viewport_corners(None))
                 .flex_1()
                 .min_h_0(),
         );

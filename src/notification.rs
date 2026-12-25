@@ -24,6 +24,8 @@ pub(crate) struct TaskProgress {
     pub(crate) done: u64,
     /// Like 为队列主播数；Danmaku 为可确定的计划条数，详情不全时为 None。
     pub(crate) total: Option<u64>,
+    /// 尚未得到整批计划时，记录已知计划条数和仍缺详情的主播数。
+    pub(crate) partial_plan: Option<(u64, usize)>,
     pub(crate) title: String,
     pub(crate) status: String,
 }

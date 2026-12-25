@@ -251,6 +251,8 @@ pub(crate) struct LogCenter {
     live: FilterForm,
     live_applied: Draft,
     live_filter: Option<Filter>,
+    network_keyword: Entity<InputState>,
+    network_filter: Filter,
     live_rows: Vec<LogEntry>,
     pub(in crate::ui) live_focus: Option<u64>,
     pending_location: Option<u64>,
@@ -406,9 +408,18 @@ impl LogCenter {
         cx: &mut Context<LotteryApp>,
         subscriptions: &mut Vec<Subscription>,
     ) -> Self {
+        let network_keyword = cx.new(|cx| InputState::new(window, cx)
+            .placeholder("搜索接口路径、请求编号、房号或 HTTP 状态"));
+        subscriptions.push(cx.subscribe(&network_keyword, |ui, _, event: &InputEvent, cx| {
+            if ui.page == Page::LogNetwork && matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                ui.search_logs(cx);
+            }
+        }));
         Self {
             history: FilterForm::new(Page::LogArchive, window, cx, subscriptions),
             live: FilterForm::new(Page::LogCenter, window, cx, subscriptions),
+            network_keyword,
+            network_filter: Filter { category: NETWORK_CATEGORY.into(), ..Default::default() },
             live_applied: Draft::default(),
             live_filter: None,
             live_rows: Vec::new(),
@@ -449,8 +460,10 @@ impl LogCenter {
         self.live_focus = None;
     }
 
-    pub(crate) fn update_live_rows(&mut self, rows: &[LogEntry], old_tail: Option<u64>) {
-        if let Some(filter) = &self.live_filter {
+    // 切页时释放展示副本；网络页与运行动态共用增量列表，但不共用筛选条件。
+    pub(crate) fn update_live_rows(&mut self, page: Page, rows: &[LogEntry], old_tail: Option<u64>) {
+        let filter = if page == Page::LogNetwork { Some(&self.network_filter) } else { self.live_filter.as_ref() };
+        if let Some(filter) = filter {
             sync_matches(&mut self.live_rows, rows, filter, old_tail);
         } else {
             self.live_rows.clear();
@@ -502,7 +515,7 @@ impl LotteryApp {
     /// 只有日志中心显示筛选后的行。详情仍从完整快照查找同次请求的其他阶段。
     pub(crate) fn visible_logs(&self) -> &[LogEntry] {
         let center = &self.log_center;
-        if self.page == Page::LogCenter && center.live_filter.is_some() {
+        if self.page == Page::LogNetwork || (self.page == Page::LogCenter && center.live_filter.is_some()) {
             &center.live_rows
         } else {
             &self.logs
@@ -512,17 +525,22 @@ impl LotteryApp {
     // 校验通过才替换生效条件。空条件直接复用完整列表，无须为每次日志刷新再复制一份。
     fn search_live_logs(&mut self, cx: &mut Context<Self>) {
         let center = &mut self.log_center;
-        if let Some((draft, mut filter)) = center.live.validated(cx) {
-            center.live_focus = None;
+        if self.page == Page::LogNetwork {
+            center.network_filter.keyword = center.network_keyword.read(cx).value().trim().to_ascii_lowercase();
+        } else if let Some((draft, mut filter)) = center.live.validated(cx) {
             filter.keyword.make_ascii_lowercase();
             center.live_filter = (draft != Draft::default()).then_some(filter);
             center.live_applied = draft;
-            center.update_live_rows(&self.logs, None);
-            self.log_scroll
-                .reset_with_uniform_height(self.visible_logs().len(), log_row_height(&self.config));
-            if self.log_following {
-                self.log_scroll.scroll_to_end();
-            }
+        } else {
+            cx.notify();
+            return;
+        }
+        center.live_focus = None;
+        center.update_live_rows(self.page, &self.logs, None);
+        self.log_scroll
+            .reset_with_uniform_height(self.visible_logs().len(), log_row_height(&self.config));
+        if self.log_following {
+            self.log_scroll.scroll_to_end();
         }
         cx.notify();
     }
@@ -598,7 +616,7 @@ impl LotteryApp {
         if self.ui_suspended || self.exiting {
             return;
         }
-        if self.page == Page::LogCenter {
+        if matches!(self.page, Page::LogCenter | Page::LogNetwork) {
             return self.search_live_logs(cx);
         }
         if self.page != Page::LogArchive || self.log_center.busy() {
@@ -781,14 +799,16 @@ impl LotteryApp {
     }
 
     pub(super) fn focus_log_search(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let form = if self.page == Page::LogCenter {
-            &self.log_center.live
+        let keyword = if self.page == Page::LogNetwork {
+            &self.log_center.network_keyword
+        } else if self.page == Page::LogCenter {
+            &self.log_center.live.keyword
         } else if self.log_center.available && !self.log_center.busy() {
-            &self.log_center.history
+            &self.log_center.history.keyword
         } else {
             return;
         };
-        form.keyword.read(cx).focus_handle(cx).focus(window, cx);
+        keyword.read(cx).focus_handle(cx).focus(window, cx);
     }
 
     fn log_filters(&self, disabled: bool, cx: &mut Context<Self>) -> Div {
@@ -1076,7 +1096,7 @@ impl LotteryApp {
                         p.muted
                     })
                     .child(text(message.to_owned())),
-            ));
+            )).child(list_corner_mask(p));
         }
         let row_height = log_row_height(&self.config);
         center
@@ -1163,17 +1183,17 @@ impl LotteryApp {
             "archive-scrollbar",
             &center.scroll.state,
             list,
-        ))
+        )).child(list_corner_mask(p))
     }
 
     pub(super) fn log_center_view(&mut self, p: Palette, cx: &mut Context<Self>) -> Div {
         let tab = |page, label: &'static str| {
             let selected = self.page == page;
             p.segment(Button::new(("log-tab", page as usize)), selected)
-                .icon(if page == Page::LogCenter {
-                    IconName::Activity
-                } else {
-                    IconName::Clock
+                .icon(match page {
+                    Page::LogCenter => IconName::Activity,
+                    Page::LogNetwork => IconName::Radio,
+                    _ => IconName::Clock,
                 })
                 .label(label)
                 .on_click(cx.listener(move |ui, _, window, cx| {
@@ -1188,8 +1208,42 @@ impl LotteryApp {
             .flex_shrink_0()
             .flex_wrap()
             .child(tab(Page::LogCenter, "运行动态"))
+            .child(tab(Page::LogNetwork, "网络请求").tooltip("查看监控和勋章任务的接口请求与响应"))
             .child(tab(Page::LogArchive, "历史日志").tooltip("查询、导出或清理本地已保存的日志"));
         let view = col().size_full().min_h_0().gap_2();
+        if self.page == Page::LogNetwork {
+            let center = &self.log_center;
+            let panel = list_frame(col(), p).flex_1().min_h_0();
+            let panel = if center.live_rows.is_empty() {
+                let message = if !center.network_filter.keyword.is_empty() {
+                    "没有匹配的网络日志。试试清空搜索框。"
+                } else {
+                    "暂无网络日志。监控或勋章任务产生的已开启诊断会自动显示在这里。"
+                };
+                panel.child(div().p_4().text_sm().text_color(p.muted).child(text(message)))
+            } else {
+                panel.child(self.logs(p, cx))
+            };
+            return view.child(row().gap_2().flex_shrink_0().flex_wrap()
+                .child(tabs)
+                .child(text(format!("{} 条日志", center.live_rows.len())).text_xs().text_color(p.muted))
+                .child(div().flex_1()).child(self.log_follow_control(p, cx)))
+                .child(row().gap_2().flex_shrink_0().child(div().flex_1().min_w_0().child(
+                    Input::new(&center.network_keyword).small().prefix(icon(IconName::Search))
+                        .aria_label("搜索网络请求").cleanable(true).disabled(self.exiting)))
+                    .child(Button::new("network-log-settings").small().icon(IconName::Settings2)
+                        .label("网络诊断设置").disabled(self.exiting)
+                        .on_click(cx.listener(|ui, _, window, cx| {
+                            ui.reset_setting_search(window, cx);
+                            ui.setting_group = "日志";
+                            ui.log_section = "网络诊断";
+                            ui.navigate(Page::Settings, window, cx);
+                        }))))
+                .when_some(network_hint(&self.config), |view, hint| {
+                    view.child(text(hint).text_xs().text_color(p.amber).flex_shrink_0())
+                })
+                .child(panel.child(list_corner_mask(p)));
+        }
         if self.page == Page::LogCenter {
             let center = &self.log_center;
             let retained = format!("已保留 {} / {} 条", self.logs.len(), self.config.log_limit);
@@ -1239,7 +1293,7 @@ impl LotteryApp {
                 .when_some(hint, |view, (message, color)| {
                     view.child(text(message).text_xs().text_color(color).flex_shrink_0())
                 })
-                .child(panel);
+                .child(panel.child(list_corner_mask(p)));
         }
         let center = &self.log_center;
         let disabled = self.exiting || center.busy() || !center.available;
@@ -1305,6 +1359,20 @@ impl LotteryApp {
         )
         .child(self.log_actions(!can_act, cx))
         .child(self.archived_rows(p, cx))
+    }
+}
+
+fn network_hint(cfg: &Config) -> Option<&'static str> {
+    if cfg.log_level != "all" {
+        Some("请在网络诊断设置中将详细程度改为「全部」，开启「输出网络请求日志」并保存。")
+    } else if !cfg.log_requests {
+        Some("请求日志未开启。请在网络诊断设置中开启「输出网络请求日志」并保存。")
+    } else if !(cfg.log_network_poll || cfg.log_network_result || cfg.log_network_write) {
+        Some("请在网络诊断设置中至少开启一种请求用途并保存。")
+    } else if !cfg.log_request_end {
+        Some("开启「请求响应状态」并保存，即可查看 HTTP 状态、耗时和连接错误。")
+    } else {
+        None
     }
 }
 
@@ -2057,6 +2125,28 @@ mod tests {
                                     assert!(ui.visible_logs().len() > 1);
                                     ui.navigate(Page::LogCenter, window, cx);
                                     assert_eq!(ui.visible_logs().len(), 1);
+                                    ui.navigate(Page::LogNetwork, window, cx);
+                                    assert!(ui.visible_logs().iter().any(|row| row.ends_with("仅内存的请求")));
+                                    assert!(ui.visible_logs().iter().all(|row| row.event.category() == super::NETWORK_CATEGORY));
+                                    ui.log_center.network_keyword.update(cx, |s, cx| s.set_value("HTTP 502", window, cx));
+                                    ui.search_logs(cx);
+                                    let mut state = ui.shared.lock().unwrap();
+                                    state.log("HTTP 502");
+                                    state.event(LogEvent::End(RequestKind::Poll), "HTTP 502 · 10 毫秒");
+                                    drop(state);
+                                    ui.refresh(window, cx);
+                                    assert!(ui.visible_logs().iter().all(|row| row.event == LogEvent::End(RequestKind::Poll)));
+                                    assert!(ui.visible_logs().last().unwrap().contains("10 毫秒"));
+                                });
+                                window.refresh();
+                                window.draw(cx).clear(cx);
+                                assert!(app.read(cx).log_scroll.viewport_bounds().size.height > px(100.));
+                                app.update(cx, |ui, cx| {
+                                    ui.log_center.network_keyword.update(cx, |s, cx| s.set_value("", window, cx));
+                                    ui.search_logs(cx);
+                                    ui.navigate(Page::LogCenter, window, cx);
+                                    assert_eq!(ui.visible_logs().len(), 1);
+                                    assert_eq!(ui.visible_logs()[0].event, LogEvent::Join);
                                 });
                                 // 点击筛选后的运行动态行中部，避开右侧详情按钮。
                                 for _ in 0..2 {
@@ -2240,6 +2330,36 @@ mod tests {
             }).detach();
         });
         assert_eq!(draws.get(), 4);
+    }
+
+    #[test]
+    fn network_rows_use_only_safe_metadata_and_keep_failed_requests() {
+        use crate::logging::{LogEvent, RequestInfo, RequestKind};
+        let mut view = crate::model::View::default();
+        let mut cfg = super::Config::default();
+        assert!(super::network_hint(&cfg).is_some());
+        cfg.log_requests = true;
+        assert!(super::network_hint(&cfg).is_none());
+        cfg.log_request_end = false;
+        assert!(super::network_hint(&cfg).unwrap().contains("请求响应状态"));
+        cfg.log_request_end = true;
+        view.configure_logs(cfg.into());
+        let req = RequestInfo { id: 123, encoding: "GET · 查询字符串", fields: 1,
+            endpoint: Some("/x/web-interface/nav"), kind: RequestKind::Poll, lookup: Default::default() };
+        view.log("HTTP 429");
+        view.event_with_request_template(LogEvent::End(req.kind), Some(req), Some("private-template".into()), |_| "账号验证 · HTTP 429 · 12 毫秒");
+        let other = RequestInfo { id: 124, endpoint: Some("/private?secret=test"), encoding: "unknown-secret", ..req };
+        view.event_with_request(LogEvent::End(req.kind), Some(other), |_| "未收到响应 · 连接失败");
+        let rows = view.logs.iter().cloned().collect::<Vec<_>>();
+        let mut matched = Vec::new();
+        for (keyword, count) in [("", 2), ("http 429", 1), ("/nav", 1), ("#124", 1), ("连接失败", 1), ("private", 0), ("secret", 0)] {
+            let filter = Filter { category: super::NETWORK_CATEGORY.into(), keyword: keyword.into(), ..Default::default() };
+            super::sync_matches(&mut matched, &rows, &filter, None);
+            assert_eq!(matched.len(), count, "{keyword}");
+        }
+        let meta = super::data::network_metadata(req);
+        assert!(meta.contains("#123") && meta.contains("GET") && meta.contains("/x/web-interface/nav"));
+        assert_eq!(super::data::network_metadata(other), "请求 #124 · 参数 1 项");
     }
 
     #[test]

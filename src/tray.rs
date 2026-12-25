@@ -1231,6 +1231,7 @@ fn task_mailbox_keeps_latest_only_and_clear_has_priority() {
         phase: TaskPhase::Running,
         done,
         total: Some(10),
+        partial_plan: None,
         title: "批量点赞".into(),
         status: format!("已处理 {done} 位"),
     };
@@ -1264,6 +1265,7 @@ fn task_mailbox_is_bounded_and_isolated_from_ordinary_requests() {
             phase: TaskPhase::Running,
             done,
             total: Some(1000),
+            partial_plan: None,
             title: "发送任务弹幕".into(),
             status: format!("已处理 {done} 位主播"),
         });

@@ -181,6 +181,7 @@ fn open_detail_with_owner(
                 .child(
                     scroll_area("record-detail-scroll", &scroll, details)
                         .w_0()
+                        .child(crate::ui_scroll::viewport_corners(None))
                         .min_w_0(),
                 )
                 .child(
@@ -328,7 +329,7 @@ fn winner_panel(
         "winner-scrollbar",
         &rows.state,
         list,
-    ))
+    ).child(crate::ui_scroll::viewport_corners(None)))
 }
 
 #[cfg(test)]

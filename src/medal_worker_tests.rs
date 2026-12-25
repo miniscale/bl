@@ -499,6 +499,8 @@ async fn consecutive_accepted_danmaku_each_publish_once_with_lagging_official_re
         let state = observed.get().unwrap().lock().unwrap();
         let n = state.stats.accepted as u64;
         if n > 0 {
+            let task = state.task_progress().unwrap();
+            assert_eq!((task.done, task.total), (n, Some(3)));
             let row = &state.medals[0];
             assert_eq!((row.tasks.danmaku.as_ref().unwrap().current, row.intimacy, row.today_feed), (n,40+n,4+n));
             assert!(!row.detail_verified);
@@ -509,6 +511,8 @@ async fn consecutive_accepted_danmaku_each_publish_once_with_lagging_official_re
     shared.get_or_init(|| worker.state.clone());
     {
         let mut state = worker.state.lock().unwrap();
+        state.begin_task(&Action::Danmaku("晚上好".into()));
+        publish_danmaku_plan(state.task.as_mut().unwrap(), (0, 1));
         let row = &mut state.medals[0];
         row.intimacy = 40; row.next_intimacy = 100;
         row.today_feed = 4; row.wall_day = worker.day;
@@ -843,10 +847,14 @@ async fn auto_danmaku_checks_official_deficit_and_remembers_attempt_on_restart()
         row.stream_times.last_offline = Some(now() - 901);
         state.auto_danmaku_plan(runner.day, now()).unwrap()
     };
-    runner.run(Action::AutoDanmaku(message), 7, targets).await?;
+    let action = Action::AutoDanmaku(message);
+    runner.state.lock().unwrap().begin_task(&action);
+    runner.run(action, 7, targets).await?;
     assert_eq!(mock.join().unwrap().len(), 6);
     let snapshot = runner.state.lock().unwrap().clone();
     assert_eq!(snapshot.stats.accepted, 1);
+    let task = snapshot.task_progress().unwrap();
+    assert_eq!((task.done, task.total, task.partial_plan), (1, Some(1), None));
     save_cache_to(&snapshot, &runner.cache_dir)?;
     let mut restarted = worker(endpoint);
     restarted.cache_dir = runner.cache_dir.clone();

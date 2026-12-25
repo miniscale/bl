@@ -2462,7 +2462,7 @@ impl Render for MedalPanel {
             "medal-scrollbar",
             &self.scroll.state,
             content,
-        );
+        ).child(crate::ui_scroll::viewport_corners(Some(c.bg)).right_3());
         self.selection_overlay(viewport, hits, selection_rows, columns, c, cx).h_full()
     }
 }

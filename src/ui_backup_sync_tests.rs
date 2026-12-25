@@ -143,6 +143,7 @@ fn hidden_backup_sync_options_package_preview_merge_conflicts_and_close() {
                             ui.restore=LedgerRestore::Done;ui.config.ui_font_size=18;ui.config.theme_mode=mode.into();crate::store::save(&ui.config).unwrap();Theme::change(theme_mode(&ui.config,window.appearance()),Some(window),cx);apply_theme(&ui.config,cx);
                             ui.backup_sync.draft.preferences=false;ui.backup_sync.saved=Some(ui.backup_sync.draft.clone());
                             ui.navigate(Page::Account,window,cx);
+                            ui.select_account_tab(crate::ui::AccountTab::Sync,window,cx);
                             ui.webdav.directory.update(cx,|s,cx|s.set_value(config.directory.clone(),window,cx));ui.webdav.username.update(cx,|s,cx|s.set_value(config.username.clone(),window,cx));ui.webdav.password.update(cx,|s,cx|s.set_value(config.password.clone(),window,cx));ui.save_webdav(cx);
                         });
                         let b=target("http-warning",&app,window,cx);assert!(b.size.height>px(0.));

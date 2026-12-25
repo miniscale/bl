@@ -99,6 +99,17 @@ fn finish_live_request(pending: &mut Vec<Rc<u64>>, request: &Rc<u64>) -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccountTab {
+    Login,
+    Config,
+    Backup,
+    WebDav,
+    Sync,
+    Restore,
+    Json,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Dashboard,
@@ -111,10 +122,11 @@ enum Page {
     Settings,
     LogCenter,
     LogArchive,
+    LogNetwork,
 }
 impl Page {
     fn shows_live_logs(self) -> bool {
-        matches!(self, Self::Dashboard | Self::LogCenter)
+        matches!(self, Self::Dashboard | Self::LogCenter | Self::LogNetwork)
     }
 
     fn title(self) -> &'static str {
@@ -127,7 +139,7 @@ impl Page {
             Self::Medals => "勋章墙",
             Self::Account => "账号与数据",
             Self::Settings => "偏好设置",
-            Self::LogCenter | Self::LogArchive => "日志中心",
+            Self::LogCenter | Self::LogArchive | Self::LogNetwork => "日志中心",
         }
     }
 }
@@ -593,7 +605,7 @@ struct LotteryApp {
     // 表单和高级 JSON 各自记录草稿状态，应用其中一份前必须处理另一份，避免相互覆盖。
     dirty: bool,
     json_dirty: bool,
-    json_expanded: bool,
+    account_tab: AccountTab,
     footer: Footer,
     account: String,
     rooms: Vec<RoomSnapshot>,
@@ -1165,7 +1177,7 @@ impl LotteryApp {
             json_input,
             dirty: false,
             json_dirty: false,
-            json_expanded: false,
+            account_tab: AccountTab::Login,
             footer,
             account: String::new(),
             rooms: Vec::new(),
@@ -2775,8 +2787,8 @@ impl LotteryApp {
             if !position.at_bottom {
                 self.log_following = false;
             }
-            if self.page == Page::LogCenter {
-                self.log_center.update_live_rows(&self.logs, log_tail);
+            if matches!(self.page, Page::LogCenter | Page::LogNetwork) {
+                self.log_center.update_live_rows(self.page, &self.logs, log_tail);
             }
             position.restore(
                 &self.log_scroll,
@@ -2964,6 +2976,7 @@ mod tests {
             phase,
             done,
             total: Some(3),
+            partial_plan: None,
             title: "批量点赞".into(),
             status: format!("已处理 {done} 位主播"),
         }

@@ -14,6 +14,7 @@ use std::{
 
 thread_local! {
     pub(super) static PAGE_BOUNDS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
+    pub(super) static ACCOUNT_TABS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
     pub(super) static WEBDAV_BOUNDS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
     pub(super) static WEBDAV_ACTIONS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
     pub(super) static WEBDAV_SWITCH: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
@@ -862,7 +863,10 @@ fn hidden_restore_wizard_reloads_selected_backup() {
                             );
                             cx.update(|cx| {
                                 let _ = handle.update(cx, |_, window, cx| {
-                                    app.update(cx, |ui, cx| ui.navigate(Page::Account, window, cx));
+                                    app.update(cx, |ui, cx| {
+                                        ui.navigate(Page::Account, window, cx);
+                                        ui.select_account_tab(super::AccountTab::Restore, window, cx);
+                                    });
                                 });
                             });
                             let mut listed = false;
@@ -1169,6 +1173,18 @@ fn hidden_webdav_controls_draw_input_save_test_and_upload() {
                             ui.webdav.username.update(cx, |s, cx| s.set_value(connection.username.clone(), window, cx));
                             ui.webdav.password.update(cx, |s, cx| s.set_value(connection.password.clone(), window, cx));
                         });
+                        use super::AccountTab::*;
+                        for (index, tab) in [Login, Config, Backup, WebDav, Sync, Restore, Json, WebDav].into_iter().enumerate() {
+                            webdav_draw(window, cx);
+                            let tabs = ACCOUNT_TABS.take();
+                            assert_eq!(tabs.len(), 7);
+                            let button = tabs[if index == 7 { 3 } else { index }];
+                            assert!(button.bottom() <= app.read(cx).account_scroll.bounds().top());
+                            webdav_click(button.center(), window, cx);
+                            assert_eq!(app.read(cx).account_tab, tab);
+                            assert_eq!(app.read(cx).account_scroll.offset().y, px(0.));
+                        }
+                        assert_eq!(app.read(cx).webdav.directory.read(cx).value().to_string(), connection.directory);
                         let field = webdav_target(&app, 0, 7, window, cx);
                         webdav_click(field.center(), window, cx);
                         eprintln!("WebDAV password after click: scroll={:?} focused={} presentation_disabled={}", app.read(cx).account_scroll.offset(), app.read(cx).webdav.password.read(cx).presentation().focus_handle().is_focused(window), app.read(cx).webdav.password.read(cx).presentation().is_disabled());

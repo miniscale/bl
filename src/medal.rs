@@ -369,14 +369,27 @@ fn task_kind(action: &Action) -> Option<TaskKind> {
 
 fn task_title(action: &Action) -> String { action.title().to_owned() }
 // 不预读网络；本地接受过写入的展示值不能作为新的官方计划证据。
-fn danmaku_plan(queue: &[Medal], day: u64) -> Option<u64> {
-    queue.iter().try_fold(0u64, |sum, row| {
-        if row.room == 0 || row.local_danmaku_day == Some(day) { return None; }
-        let tasks = row.daily_tasks(day)?;
-        let missing = tasks.danmaku.as_ref().map_or(0, |p| if p.done { 0 } else { p.target.saturating_sub(p.current) });
-        if missing > MAX_DANMAKU_PER_HOST { return None; }
-        sum.checked_add(missing)
-    })
+fn cached_danmaku_budget(row: &Medal, day: u64) -> Option<u64> {
+    if row.room == 0 || row.local_danmaku_day == Some(day) { return None; }
+    let tasks = row.daily_tasks(day)?;
+    let missing = tasks.danmaku.as_ref().map_or(0, |p| if p.done { 0 } else { p.target.saturating_sub(p.current) });
+    (missing <= MAX_DANMAKU_PER_HOST).then_some(missing)
+}
+
+fn danmaku_plan(queue: &[Medal], day: u64) -> (u64, usize) {
+    let (mut known, mut pending) = (0, 0);
+    for row in queue {
+        match cached_danmaku_budget(row, day) {
+            Some(lines) => known += lines,
+            None => pending += 1,
+        }
+    }
+    (known, pending)
+}
+
+fn publish_danmaku_plan(task: &mut TaskProgress, (known, pending): (u64, usize)) {
+    task.total = (pending == 0).then_some(known);
+    task.partial_plan = (pending > 0).then_some((known, pending));
 }
 fn task_finish_phase(outcome_ok: bool, stopped: bool, remaining_cooldown: u64, done: usize, total: usize) -> TaskPhase {
     if stopped { TaskPhase::Stopped }
@@ -453,6 +466,7 @@ impl MedalState {
             phase: TaskPhase::Preparing,
             done: 0,
             total: None,
+            partial_plan: None,
             title: task_title(action),
             status: self.status.chars().take(240).collect(),
         });
@@ -1224,10 +1238,10 @@ impl Worker {
             state.stats.missing_room = missing_room;
             state.stats.write_kind = if action.is_like() { "点赞" } else if matches!(action, Action::Danmaku(_) | Action::AutoDanmaku(_)) { "弹幕" } else { "" };
             // 仅复用发送本来就可使用的详情，不为通知额外预读网络。
-            // 任一主播未知时不拿主播总数冒充条数；计划只描述入队快照。
+            // 保留已知部分，未确认的主播在发送前逐个补齐。
             if matches!(action, Action::Danmaku(_) | Action::AutoDanmaku(_)) {
                 let planned = danmaku_plan(&queue, self.day);
-                if let Some(task) = &mut state.task { task.total = planned; }
+                if let Some(task) = &mut state.task { publish_danmaku_plan(task, planned); }
             }
             queue
         };
@@ -1531,11 +1545,26 @@ impl Worker {
         self.send_checked(medal, message, last_host, None).await
     }
 
+    // 首次写入前替换本主播的入队预算。暂停重查时覆盖旧值，写后复查不能把计划扣成剩余量。
+    fn revise_danmaku_plan(&self, previous: &mut Option<u64>, budget: u64) {
+        if *previous == Some(budget) { return; }
+        let mut state = self.state.lock().unwrap();
+        let Some(task) = state.task.as_mut().filter(|t| t.kind == TaskKind::Danmaku) else { return; };
+        let Some((known, pending)) = task.partial_plan.or_else(|| task.total.map(|n| (n, 0))) else { return; };
+        let next = match previous.replace(budget) {
+            Some(old) => (known - old + budget, pending),
+            None => (known + budget, pending - 1),
+        };
+        publish_danmaku_plan(task, next);
+        state.revision += 1;
+    }
+
     async fn send_checked(&self, medal: &Medal, message: &str, last_host: bool, offline_threshold: Option<u64>) -> Result<bool> {
         // accepted 累积本主播是否至少有一条被接受；remaining 只减不增，详情更新不能补回已尝试预算。
         if !matches!(medal.live, Some(0 | 2)) { return Ok(false); }
         let mut accepted = false;
         let mut remaining = MAX_DANMAKU_PER_HOST;
+        let mut planned = cached_danmaku_budget(medal, self.day);
         let mut expected_room = medal.room;
         let mut force_room_check = false;
         // 仅首次可用入队进度。写后、暂停恢复或排队重试均须重新确认，防止重复发送。
@@ -1549,8 +1578,10 @@ impl Worker {
                 _ => self.read_detail(medal.anchor).await?.danmaku,
             };
             if self.pause_epoch.load(Ordering::SeqCst) != epoch { continue; }
-            let Some(task) = task else { return Ok(accepted); };
-            if task.done || task.current >= task.target || remaining == 0 { return Ok(accepted); }
+            let Some(task) = task.filter(|p| !p.done && p.current < p.target && remaining > 0) else {
+                if !accepted { self.revise_danmaku_plan(&mut planned, 0); }
+                return Ok(accepted);
+            };
             let missing = task.target.saturating_sub(task.current);
             ensure!(missing <= MAX_DANMAKU_PER_HOST, "弹幕任务缺口超过{MAX_DANMAKU_PER_HOST}条，请核对官方任务后再试");
             // 服务端进度可能滞后。新详情只能收紧本轮剩余条数，不能补回已提交的额度。
@@ -1564,6 +1595,7 @@ impl Worker {
                     }
                 }
             }
+            if !accepted { self.revise_danmaku_plan(&mut planned, remaining); }
             if remaining == 0 { return Ok(accepted); }
             // 换主播或重开任务也先等满间隔，再核实房间，避免沿用等待前的开播状态。
             self.api.wait_danmaku_gap().await?;
@@ -1662,13 +1694,13 @@ mod tests {
     fn danmaku_plan_requires_complete_official_queue_evidence() {
         let row = |missing| Medal { room: 8, task_day: 7, detail_verified: true,
             tasks: Tasks { danmaku: Some(Progress { current: 0, target: missing, done: false }), ..Default::default() }, ..Default::default() };
-        assert_eq!(danmaku_plan(&[row(2), row(3)], 7), Some(5));
-        assert_eq!(danmaku_plan(&[], 7), Some(0));
-        assert_eq!(danmaku_plan(&[row(2), Medal::default()], 7), None);
-        assert_eq!(danmaku_plan(&[row(21)], 7), None);
-        assert_eq!(danmaku_plan(&[row(2)], 8), None);
-        assert_eq!(danmaku_plan(&[Medal { room: 0, ..row(2) }], 7), None);
-        assert_eq!(danmaku_plan(&[Medal { local_danmaku_day: Some(7), ..row(2) }], 7), None);
+        assert_eq!(danmaku_plan(&[row(2), row(3)], 7), (5, 0));
+        assert_eq!(danmaku_plan(&[], 7), (0, 0));
+        assert_eq!(danmaku_plan(&[row(2), Medal::default()], 7), (2, 1));
+        assert_eq!(danmaku_plan(&[row(21)], 7), (0, 1));
+        assert_eq!(danmaku_plan(&[row(2)], 8), (0, 1));
+        assert_eq!(danmaku_plan(&[Medal { room: 0, ..row(2) }], 7), (0, 1));
+        assert_eq!(danmaku_plan(&[Medal { local_danmaku_day: Some(7), ..row(2) }], 7), (0, 1));
     }
 
     #[test]

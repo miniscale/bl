@@ -55,6 +55,9 @@ Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Ap
 Name: "{group}\卸载 {#AppName}"; Filename: "{uninstallexe}"
 Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Tasks: desktopicon; AppUserModelID: "BiliLotteryRust.Desktop"
 
+[Run]
+Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: postinstall nowait skipifsilent
+
 [Code]
 // 只清理由本次安装路径注册的启动项及运行时通知快捷方式。
 // LOCALAPPDATA 下的账号、配置、数据库和备份不会被卸载器删除。

@@ -338,7 +338,10 @@ fn task_progress_values(
         }
         _ if danmaku => (
             "indeterminate".into(),
-            format!("已尝试 {} 条 · 计划总数待确认", progress.done),
+            match progress.partial_plan {
+                Some((known, _)) if known > 0 => format!("已尝试 {} 条 · 已知计划 {known} 条", progress.done),
+                _ => format!("已尝试 {} 条 · 计划总数待确认", progress.done),
+            },
         ),
         _ => ("indeterminate".into(), "正在准备".into()),
     };
@@ -747,6 +750,7 @@ mod tests {
             phase: crate::notification::TaskPhase::Running,
             done,
             total,
+            partial_plan: None,
             title: "批量点赞".into(),
             status: "处理中".into(),
         }
@@ -801,6 +805,9 @@ mod tests {
         task.phase = crate::notification::TaskPhase::Completed;
         assert_eq!(task_progress_values(&task)[2].1, "indeterminate");
         assert!(task_progress_values(&task)[3].1.contains("计划总数待确认"));
+        task.partial_plan = Some((4, 1));
+        assert_eq!(task_progress_values(&task)[3].1, "已尝试 2 条 · 已知计划 4 条");
+        assert_eq!(task_progress_values(&task)[2].1, "indeterminate");
         task.total = Some(0);
         task.done = 0;
         assert!(task_progress_values(&task)[3].1.contains("计划 0 条"));
@@ -934,6 +941,7 @@ mod tests {
             phase,
             done,
             total,
+            partial_plan: None,
             title: "后台任务原生冒烟测试".into(),
             status: status.into(),
         };
