@@ -301,7 +301,8 @@ fn clean_task_text(text: &str) -> String {
 }
 
 fn compact_status_text(status: &str) -> String {
-    let compact = status.replace("处理成功", "成功").replace("未入队", "未入");
+    let compact = status.replace(" · 整墙已刷新", "")
+        .replace("处理成功", "成功").replace("未入队", "未入");
     let compact = compact.replace(" / ", " ");
     let chars: Vec<char> = compact.chars().collect();
     if chars.len() <= TASK_STATUS_LIMIT { return compact; }
@@ -640,6 +641,13 @@ mod tests {
         assert_eq!(values[0].1, "点赞");
         assert_eq!(values[1].1, "成功 4 跳过 9 异常 0 · 未入 0");
         assert_eq!(values[3].1, "13/13");
+    }
+
+    #[test]
+    fn toast_omits_wall_refresh_success_but_keeps_failures() {
+        let status = "点赞 2/2 位 · 处理成功 2 / 跳过 0 / 异常 0 · 未入队 0 · 整墙已刷新 · 本轮结束";
+        assert_eq!(compact_task_status(status, "点赞"), "成功 2 跳过 0 异常 0 · 未入 0 · 本轮结束");
+        assert_eq!(compact_task_status("点赞 成功 2 · 整墙刷新失败", "点赞"), "成功 2 · 整墙刷新失败");
     }
 
     #[test]

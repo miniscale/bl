@@ -7,7 +7,7 @@ use crate::{
     ui_layout::{self, ViewMode},
 };
 use gpui_kit::{
-    App, AppContext, Bounds, Entity, ListOffset, MouseButton, MouseDownEvent, MouseMoveEvent,
+    App, AppContext, Bounds, Entity, KeyDownEvent, KeyUpEvent, Keystroke, ListOffset, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, PlatformInput, Point,
     Window, WindowBounds, WindowOptions, point, px, size,
 };
@@ -270,6 +270,17 @@ fn hidden_medal_card_click_checkbox_and_drag_do_not_conflict() {
                     click_at(click_position, window, cx);
                     assert_eq!(DETAIL_TEST_EVENTS.with_borrow(Clone::clone), vec![(7, 1, 0)],
                         "卡片/列表行空白处单击应打开 room=0 的详情，不应改变勾选");
+                    for key in ["enter", "space", "ctrl-enter"] {
+                        DETAIL_TEST_EVENTS.with_borrow_mut(Vec::clear);
+                        let keystroke = Keystroke::parse(key).unwrap();
+                        window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
+                            keystroke: keystroke.clone(), is_held: false, prefer_character_input: false,
+                        }), cx);
+                        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+                        draw(window, cx);
+                        let expected = if key == "ctrl-enter" { vec![] } else { vec![(7, 1, 0)] };
+                        assert_eq!(DETAIL_TEST_EVENTS.with_borrow(Clone::clone), expected, "聚焦卡片/行：{key}");
+                    }
                     assert!(panel.read(cx).state.lock().unwrap().selected.is_empty());
 
                     let checkbox = CHECKBOX_TEST_BOUNDS.with_borrow(|bounds| bounds.get(&1).copied())
@@ -279,7 +290,7 @@ fn hidden_medal_card_click_checkbox_and_drag_do_not_conflict() {
                         panel.scroll.state.scroll_to(ListOffset { item_ix: 1, offset_in_item: px(0.) });
                     });
                     click_at(checkbox.center(), window, cx);
-                    assert_eq!(DETAIL_TEST_EVENTS.with_borrow(Clone::clone), vec![(7, 1, 0)],
+                    assert!(DETAIL_TEST_EVENTS.with_borrow(|events| events.is_empty()),
                         "Checkbox 点击不应冒泡为详情点击");
                     assert!(panel.read(cx).state.lock().unwrap().selected.contains(&1),
                         "Checkbox 点击仍应更改选择状态");

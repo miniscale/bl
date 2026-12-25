@@ -11,12 +11,41 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
+  visibility:
+    name: Temporarily make repository public
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      managed: ${{ steps.public.outputs.managed }}
+    env:
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Make repository public when an admin token is configured
+        id: public
+        shell: pwsh
+        env:
+          VISIBILITY_TOKEN: ${{ secrets.GH_VISIBILITY_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:VISIBILITY_TOKEN)) {
+            "managed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            Write-Warning 'GH_VISIBILITY_TOKEN is not configured; keeping the current repository visibility.'
+            exit 0
+          }
+          "managed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          $env:GH_TOKEN = $env:VISIBILITY_TOKEN
+          gh api --method PATCH "repos/$env:GH_REPO" -f visibility=public
+          if ($LASTEXITCODE -ne 0) { throw "Could not make $env:GH_REPO public." }
+
   build:
     name: Windows x64 Build and Package
+    needs: visibility
     runs-on: windows-latest
     timeout-minutes: 90
     permissions:
@@ -322,3 +351,25 @@ jobs:
           } else {
             throw "Unable to determine whether release $tag exists (HTTP $($releaseQuery.Status)); refusing to create or overwrite a release. Output: $($releaseQuery.Raw)"
           }
+
+  restore-private:
+    name: Restore private repository visibility
+    if: always() && needs.visibility.outputs.managed == 'true'
+    needs:
+      - visibility
+      - build
+      - publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ secrets.GH_VISIBILITY_TOKEN }}
+
+    steps:
+      - name: Make repository private
+        shell: pwsh
+        run: |
+          gh api --method PATCH "repos/$env:GH_REPO" -f visibility=private
+          if ($LASTEXITCODE -ne 0) { throw "Could not restore $env:GH_REPO to private visibility." }

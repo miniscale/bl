@@ -181,6 +181,18 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
             PlatformInput::MouseUp(MouseUpEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
         ] { window.dispatch_event(event, cx); draw(window, cx); }
     }
+    fn click_setting(label: &str, window: &mut Window, cx: &mut App) {
+        let scroll = SCROLL.take().unwrap();
+        SCROLL.set(Some(scroll.clone()));
+        let viewport = scroll.bounds();
+        let bounds = || DETAIL_ACTIONS.with_borrow(|items| items.iter().rev()
+            .find(|(name, _)| name == label).map(|(_, bounds)| *bounds)).expect(label);
+        scroll.set_offset(scroll.offset() + point(px(0.), viewport.center().y - bounds().center().y));
+        draw(window, cx);
+        let button = bounds();
+        assert!(viewport.contains(&button.center()), "{label}: {button:?} outside {viewport:?}");
+        click(button, window, cx);
+    }
     fn assert_visible(bounds: Bounds<Pixels>, window: &Window) {
         assert!(bounds.size.width > px(1.) && bounds.size.height > px(1.), "空点击区域 {bounds:?}");
         assert!(bounds.left() >= px(0.) && bounds.top() >= px(0.)
@@ -229,7 +241,26 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                 handle.update(cx, |_, window, cx| {
                     app.update(cx, |ui, cx| { ui.navigate(Page::Dashboard, window, cx); ui.refresh(window, cx); });
                     draw(window, cx);
+                    // No mouse event or previously closed dialog may be required to activate a row.
+                    focus_room_info(window, cx);
+                    for (key, is_held, opens) in [("ctrl-enter", false, false), ("space", true, false), ("space", false, true), ("escape", false, false)] {
+                        window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
+                            keystroke: Keystroke::parse(key).unwrap(), is_held, prefer_character_input: false,
+                        }), cx);
+                        draw(window, cx);
+                        assert_eq!(window.has_active_dialog(cx), opens, "initial focus: {key} held={is_held}");
+                    }
                     let info = INFO.with_borrow(|items| items.last().filter(|(room, _)| *room == 10001).map(|(_, bounds)| *bounds)).expect("latest room info must be painted");
+                    let start = point(info.left() + px(2.), info.center().y);
+                    let end = point(start.x + px(53.), start.y);
+                    for event in [
+                        PlatformInput::MouseMove(MouseMoveEvent { position: start, ..Default::default() }),
+                        PlatformInput::MouseDown(MouseDownEvent { position: start, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+                        PlatformInput::MouseMove(MouseMoveEvent { position: end, pressed_button: Some(MouseButton::Left), ..Default::default() }),
+                        PlatformInput::MouseUp(MouseUpEvent { position: end, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+                    ] { window.dispatch_event(event, cx); draw(window, cx); }
+                    assert!(!window.has_active_dialog(cx), "dragging across the host must not open detail");
+                    assert!(gpui_kit::base::TextSelection::has_selection(window, cx), "host remains selectable");
                     click(info, window, cx);
                     assert!(window.has_active_dialog(cx), "clicking host/title opens detail");
                     match window.debug_a11y_tree_json() {
@@ -253,7 +284,7 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                     assert!(!lines.iter().any(|line| line.starts_with("原始房间号=") || line.starts_with("规范房间号=")),
                         "details expose exactly one canonical room number, not the configuration alias: {lines:?}");
                     let actions = DETAIL_ACTIONS.with_borrow(Clone::clone);
-                    for required in ["开播提醒", "置顶", "编辑分组、备注和置顶"] {
+                    for required in ["关闭开播提醒", "快速置顶", "编辑分组和备注"] {
                         assert!(actions.iter().any(|(label, _)| label == required),
                             "details must expose the shared setting action {required:?}: {actions:?}");
                     }
@@ -267,6 +298,23 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                     draw(window, cx);
                     assert!(viewport.size.width > px(0.) && viewport.size.height > px(0.));
                     assert!(scroll.offset().y < before, "long detail body must actually scroll: before={before:?}, after={:?}", scroll.offset().y);
+                    SCROLL.set(Some(scroll));
+                    for (action, next, state) in [("快速置顶", "取消置顶", "置顶=已置顶"), ("取消置顶", "快速置顶", "置顶=未置顶")] {
+                        click_setting(action, window, cx);
+                        DETAIL_LINES.with_borrow_mut(Vec::clear);
+                        DETAIL_ACTIONS.with_borrow_mut(Vec::clear);
+                        draw(window, cx);
+                        assert!(DETAIL_ACTIONS.with_borrow(|items| items.iter().any(|(name, _)| name == next)));
+                        for expected in [state, "分组=常看分组", "备注=本地备注信息用于展示"] {
+                            assert!(DETAIL_LINES.with_borrow(|lines| lines.iter().any(|line| line == expected)), "{expected}");
+                        }
+                    }
+                    app.update(cx, |ui, _| ui.save_room_label(10001, "", "", false).unwrap());
+                    DETAIL_LINES.with_borrow_mut(Vec::clear);
+                    draw(window, cx);
+                    for expected in ["分组=—", "备注=—"] {
+                        assert!(DETAIL_LINES.with_borrow(|lines| lines.iter().any(|line| line == expected)), "{expected}");
+                    }
                     let close = CLOSE.get().expect("close button must be painted");
                     assert_visible(close, window);
                     click(close, window, cx);
@@ -334,10 +382,7 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                     let info = INFO.with_borrow(|items| items.last().filter(|(room, _)| *room == 10001).map(|(_, bounds)| *bounds)).unwrap();
                     DETAIL_ACTIONS.with_borrow_mut(Vec::clear);
                     click(info, window, cx);
-                    let edit = DETAIL_ACTIONS.with_borrow(|items| items.iter().rev()
-                        .find(|(label, _)| label == "编辑分组、备注和置顶").map(|(_, bounds)| *bounds))
-                        .expect("detail label-editor entry must be painted");
-                    click(edit, window, cx);
+                    click_setting("编辑分组和备注", window, cx);
                     assert!(window.has_active_dialog(cx), "detail settings entry opens the shared label editor");
                     if let Some(raw) = window.debug_a11y_tree_json() {
                         for required in ["房间分组", "房间备注", "在直播间列表中置顶"] {

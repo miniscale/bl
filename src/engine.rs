@@ -886,6 +886,8 @@ async fn monitor_rooms(config:&RuntimeConfig,api:&Api,uid:u64,stop:&Arc<AtomicBo
             let (row,sent_at,response)=done.context("开奖查询任务异常")?;
             if let Some(sent_at)=sent_at {result_schedule.started(&row,sent_at,cfg.result_check_seconds);}
             match response {
+                // 天选名单可能延迟返回。空值不能证明换场或未中奖，保留上面登记的补查计划。
+                Ok(Value::Null) if row.kind=="anchor"=>continue,
                 Ok(mut value)=>{
                     if row.kind=="anchor"&&matches!(result_identity("anchor",row.room,&value),Ok(Some(id)) if id!=row.id) {
                         result_schedule.replaced.insert(result_key(&row));
@@ -1491,13 +1493,19 @@ async fn handle_entry(api:&Api,cfg:&RuntimeConfig,uid:u64,r:&Room,kind:&str,id:u
     let event=finish_join(&mut row,result,write_started.load(Ordering::Relaxed));
     if row.status=="skipped" {let reason=std::mem::take(&mut row.detail);return skip_row_event(ledger,view,row,previous.as_ref(),reason,event);}
     let key=crate::notification::RecordId::new(&row);
+    let verification_required = row.status == "rejected" && row.detail.contains("错误码 -352");
     let (notice,label)=match row.status.as_str(){
         "joined"=>(crate::notification::Kind::Joined(key),"参与成功"),
+        "rejected" if verification_required => (crate::notification::Kind::Verification(key),"需要完成 B 站验证"),
         "rejected"=>(crate::notification::Kind::Failed(key),"参与被拒绝"),
         _=>(crate::notification::Kind::Failed(key),"参与待确认"),
     };
     let room=row.room;
-    let message=room_notice_message(view,room,&row.info.host,format_args!("{} · {}",row.display_title(),row.detail));
+    let message=if verification_required {
+        room_notice_message(view,room,&row.info.host,format_args!("{} · 平台返回 -352。点击打开直播间手动完成验证；助手不会读取或重放验证令牌，本次请求不会自动重试。",row.display_title()))
+    } else {
+        room_notice_message(view,room,&row.info.host,format_args!("{} · {}",row.display_title(),row.detail))
+    };
     let log_message=room_message(view,room,&row.info.host,format_args!("抽奖 {id} · {label} · {} · {}",row.display_title(),row.detail));
     // 先保存最终回执，再发布该次参与的日志和通知，避免保存失败时提前报告成功。
     ledger.put(row).with_context(||ReceiptSaveFailed(format!("{log_message}，已保留防重记录")))?;
@@ -2678,6 +2686,31 @@ mod live_time_tests;
         apply_result(&mut ledger,9,2,"red",&raw,&view,&cfg).unwrap();
         assert_eq!(ledger.rows,[row]);
         assert!(view.lock().unwrap().notifications.is_empty());
+    }
+    #[tokio::test]
+    async fn null_result_is_treated_as_not_published_not_malformed() {
+        let mut schedule=ResultSchedule::default();
+        let cfg=Config{result_backoff:true,log_responses:true,log_network_result:true,..Default::default()};
+        schedule.update(&cfg);
+        let first=AtomicBool::new(true);
+        let server=local_server(move |_,_|if first.swap(false,Ordering::Relaxed) {Value::Null}
+            else {json!({"id":3,"award_num":1,"award_users":[{"uid":1}]})});
+        let view=Shared::default();
+        view.lock().unwrap().configure_logs(Arc::new(cfg.clone()));
+        let api=Api::new(String::new(),Arc::new(AtomicBool::new(false))).unwrap()
+            .with_test_endpoint(server.endpoint.clone()).with_logs(view.clone());
+        let config=runtime_config(cfg.clone());
+        let (row,sent,reply)=query_result(result_api(&api,&config),Record{end:now(),..sample_row()}).await;
+        assert_eq!(reply.unwrap(),Value::Null);
+        assert!(view.lock().unwrap().logs.iter().any(|line|line.contains("暂未获取到开奖名单")));
+        let at=sent.unwrap();
+        schedule.started(&row,at,cfg.result_check_seconds);
+        assert!(!schedule.ready(&cfg,&row,at+2));
+        assert!(schedule.ready(&cfg,&row,at+3));
+        let (mut row,_,reply)=query_result(result_api(&api,&config),row).await;
+        let mut value=reply.unwrap();
+        bind_result(&row,&mut value).unwrap();
+        assert_eq!(lottery_result::apply(&mut row,&value),Some(Change::Won));
     }
     #[test]
     fn list_and_pushed_results_share_persistence_and_one_notification() {

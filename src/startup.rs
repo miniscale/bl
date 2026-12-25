@@ -140,17 +140,27 @@ struct TaskSnapshot {
     enabled: bool,
     current_sid: String,
 }
+fn run_task_script(script: &str) -> std::io::Result<std::process::Output> {
+    use base64::Engine as _;
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+        .output()
+}
+
 impl WindowsLoginTask {
     fn invoke(&self, mode: &str, exe: Option<&Path>) -> Result<String> {
         use base64::Engine as _;
         let encoded = exe.map(|path| base64::engine::general_purpose::STANDARD.encode(path.to_string_lossy().as_bytes())).unwrap_or_default();
         anyhow::ensure!(["inspect","create","enable","disable","delete"].contains(&mode),"未知登录任务操作");
         let script=format!("$startupMode='{mode}';$startupExe='{encoded}';{TASK_SCRIPT}");
-        let bytes:Vec<u8>=script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let command=base64::engine::general_purpose::STANDARD.encode(bytes);
-        let output = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &command])
-            .output().with_context(|| format!("启动 Windows 任务计划程序 COM 操作失败：{mode}"))?;
+        let output = run_task_script(&script)
+            .with_context(|| format!("启动 Windows 任务计划程序 COM 操作失败：{mode}"))?;
         if !output.status.success() {
             anyhow::bail!("Windows 登录任务 {mode} 失败（HRESULT/退出码 {:?}）：{}", output.status.code(), String::from_utf8_lossy(&output.stderr).trim());
         }
@@ -271,7 +281,6 @@ mod tests {
     fn failure(code:u32,message:&str)->RegistryError{RegistryError{code:code as i32,source:anyhow::anyhow!(message.to_owned())}}
     #[test]
     fn embedded_ownership_script_handles_legacy_and_marked_tasks() {
-        use base64::Engine as _;
         // Execute the production functions with in-memory task definitions only.
         // Stop before the first Schedule.Service COM activation: no real task is read or changed.
         let functions = TASK_SCRIPT.split("$svc=New-Object -ComObject Schedule.Service").next().unwrap();
@@ -298,11 +307,7 @@ $action.Arguments='';$trigger.UserId='S-1-0-0'
 if (Owned $task $path) {{ throw 'foreign user accepted' }}
 [Console]::Out.Write('PASS')
 "#);
-        let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-        let output = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
-            .output().expect("launch Windows PowerShell for embedded script regression");
+        let output = run_task_script(&script).expect("launch Windows PowerShell for embedded script regression");
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(String::from_utf8_lossy(&output.stdout), "PASS");
     }

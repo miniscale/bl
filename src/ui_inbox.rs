@@ -1,6 +1,6 @@
 //! 只在本次运行中保留近期通知。沿用原始通知时间，避免系统渠道回退时重复记入。
 use super::*;
-use crate::notification::Notice;
+use crate::notification::{Kind, Notice};
 use std::collections::VecDeque;
 
 /// 通知目标对应的操作文案。底部反馈和近期通知共用这一份，避免同一目标出现两套名称。
@@ -16,6 +16,32 @@ pub(super) fn notice_action_label(target: crate::notification::Target) -> &'stat
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Category {
+    #[default]
+    All,
+    Win,
+    Attention,
+    Lottery,
+    Live,
+}
+
+impl Category {
+    fn matches(self, kind: Kind) -> bool {
+        self == Self::All
+            || self
+                == match kind {
+                    Kind::Win(_) => Self::Win,
+                    Kind::LoginExpired
+                    | Kind::Stopped(_)
+                    | Kind::Failed(_)
+                    | Kind::Verification(_) => Self::Attention,
+                    Kind::Discovery(_) | Kind::RedDiscovery(_) | Kind::Joined(_) => Self::Lottery,
+                    Kind::Live { .. } => Self::Live,
+                }
+    }
+}
+
 // 队列只保存在内存中，最近项在前；until 使用单调时钟，与电脑本地日期调整无关。
 // 每个元组中的文字时间是首次收集时的本地展示时间，Notice 自身时间用于判断是否同一事件。
 #[derive(Default)]
@@ -23,8 +49,36 @@ pub(in crate::ui) struct Inbox {
     entries: VecDeque<(String, Notice)>,
     until: Option<Instant>,
     unread: bool,
+    category: Category,
+    pending_clear: Vec<(Kind, Instant)>,
 }
 impl Inbox {
+    fn remaining_minutes(&self, now: Instant) -> Option<u128> {
+        self.until?
+            .checked_duration_since(now)
+            .filter(|d| !d.is_zero())
+            .map(|d| d.as_nanos().div_ceil(60_000_000_000))
+    }
+
+    // 确认期间到达的新通知不属于这次清空范围。
+    fn request_clear(&mut self) {
+        self.pending_clear = self
+            .entries
+            .iter()
+            .filter(|(_, n)| self.category.matches(n.kind))
+            .map(|(_, n)| (n.kind, n.created_at()))
+            .collect();
+    }
+
+    fn confirm_clear(&mut self) {
+        let keys = std::mem::take(&mut self.pending_clear);
+        self.entries
+            .retain(|(_, n)| !keys.contains(&(n.kind, n.created_at())));
+        if self.entries.is_empty() {
+            self.unread = false;
+        }
+    }
+
     pub(in crate::ui) fn muted(&self) -> bool {
         // 这里只读标记；到期清理由 expire 或 collect 驱动，调用方不能把它当作实时钟比较。
         self.until.is_some()
@@ -74,6 +128,8 @@ impl LotteryApp {
     // 目标操作先关闭弹窗再导航，免打扰和清空只改变本次运行状态，不写入配置。
     fn show_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.inbox.unread = false;
+        self.inbox.category = Category::All;
+        self.inbox.pending_clear.clear();
         cx.notify();
         let owner = cx.weak_entity();
         let scroll = ScrollHandle::new();
@@ -83,12 +139,63 @@ impl LotteryApp {
             };
             let inbox = &app.read(cx).inbox;
             let p = Palette::new(cx);
-            let muted = inbox.muted();
-            let mut body = col().gap_2();
-            if inbox.entries.is_empty() {
-                body = body.child(text("本次运行暂时没有通知").text_color(p.muted));
+            let mut filters = row().gap_1().flex_wrap();
+            for (i, (category, label)) in [
+                (Category::All, "全部"),
+                (Category::Win, "中奖"),
+                (Category::Attention, "需关注"),
+                (Category::Lottery, "活动"),
+                (Category::Live, "开播"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let count = inbox
+                    .entries
+                    .iter()
+                    .filter(|(_, n)| category.matches(n.kind))
+                    .count();
+                let select = owner.clone();
+                let handle = scroll.clone();
+                filters = filters.child(
+                    Button::new(("notice-filter", i))
+                        .small()
+                        .ghost()
+                        .label(format!("{label} {count}"))
+                        .toggled(category == inbox.category)
+                        .when(category == inbox.category, |b| {
+                            b.bg(p.tint).text_color(p.accent)
+                        })
+                        .on_click(move |_, w, cx| {
+                            let _ = select.update(cx, |ui, cx| {
+                                ui.inbox.category = category;
+                                ui.inbox.pending_clear.clear();
+                                handle.set_offset(point(px(0.), px(0.)));
+                                cx.notify();
+                            });
+                            w.refresh();
+                        }),
+                );
             }
-            for (i, (at, n)) in inbox.entries.iter().enumerate() {
+            let mut body = col().gap_2();
+            let mut visible = inbox
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, n))| inbox.category.matches(n.kind))
+                .peekable();
+            let empty = visible.peek().is_none();
+            if empty {
+                body = body.child(
+                    text(if inbox.entries.is_empty() {
+                        "本次运行暂时没有通知"
+                    } else {
+                        "此分类暂无通知，可切换到「全部」查看其他消息"
+                    })
+                    .text_color(p.muted),
+                );
+            }
+            for (i, (at, n)) in visible {
                 let target = n.kind.target();
                 let owner = owner.clone();
                 let label = notice_action_label(target);
@@ -126,20 +233,51 @@ impl LotteryApp {
                     );
             }
             let clear = owner.clone();
-            let toggle = owner.clone();
-            let hint = if muted {
-                "免打扰中，所有事件通知只在这里显示。"
-            } else {
-                "仅保留本次运行的最近 50 条事件通知。"
-            };
+            let cancel = owner.clone();
+            let confirming = !inbox.pending_clear.is_empty();
+            let remaining = inbox.remaining_minutes(Instant::now());
+            let mut mute = row().gap_1().flex_wrap().items_center().child(
+                text(remaining.map_or_else(
+                    || "免打扰".to_string(),
+                    |m| format!("免打扰剩余约 {m} 分钟，通知仍保留"),
+                ))
+                .text_sm()
+                .text_color(p.muted),
+            );
+            for (minutes, label) in [
+                (0usize, "恢复提醒"),
+                (15, "15 分钟"),
+                (60, "1 小时"),
+                (240, "4 小时"),
+            ] {
+                if (minutes == 0) != remaining.is_some() {
+                    continue;
+                }
+                let toggle = owner.clone();
+                mute = mute.child(
+                    Button::new(("mute-inbox", minutes))
+                        .small()
+                        .label(label)
+                        .on_click(move |_, w, cx| {
+                            let _ = toggle.update(cx, |ui, cx| {
+                                ui.inbox.until = (minutes > 0).then(|| {
+                                    Instant::now() + Duration::from_secs(minutes as u64 * 60)
+                                });
+                                cx.notify();
+                            });
+                            w.refresh();
+                        }),
+                );
+            }
             dialog
-                .title("近期通知")
+                .title("近期通知 · 本次运行最近 50 条")
                 .width((w.viewport_size().width * 0.9).min(px(580.)))
-                .child(text(hint).text_sm().text_color(p.muted))
+                .child(mute)
+                .child(filters)
                 .child(dialog_scroll_area(
                     "notice-scroll",
                     &scroll,
-                    w.viewport_size().height * 0.5,
+                    w.viewport_size().height * 0.42,
                     body,
                 ))
                 .footer(
@@ -149,36 +287,40 @@ impl LotteryApp {
                         .child(
                             Button::new("clear-inbox")
                                 .ghost()
-                                .label("清空列表")
-                                .disabled(inbox.entries.is_empty())
+                                .label(if confirming {
+                                    format!("确认清空 {} 条", inbox.pending_clear.len())
+                                } else if inbox.category == Category::All {
+                                    "清空全部".into()
+                                } else {
+                                    "清空此分类".into()
+                                })
+                                .disabled(empty && !confirming)
                                 .on_click(move |_, w, cx| {
                                     let _ = clear.update(cx, |ui, cx| {
-                                        ui.inbox.entries.clear();
-                                        ui.inbox.unread = false;
+                                        if confirming {
+                                            ui.inbox.confirm_clear();
+                                        } else {
+                                            ui.inbox.request_clear();
+                                        }
                                         cx.notify();
                                     });
                                     w.refresh();
                                 }),
                         )
-                        .child(
-                            Button::new("mute-inbox")
-                                .ml_auto()
-                                .label(if muted {
-                                    "恢复提醒"
-                                } else {
-                                    "免打扰 1 小时"
-                                })
-                                .on_click(move |_, w, cx| {
-                                    let _ = toggle.update(cx, |ui, cx| {
-                                        ui.inbox.until = (!muted)
-                                            .then(|| Instant::now() + Duration::from_secs(3600));
+                        .when(confirming, |footer| {
+                            footer.child(Button::new("cancel-clear-inbox").label("取消").on_click(
+                                move |_, w, cx| {
+                                    let _ = cancel.update(cx, |ui, cx| {
+                                        ui.inbox.pending_clear.clear();
                                         cx.notify();
                                     });
                                     w.refresh();
-                                }),
-                        )
+                                },
+                            ))
+                        })
                         .child(
                             Button::new("close-inbox")
+                                .ml_auto()
                                 .primary()
                                 .label("关闭")
                                 .on_click(|_, w, cx| w.close_dialog(cx)),
@@ -189,11 +331,102 @@ impl LotteryApp {
 }
 #[cfg(test)]
 mod tests {
-    use super::{notice_action_label, Config, Duration, Inbox, Instant, View};
+    use super::{notice_action_label, Category, Config, Duration, Inbox, Instant, View};
     use crate::notification::{enqueue, Kind, RecordId, Target};
     fn discovery(id: u64) -> Kind {
-        Kind::Discovery(RecordId { uid: 1, room: 2, red: false, id })
+        Kind::Discovery(RecordId {
+            uid: 1,
+            room: 2,
+            red: false,
+            id,
+        })
     }
+    #[test]
+    fn categories_partition_notices() {
+        use Category::*;
+        let key = RecordId {
+            uid: 1,
+            room: 2,
+            red: true,
+            id: 3,
+        };
+        for (kind, expected) in [
+            (Kind::Win(key), Win),
+            (Kind::LoginExpired, Attention),
+            (Kind::Stopped(1), Attention),
+            (Kind::Failed(key), Attention),
+            (Kind::Verification(key), Attention),
+            (discovery(1), Lottery),
+            (Kind::RedDiscovery(key), Lottery),
+            (Kind::Joined(key), Lottery),
+            (
+                Kind::Live {
+                    source: 1,
+                    room: 2,
+                    anchor: 3,
+                },
+                Live,
+            ),
+        ] {
+            assert!(All.matches(kind));
+            for category in [Win, Attention, Lottery, Live] {
+                assert_eq!(category.matches(kind), category == expected);
+            }
+        }
+    }
+
+    #[test]
+    fn clear_keeps_other_categories_and_incoming_notices() {
+        let now = Instant::now();
+        let mut inbox = Inbox::default();
+        let mut state = View::default();
+        enqueue(
+            &mut state,
+            &Config::default(),
+            Kind::LoginExpired,
+            "提醒",
+            "正文",
+        );
+        let mut n = state.notifications.pop_front().unwrap();
+        inbox.collect(&n, now);
+        n.kind = discovery(1);
+        inbox.collect(&n, now);
+        inbox.category = Category::Lottery;
+        inbox.request_clear();
+        assert_eq!(inbox.entries.len(), 2);
+        n.kind = discovery(2);
+        inbox.collect(&n, now);
+        inbox.confirm_clear();
+        assert_eq!(inbox.entries.len(), 2);
+        assert_eq!(inbox.entries[0].1.kind, discovery(2));
+        assert_eq!(inbox.entries[1].1.kind, Kind::LoginExpired);
+        assert!(inbox.unread);
+        inbox.category = Category::All;
+        inbox.request_clear();
+        inbox.confirm_clear();
+        assert!(inbox.entries.is_empty() && !inbox.unread);
+    }
+
+    #[test]
+    fn remaining_mute_minutes_round_up_until_expiry() {
+        let now = Instant::now();
+        for minutes in [15, 60, 240] {
+            let end = now + Duration::from_secs(minutes * 60);
+            let mut inbox = Inbox {
+                until: Some(end),
+                ..Default::default()
+            };
+            assert_eq!(inbox.remaining_minutes(now), Some(minutes.into()));
+            assert_eq!(
+                inbox.remaining_minutes(end - Duration::from_millis(1)),
+                Some(1)
+            );
+            assert_eq!(inbox.remaining_minutes(end), None);
+            assert!(inbox.expire(end));
+            assert!(!inbox.muted());
+        }
+    }
+
     #[test]
     fn silent_notices_remain_available_without_duplicate_fallback() {
         let now = Instant::now();
@@ -223,7 +456,12 @@ mod tests {
     }
     #[test]
     fn all_notice_actions_use_explicit_labels() {
-        let key = RecordId { uid: 1, room: 2, red: true, id: 3 };
+        let key = RecordId {
+            uid: 1,
+            room: 2,
+            red: true,
+            id: 3,
+        };
         assert_eq!(notice_action_label(Target::Room(2)), "打开直播间");
         assert_eq!(notice_action_label(Target::Record(key)), "查看记录");
         assert_eq!(notice_action_label(Target::Log(4)), "定位对应日志");

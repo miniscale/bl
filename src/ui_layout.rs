@@ -4,7 +4,7 @@ use gpui_kit::{
     assets::IconName,
     component::{
         button::{Button, ButtonVariants},
-        ActiveTheme, Sizable, ThemeMode,
+        ActiveTheme, Icon, Sizable, ThemeMode,
     },
     div,
     prelude::*,
@@ -40,12 +40,12 @@ impl Palette {
     pub fn for_mode(dark: bool, accent: Hsla, tint: Hsla) -> Self {
         let tone = |light, night| rgb(if dark { night } else { light }).into();
         Self {
-            bg: tone(0xf4f6fb, 0x10131b),
-            panel: tone(0xffffff, 0x191e2b),
-            soft: tone(0xf3f5fa, 0x242c3d),
-            ink: tone(0x18223a, 0xf1f4fc),
-            muted: tone(0x515f78, 0xbac5db),
-            line: tone(0xdce2ee, 0x38435a),
+            bg: tone(0xeff3f8, 0x10141c),
+            panel: tone(0xffffff, 0x1a202c),
+            soft: tone(0xf5f7fa, 0x252e3d),
+            ink: tone(0x172235, 0xf2f5fb),
+            muted: tone(0x526078, 0xb8c5d9),
+            line: tone(0xd9e1ec, 0x394659),
             accent,
             tint,
             green: tone(0x106a50, 0x69dfb5),
@@ -54,6 +54,27 @@ impl Palette {
             purple: tone(0x7041be, 0xc8aaff),
             danger: tone(0xb42349, 0xff9da9),
         }
+    }
+
+    /// 仅定义面板外框；列表、表单与勋章墙分别管理内容边距和滚动区域。
+    pub fn panel_frame(self, content: Div) -> Div {
+        content.bg(self.panel).border_1().border_color(self.line).rounded_xl()
+    }
+
+    pub fn segment_bar(self) -> Div {
+        div().flex().items_center().gap_1().p_1().rounded_lg()
+            .bg(self.panel).border_1().border_color(self.line)
+    }
+
+    pub fn segment(self, button: Button, selected: bool) -> Button {
+        button.ghost().small().rounded_md().toggled(selected)
+            .when(selected, |b| b.bg(self.tint).text_color(self.accent))
+            .when(!selected, |b| b.text_color(self.muted))
+    }
+
+    pub fn empty_icon(self, name: IconName) -> Div {
+        div().flex_shrink_0().p_3().rounded_full().bg(self.tint).text_color(self.accent)
+            .child(Icon::new(name).size_6())
     }
 
     /// 中性标签和强调标签沿用主题背景，其他状态色降低不透明度后用作标签衬底。
@@ -110,11 +131,21 @@ pub enum TrendChartMode {
     Bar,
 }
 
-// 勋章筛选属于界面偏好，不改勋章任务的实际选择；highlights 记录边框高亮条件，可同时启用多项。
+/// 手动查询和点赞的范围，不修改勋章墙的勾选名单。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskScope {
+    Filtered,
+    #[default]
+    AllSelected,
+}
+
+// 勋章筛选属于界面偏好；highlights 记录边框高亮条件，可同时启用多项。
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct MedalFilters {
     pub filter: crate::medal::Filter,
+    pub task_scope: TaskScope,
     pub search: String,
     pub highlights: Vec<crate::medal::Filter>,
     pub show_task_details: bool,
@@ -125,6 +156,7 @@ impl Default for MedalFilters {
     fn default() -> Self {
         Self {
             filter: Default::default(),
+            task_scope: Default::default(),
             search: String::new(),
             highlights: Vec::new(),
             show_task_details: true,
@@ -260,16 +292,8 @@ pub fn view_switch(
     // 控件本身不改偏好；共享回调由父页面持有保存与回滚策略，同组按钮以模式区分元素身份。
     let on_change = Rc::new(on_change);
     let p = Palette::new(cx);
-    div()
-        .flex()
-        .items_center()
+    p.segment_bar()
         .flex_shrink_0()
-        .gap_1()
-        .p_1()
-        .rounded_lg()
-        .bg(p.panel)
-        .border_1()
-        .border_color(p.line)
         .children(
             [
                 (ViewMode::List, IconName::List, "列表视图"),
@@ -278,21 +302,13 @@ pub fn view_switch(
             .into_iter()
             .map(|(mode, icon, label)| {
                 let on_change = on_change.clone();
-                Button::new((id, mode as usize))
-                    .ghost()
-                    .small()
+                p.segment(Button::new((id, mode as usize)), mode == current)
                     .icon(icon)
                     .accessibility_label(label)
                     .tooltip(match mode {
                         ViewMode::List => "列表视图 · 每行显示一项。只记住当前页的布局。",
                         ViewMode::Cards => "卡片视图 · 根据窗口宽度排列。只记住当前页的布局。",
                     })
-                    .toggled(mode == current)
-                    .rounded_md()
-                    .when(mode == current, |button| {
-                        button.bg(p.tint).text_color(p.accent)
-                    })
-                    .when(mode != current, |button| button.text_color(p.muted))
                     .on_click(move |_, window, cx| on_change(&mode, window, cx))
             }),
         )
@@ -344,6 +360,7 @@ mod tests {
             trends_chart_mode: TrendChartMode::Line,
             medal_filters: MedalFilters {
                 filter: Filter::Selected,
+                task_scope: TaskScope::Filtered,
                 search: "勋章名".into(),
                 highlights: vec![Filter::Live, Filter::NoFeed, Filter::Lit],
                 show_task_details: false,
@@ -359,6 +376,7 @@ mod tests {
             room_group: None,
             medal_filters: MedalFilters {
                 highlights: preferences.medal_filters.highlights.clone(),
+                task_scope: preferences.medal_filters.task_scope,
                 show_task_details: preferences.medal_filters.show_task_details,
                 hide_completed_task_progress: preferences.medal_filters.hide_completed_task_progress,
                 ..Default::default()
@@ -439,6 +457,7 @@ mod tests {
             r#"{"medal_filters":{"filter":"selected","search":"保留","highlights":["live"]}}"#,
         ).unwrap();
         assert!(preferences.medal_filters.show_task_details);
+        assert_eq!(preferences.medal_filters.task_scope, TaskScope::AllSelected);
         assert_eq!(preferences.medal_filters.filter, crate::medal::Filter::Selected);
         assert_eq!(preferences.medal_filters.search, "保留");
         assert_eq!(preferences.medal_filters.highlights, [crate::medal::Filter::Live]);

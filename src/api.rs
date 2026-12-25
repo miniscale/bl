@@ -562,7 +562,7 @@ impl Api {
         let redact_request = self.logs.as_ref().is_none_or(|view| {
             view.lock().unwrap().request_template_redaction()
         });
-        let template = safe_request_template_with_redaction(base, path, encoding, &p, referer, redact_request);
+        let template = safe_request_template_with_redaction(base, path, encoding, &p, referer, &self.cookie, redact_request);
         let req = match encoding {
             Encoding::Query => self.client.get(&url).query(&p),
             Encoding::Form => self.client.post(&url).form(&p),
@@ -655,13 +655,16 @@ impl Api {
             self.request_login_check();
         }
         if matches!(code, Some(-412 | -509 | -352 | -799 | 429)) { self.start_shared_cooldown(); }
+        let anchor_result = kind == RequestKind::Result && path == "/xlive/lottery-interface/v1/Anchor/Check";
         if let Some(view) = &self.logs {
             // 脱敏和序列化在共享锁外完成，保留整个响应信封，不改变业务代码读取的 data。
             let redaction = view.lock().unwrap().response_redaction(kind);
             // SPI 原始正文包含设备标识，即使用户关闭一般响应脱敏也不能把其写入日志。
             let response = redaction.map(|redact| crate::logging::ResponseBody::with_redaction(&body, redact || path == BUVID3));
             view.lock().unwrap().log_response_with_template(request, response, Some(template.clone().into()), |brief| {
-                let shape = response_shape(&body["data"], brief);
+                let shape = if anchor_result && code == Some(0) && body.get("data") == Some(&Value::Null) {
+                    "暂未获取到开奖名单，等待核对".to_owned()
+                } else { response_shape(&body["data"], brief) };
                 let status = code.map_or_else(|| "业务码缺失或无效".into(), |c| format!("业务码 {c}"));
                 format!("{action} · {status} · {} 字节 · {shape}", bytes.len())
             });
@@ -685,6 +688,7 @@ impl Api {
             if post && matches!(path, MEDAL_LIKE | "/msg/send") { return Err(MedalRejected(detail).into()); }
             anyhow::bail!(detail);
         }
+        ensure!(!anchor_result || body.get("data").is_some(), "天选开奖响应缺少 data 字段");
         Ok(body["data"].take())
     }
     pub(crate) fn expired(&self) -> bool { self.expired.load(Ordering::Acquire) }
@@ -979,39 +983,44 @@ fn push_curl_arg(out: &mut String, value: &str) {
     out.push('"');
 }
 
-/// Build a non-replayable template using only static endpoint/parameter allowlists.
-/// The default wrapper hides all parameter values; the opt-out only exposes values
-/// that pass the public-field and sensitive-marker checks below.
+/// Build a request template using a static endpoint allowlist. The default wrapper
+/// always redacts request fields; the explicit opt-out preserves captured values.
 fn safe_request_template(base: &str, path: &str, encoding: Encoding<'_>, params: &[(String, String)], referer: &str) -> String {
-    safe_request_template_with_redaction(base, path, encoding, params, referer, true)
+    safe_request_template_with_redaction(base, path, encoding, params, referer, REDACTED_VALUE, true)
 }
 
-fn safe_request_template_with_redaction(base: &str, path: &str, encoding: Encoding<'_>, params: &[(String, String)], referer: &str, redact_values: bool) -> String {
+fn safe_request_template_with_redaction(base: &str, path: &str, encoding: Encoding<'_>, params: &[(String, String)], referer: &str, cookie: &str, redact_values: bool) -> String {
     let Some(base) = diagnostic_base(base) else { return REQUEST_TEMPLATE_OMITTED.into() };
     let method = if encoding == Encoding::Query { "GET" } else { "POST" };
     let Some(endpoint) = diagnostic_endpoint(path) else { return REQUEST_TEMPLATE_OMITTED.into() };
     let query = match encoding {
-        Encoding::SignedForm(query) => template_query(query, path),
-        Encoding::Multipart if path == "/msg/send" => "?web_location=[已隐藏]".into(),
+        Encoding::SignedForm(query) => if redact_values { template_query(query, path) } else { format!("?{query}") },
+        Encoding::Multipart if path == "/msg/send" => if redact_values { "?web_location=[已隐藏]".into() } else { "?web_location=0.0".into() },
         _ => String::new(),
     };
     if matches!(encoding, Encoding::SignedForm(_)) && query.is_empty() { return REQUEST_TEMPLATE_OMITTED.into(); }
     let referer = if referer == "https://t.bilibili.com/" { "https://t.bilibili.com/" } else { "https://live.bilibili.com/" };
     let mut headers = api_headers(base, method == "POST", referer);
     headers.push(("User-Agent", USER_AGENT));
-    headers.push(("Cookie", REDACTED_VALUE));
     let mut out = format!("{method} {base}{endpoint}{query}\n请求头（应用设置/客户端默认）:");
     for (name, value) in &mut headers {
-        if *name == "Accept-Language" { *value = REDACTED_VALUE; }
+        if redact_values && *name == "Accept-Language" { *value = REDACTED_VALUE; }
         out.push_str(&format!("\n{name}: {value}"));
     }
+    out.push_str("\nCookie: ");
+    out.push_str(if redact_values { REDACTED_VALUE } else { cookie });
     if base == TRACE { out.push_str("\nAccept: */*（客户端默认）"); }
     match encoding {
         Encoding::Form | Encoding::SignedForm(_) => out.push_str("\nContent-Type: application/x-www-form-urlencoded"),
         Encoding::Multipart => out.push_str("\nContent-Type: multipart/form-data; boundary=[自动生成，已隐藏]"),
         Encoding::Query => {}
     }
-    out.push_str("\n\ncURL（字段值与凭据已隐藏，不能直接重放）:\ncurl.exe --request ");
+    let curl_title = if redact_values {
+        "\n\ncURL（字段值与凭据已隐藏，不能直接重放）:\ncurl.exe --request "
+    } else {
+        "\n\ncURL（完整字段和值已显示，可能包含凭据）:\ncurl.exe --request "
+    };
+    out.push_str(curl_title);
     out.push_str(method);
     push_curl_arg(&mut out, &format!("{base}{endpoint}{query}"));
     if method == "GET" { out.push_str(" --get"); }
@@ -1019,13 +1028,11 @@ fn safe_request_template_with_redaction(base: &str, path: &str, encoding: Encodi
         out.push_str(" --header");
         push_curl_arg(&mut out, &format!("{name}: {value}"));
     }
+    out.push_str(" --header");
+    push_curl_arg(&mut out, &format!("Cookie: {}", if redact_values { REDACTED_VALUE } else { cookie }));
     for (key, value) in params {
-        let safe_key = if diagnostic_parameter(path, key) { key.as_str() } else { REDACTED_FIELD };
-        let visible = !redact_values && diagnostic_parameter(path, key)
-            && !crate::redaction::is_sensitive_field(key)
-            && !crate::redaction::contains_sensitive_marker(value)
-            && value.len() <= 512;
-        let rendered = if visible { value.as_str() } else { REDACTED_VALUE };
+        let safe_key = if !redact_values || diagnostic_parameter(path, key) { key.as_str() } else { REDACTED_FIELD };
+        let rendered = if redact_values { REDACTED_VALUE } else { value.as_str() };
         match encoding {
             Encoding::Multipart => { out.push_str(" --form"); push_curl_arg(&mut out, &format!("{safe_key}={rendered}")); }
             _ => { out.push_str(" --data-urlencode"); push_curl_arg(&mut out, &format!("{safe_key}={rendered}")); }
@@ -1035,7 +1042,7 @@ fn safe_request_template_with_redaction(base: &str, path: &str, encoding: Encodi
     if redact_values {
         out.push_str("\n参数值、Cookie、CSRF 与签名均未采集；复制内容适合排查/分享，不包含可重放凭据。传输层自动生成的头（如 Host、Content-Length、multipart boundary）未保存。\n");
     } else {
-        out.push_str("\n已显示非敏感参数值；Cookie、CSRF、签名、敏感字段和敏感 URL 仍强制隐藏，不包含可重放凭据。传输层自动生成的头（如 Host、Content-Length、multipart boundary）未保存。\n");
+        out.push_str("\n已显示完整请求字段和值，包含 Cookie、CSRF、签名及敏感参数；复制内容可能包含可重放凭据，请勿分享。传输层自动生成的头（如 Host、Content-Length、multipart boundary）未保存。\n");
     }
     if out.len() > REQUEST_TEMPLATE_MAX_BYTES { REQUEST_TEMPLATE_OMITTED.into() } else { out }
 }
@@ -1219,18 +1226,31 @@ mod request_template_tests {
     }
 
     #[test]
-    fn request_detail_can_show_public_values_but_never_credentials() {
+    fn request_detail_can_show_all_values_when_redaction_is_disabled() {
         let template = safe_request_template_with_redaction(MAIN, "/x/relation/modify", Encoding::Form, &[
             ("fid".into(), "12345".into()),
             ("csrf".into(), "secret-csrf".into()),
             ("dynamic_field".into(), "private-value".into()),
-        ], "https://live.bilibili.com/", false);
+        ], "https://live.bilibili.com/", concat!("cookie-", "sentinel"), false);
         assert!(template.contains("fid=12345"));
-        assert!(template.contains("csrf=[已隐藏]"));
-        assert!(template.contains("[字段名已隐藏]=[已隐藏]"));
-        assert!(!template.contains("secret-csrf"));
-        assert!(!template.contains("private-value"));
-        assert!(template.contains("非敏感参数值"));
+        assert!(template.contains("csrf=secret-csrf"));
+        assert!(template.contains("dynamic_field=private-value"));
+        assert!(template.contains(concat!("Cookie: cookie-", "sentinel")));
+        assert!(template.contains("完整请求字段和值"));
+        assert!(template.contains("cURL（完整字段和值已显示"));
+        let redacted = safe_request_template_with_redaction(MAIN, "/x/relation/modify", Encoding::Form, &[
+            ("fid".into(), "12345".into()),
+        ], "https://live.bilibili.com/", concat!("cookie-", "sentinel"), true);
+        assert!(redacted.contains("cURL（字段值与凭据已隐藏"));
+        assert!(!redacted.contains("fid=12345"));
+
+        let signed = safe_request_template_with_redaction(LIVE, ANCHOR_JOIN,
+            Encoding::SignedForm("wts=clock-sentinel&w_rid=signature-sentinel"),
+            &[("unknown_field".into(), "unknown-value".into())],
+            "https://live.bilibili.com/", concat!("cookie-", "sentinel"), false);
+        assert!(signed.contains("?wts=clock-sentinel&w_rid=signature-sentinel"));
+        assert!(signed.contains("unknown_field=unknown-value"));
+        assert!(signed.contains(concat!("Cookie: cookie-", "sentinel")));
     }
 
     #[test]

@@ -54,6 +54,32 @@ mod tray;
 mod view;
 use native::NativeWindow;
 
+// GPUI can deliver a click even when a text drag ends inside the same hitbox.
+// Keep keyboard activation independent of an unrelated existing selection.
+pub(crate) fn detail_click(event: &ClickEvent, window: &mut Window, cx: &mut App) -> bool {
+    match event {
+        ClickEvent::Keyboard(_) => true,
+        ClickEvent::Touch(tap) => !tap.long_press && tap.tap_count == 1,
+        ClickEvent::Mouse(mouse) => {
+            let delta = mouse.up.position - mouse.down.position;
+            mouse.down.button == MouseButton::Left && mouse.down.click_count <= 1
+                && !mouse.down.modifiers.shift && !mouse.up.modifiers.shift
+                && delta.x.abs() < px(4.) && delta.y.abs() < px(4.)
+                && !gpui_kit::base::TextSelection::has_selection(window, cx)
+        }
+    }
+}
+
+pub(crate) fn detail_key(event: &KeyDownEvent, window: &mut Window, cx: &mut App) -> bool {
+    let key = &event.keystroke;
+    if key.modifiers != Modifiers::default() || !matches!(key.key.as_str(), "enter" | "space") {
+        return false;
+    }
+    cx.stop_propagation();
+    window.prevent_default();
+    !event.is_held
+}
+
 // 在途可选资源（开播资料/头像、奖品图片）并发上限。槽位占满时带图提醒暂缓出队，
 // 其余提醒照常派发；可选资源永远不是通知的必经前置条件。
 const RESOURCE_SLOTS: u8 = 4;
@@ -157,7 +183,7 @@ impl Footer {
     fn show_notice(&mut self, notice: &crate::notification::Notice, now: Instant) {
         use crate::notification::Kind;
         let kind = match notice.kind {
-            Kind::Stopped(_) | Kind::Failed(_) | Kind::LoginExpired => FeedbackKind::Warning,
+            Kind::Stopped(_) | Kind::Failed(_) | Kind::Verification(_) | Kind::LoginExpired => FeedbackKind::Warning,
             _ => FeedbackKind::Info,
         };
         let mut message = notice.title.clone();
@@ -953,9 +979,14 @@ impl LotteryApp {
         ));
         subscriptions.push(cx.subscribe(
             &medal_panel,
-            |ui, _, filters: &crate::ui_layout::MedalFilters, _| {
+            |ui, _, filters: &crate::ui_layout::MedalFilters, cx| {
+                let scope_changed = ui.ui_preferences.medal_filters.task_scope != filters.task_scope;
                 ui.ui_preferences.medal_filters.clone_from(filters);
-                ui.preference_write.dirty = true;
+                if scope_changed {
+                    ui.save_ui_preferences(cx);
+                } else {
+                    ui.preference_write.dirty = true;
+                }
             },
         ));
         subscriptions.push(cx.subscribe(

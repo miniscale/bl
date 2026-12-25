@@ -33,7 +33,7 @@ use std::{
 
 #[path = "medal_selection.rs"]
 mod medal_selection;
-use medal_selection::TaskScope;
+use ui_layout::TaskScope;
 
 /// 工作线程与面板通过 state 交换批次状态。绘制时读取界面持有的 view，避免每生成一行都锁住整面墙。
 /// 搜索和弹幕输入实体独立于展示快照，切页后仍保留输入内容。
@@ -540,7 +540,7 @@ impl MedalPanel {
             filter: filters.filter,
             monitor_filter: MonitorFilter::All,
             monitored: MonitoredRooms::default(),
-            task_scope: TaskScope::default(),
+            task_scope: filters.task_scope,
             selection: medal_selection::WallSelection::new(&filters.highlights),
             view_mode: preferences.medals,
             show_task_details: filters.show_task_details,
@@ -688,7 +688,6 @@ impl MedalPanel {
         self.message_pending = false;
         self.filter = Filter::All;
         self.monitor_filter = MonitorFilter::All;
-        self.task_scope = TaskScope::default();
         self.selection = Default::default();
         self.scroll = Default::default();
         self.search
@@ -702,14 +701,13 @@ impl MedalPanel {
     }
     /// 隐藏时取消头像下载并清理图片资源，保留后台任务、勾选、搜索及弹幕输入草稿。
     pub fn suspend_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 手动任务范围恢复默认值，框选和房间查询结果作废；可持久化数据仍由共享 state 和后台句柄持有。
+        // 框选和房间查询结果作废，手动任务范围作为界面偏好保留。
         if self.suspended {
             return;
         }
         self.suspended = true;
         self.feed_hovered.set(None);
         self.room_lookup = None;
-        self.task_scope = TaskScope::default();
         self.selection.cancel_drag();
         self.wall_updates.take();
         self.avatars.take(); // 析构会取消排队工作及在途 HTTP，磁盘头像缓存仍保留。
@@ -1448,11 +1446,11 @@ impl MedalPanel {
         };
         let name = crate::model::host_name(&medal.name).to_owned();
         let uid = self.view.uid;
-        let room = medal.room;
+        let room = medal.link_room();
         let detail_label = if room == 0 {
-            format!("查看 {name} 的主播详情（UID {uid}，房间号待查询）")
+            format!("查看 {name} 的主播详情（UID {anchor}，房间号待查询）")
         } else {
-            format!("查看 {name} 的主播详情（UID {uid}，房间号 {room}）")
+            format!("查看 {name} 的主播详情（UID {anchor}，房间号 {room}）")
         };
         let space_owner = cx.weak_entity();
         let anchor_name = div()
@@ -1562,15 +1560,17 @@ impl MedalPanel {
             )
             .when(!self.preview && !self.closing && uid > 0 && anchor > 0, |identity| {
                 identity.child(
-                    Button::new(("medal-detail", anchor))
-                        .small()
-                        .ghost()
-                        .label("详情")
-                        .accessibility_label(detail_label)
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.stop_propagation();
-                            cx.emit(OpenRoomDetail { uid, anchor, room });
-                        })),
+                    div().flex_shrink_0()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(Button::new(("medal-detail", anchor))
+                            .small()
+                            .ghost()
+                            .label("详情")
+                            .accessibility_label(detail_label)
+                            .on_click(cx.listener(move |panel, _, _, cx| {
+                                cx.stop_propagation();
+                                panel.emit_medal_detail(uid, anchor, room, cx);
+                            }))),
                 )
             })
     }
@@ -1636,7 +1636,8 @@ impl MedalPanel {
             })
     }
 
-    fn medal_link(target: Stateful<Div>, open: impl Fn(&mut App) + 'static, action: String, c: Colors) -> Stateful<Div> {
+    fn medal_link(target: Stateful<Div>, open: impl Fn(&mut App) + Clone + 'static, action: String, c: Colors) -> Stateful<Div> {
+        let keyboard_open = open.clone();
         target
             .role(Role::Link)
             .aria_label(action)
@@ -1648,9 +1649,12 @@ impl MedalPanel {
             .on_mouse_down(MouseButton::Left, |event, window, cx| {
                 if !gpui_kit::base::TextSelection::is_selectable_at(event.position, window, cx) { cx.stop_propagation(); }
             })
-            .on_click(move |_, window, cx| {
+            .on_key_down(move |event, window, cx| {
+                if crate::ui::detail_key(event, window, cx) { keyboard_open(cx); }
+            })
+            .on_click(move |event, window, cx| {
                 cx.stop_propagation();
-                if !gpui_kit::base::TextSelection::has_selection(window, cx) { open(cx); }
+                if crate::ui::detail_click(event, window, cx) { open(cx); }
             })
     }
 
@@ -1788,6 +1792,22 @@ impl MedalPanel {
         }
     }
 
+    fn medal_detail_surface(&self, item: Stateful<Div>, medal: &Medal, c: Colors, cx: &mut Context<Self>) -> Stateful<Div> {
+        let uid = self.view.uid;
+        let anchor = medal.anchor;
+        let room = medal.link_room();
+        if self.preview || self.closing || uid == 0 || anchor == 0 { return item; }
+        // GPUI 只在行本身聚焦时把 Enter/Space 转为点击；不能截获复选框和外链的按键。
+        item.role(Role::Button).focusable().tab_stop(true).cursor_pointer()
+            .aria_label(format!("查看 {} 的主播详情", crate::model::host_name(&medal.name)))
+            .focus_visible(move |style| style.border_color(c.accent).bg(c.tint))
+            .on_click(cx.listener(move |panel, event, window, cx| {
+                if crate::ui::detail_click(event, window, cx) {
+                    panel.emit_medal_detail(uid, anchor, room, cx);
+                }
+            }))
+    }
+
     fn medal_card(
         &self,
         medal: &Medal,
@@ -1796,9 +1816,6 @@ impl MedalPanel {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let selected = self.view.selected.contains(&medal.anchor);
-        let detail_uid = self.view.uid;
-        let detail_anchor = medal.anchor;
-        let detail_room = medal.link_room();
         let card = col();
         #[cfg(test)]
         let card = if medal.anchor == 1 { card.on_children_prepainted(|items, _, _| {
@@ -1806,8 +1823,7 @@ impl MedalPanel {
         }) } else if medal.anchor == 3 { card.on_children_prepainted(|items, _, _| {
             DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| { bounds.insert("card-all-hidden", items); });
         }) } else { card };
-        card
-            .id(("medal", medal.anchor))
+        self.medal_detail_surface(card.id(("medal", medal.anchor)), medal, c, cx)
             .w_full()
             .min_w_0()
             .flex_shrink_0()
@@ -1818,14 +1834,6 @@ impl MedalPanel {
             .border_1()
             .border_color(if selected { c.accent } else { c.line })
             .when(!selected && self.selection.highlights.is_empty(), |d| d.hover(move |s| s.bg(c.soft)))
-            .when(detail_uid > 0 && detail_anchor > 0 && !self.preview && !self.closing, |card| {
-                card.cursor_pointer().on_click(cx.listener(move |panel, _, window, cx| {
-                    // 文本选取或框选结束时不把松手误判为详情点击。
-                    if !gpui_kit::base::TextSelection::has_selection(window, cx) {
-                        panel.emit_medal_detail(detail_uid, detail_anchor, detail_room, cx);
-                    }
-                }))
-            })
             .child(self.medal_identity(medal, c, cx))
             .child(self.medal_status(medal, c, cx))
             .child(self.medal_progress(medal, day, c, cx))
@@ -1860,9 +1868,6 @@ impl MedalPanel {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let selected = self.view.selected.contains(&medal.anchor);
-        let detail_uid = self.view.uid;
-        let detail_anchor = medal.anchor;
-        let detail_room = medal.link_room();
         let summary = col()
             .gap_2()
             .min_w_0()
@@ -1908,8 +1913,7 @@ impl MedalPanel {
         }) } else if medal.anchor == 3 { row.on_children_prepainted(|items, _, _| {
             DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| { bounds.insert("list-row-all-hidden", items); });
         }) } else { row };
-        row
-            .id(("medal", medal.anchor))
+        self.medal_detail_surface(row.id(("medal", medal.anchor)), medal, c, cx)
             .w_full()
             .min_w_0()
             .flex_shrink_0()
@@ -1920,14 +1924,6 @@ impl MedalPanel {
             .border_1()
             .border_color(if selected { c.accent } else { c.line })
             .when(!selected && self.selection.highlights.is_empty(), |d| d.hover(move |s| s.bg(c.soft)))
-            .when(detail_uid > 0 && detail_anchor > 0 && !self.preview && !self.closing, |row| {
-                row.cursor_pointer().on_click(cx.listener(move |panel, _, window, cx| {
-                    // 文本选取或框选结束时不把松手误判为详情点击。
-                    if !gpui_kit::base::TextSelection::has_selection(window, cx) {
-                        panel.emit_medal_detail(detail_uid, detail_anchor, detail_room, cx);
-                    }
-                }))
-            })
             .child(content)
             .when(self.show_task_details && !medal.note.is_empty(), |row| {
                 let color = if medal.note.contains("失败") {
@@ -1958,6 +1954,7 @@ impl MedalPanel {
         // 将显示偏好交给父窗口保存；它们不属于账号勋章缓存，也不会提交当前勾选或改写正在运行的名单。
         cx.emit(MedalFilters {
             filter: self.filter,
+            task_scope: self.task_scope,
             search: self.search.read(cx).value().to_string(),
             highlights: self.selection.highlights.clone(),
             show_task_details: self.show_task_details,
@@ -2222,10 +2219,8 @@ impl MedalPanel {
         let mut filters = row().flex_shrink_0().flex_wrap().gap_2();
         filters = filters.child(label("筛选").text_xs().text_color(c.muted));
         for (filter, title) in Filter::ALL.into_iter() {
-            let button = Button::new(("medal-filter", filter as usize))
-                .small()
+            let button = c.segment(Button::new(("medal-filter", filter as usize)), self.filter == filter)
                 .compact()
-                .ghost()
                 .label(title)
                 .tooltip(match filter {
                     Filter::All => "取消分类限制，保留搜索词和勾选。",
@@ -2234,9 +2229,6 @@ impl MedalPanel {
                     Filter::NoFeed => "今天还没查到亲密度增长的主播也会列在这里。\n任务已完成不代表已获得亲密度。",
                     Filter::Lit => "显示已点亮的勋章。点亮状态与今天是否获得亲密度分开统计。",
                 })
-                .toggled(self.filter == filter)
-                .bg(if self.filter == filter { c.tint } else { c.panel })
-                .text_color(if self.filter == filter { c.accent } else { c.muted })
                 .on_click(cx.listener(move |panel, _, _, cx| {
                     panel.filter = filter;
                     panel.filter_changed(cx);
@@ -2246,10 +2238,8 @@ impl MedalPanel {
         filters = filters.child(label("监控配置").text_xs().text_color(c.muted));
         for (mode, title) in [(MonitorFilter::All, "不限"), (MonitorFilter::Added, "仅看已添加"), (MonitorFilter::Missing, "仅看未添加")] {
             let active = self.monitor_filter == mode;
-            filters = filters.child(Button::new(("medal-monitor-filter", mode as usize))
-                .small().compact().ghost().label(title).toggled(active)
-                .bg(if active { c.tint } else { c.panel })
-                .text_color(if active { c.accent } else { c.muted })
+            filters = filters.child(c.segment(Button::new(("medal-monitor-filter", mode as usize)), active)
+                .compact().label(title)
                 .tooltip("已监控表示已添加到监控配置，不代表正在运行。未匹配到配置的勋章归入未添加。")
                 .on_click(cx.listener(move |panel, _, _, cx| {
                     panel.monitor_filter = mode;
@@ -2257,7 +2247,7 @@ impl MedalPanel {
                 })));
         }
         filters = filters.child(label(format!("显示 {total} / {}", self.view.medals.len())).ml_auto().text_xs().text_color(c.muted));
-        let mut card = col().flex_shrink_0().gap_1().p_2().rounded_xl().bg(c.panel).border_1().border_color(c.line);
+        let mut card = c.panel_frame(col()).flex_shrink_0().gap_1().p_2();
         card = card.child(filters);
         card = card.child(self.highlight_controls(c, locked, cx));
         let mut controls = row().flex_shrink_0().flex_wrap().gap_2();
@@ -2303,8 +2293,8 @@ impl MedalPanel {
     }
 
     fn wall_empty(&self, c: Colors, cx: &mut Context<Self>) -> Div {
-        let mut empty = col().items_center().p_5().rounded_xl().bg(c.panel).text_color(c.muted);
-        empty = empty.child(Icon::new(IconName::Gift).size_6().text_color(c.accent));
+        let mut empty = c.panel_frame(col()).items_center().p_5().gap_2().text_center().text_color(c.muted);
+        empty = empty.child(c.empty_icon(IconName::Gift));
         empty = empty.child(label(empty_message(&self.view)));
         if !self.view.medals.is_empty() {
             let reset = Button::new("medal-reset-filter")
@@ -2344,15 +2334,7 @@ impl MedalPanel {
             Some(time) => format!("{} · {}", cache_label(time, now), self.view.status_text()),
             None => self.view.status_text(),
         };
-        let mut card = col()
-            .flex_shrink_0()
-            .px_3()
-            .py_2()
-            .gap_1()
-            .bg(c.panel)
-            .border_1()
-            .border_color(c.line)
-            .rounded_xl();
+        let mut card = c.panel_frame(col()).flex_shrink_0().px_3().py_2().gap_1();
         card = card.child(self.wall_summary(selected, saved, live, no_feed, c));
         card = card.child(self.wall_actions(disabled, tasks_disabled, c, cx));
         card = card.child(self.wall_task_row(visible_selected, hidden_selected, disabled, tasks_disabled, c, cx));

@@ -41,6 +41,7 @@ fn medal_display_switch_combinations_roundtrip_without_losing_filters() {
             highlights: vec![Filter::Live, Filter::NoFeed],
             show_task_details,
             hide_completed_task_progress,
+            ..Default::default()
         };
         let bytes = serde_json::to_vec(&preferences).expect("勋章显示偏好应可序列化");
         let restored: Preferences = serde_json::from_slice(&bytes).expect("勋章显示偏好应可重载");

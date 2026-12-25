@@ -14,13 +14,6 @@ thread_local! {
 }
 
 // “当前筛选”指完整搜索结果，不仅是已绘制的视口；切换范围不改草稿，也不影响快捷/自动点赞的保存名单。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum TaskScope {
-    #[default]
-    Filtered,
-    AllSelected,
-}
-
 impl TaskScope {
     fn label(self) -> &'static str {
         match self {
@@ -157,8 +150,10 @@ impl MedalPanel {
                     TaskScope::AllSelected => "查询和点赞包含筛选外的勾选。任务弹幕预览始终检查全部已勾选主播；保存选择、快捷和自动点赞的名单不受此开关影响。",
                 })
                 .on_click(cx.listener(move |panel, _, _, cx| {
-                    panel.task_scope = scope;
-                    cx.notify();
+                    if panel.task_scope != scope {
+                        panel.task_scope = scope;
+                        panel.publish_filters(cx);
+                    }
                 }));
             controls = controls.child(button);
         }
@@ -544,8 +539,9 @@ impl MedalPanel {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |panel, event: &MouseDownEvent, window, cx| {
-                    // 文字上拖动选择文本，卡片空白处仍可框选主播。
-                    if !window.default_prevented() && !gpui_kit::base::TextSelection::is_selectable_at(event.position, window, cx) {
+                    // 卡片获得焦点时 GPUI 也会 prevent_default，不能据此否决空白处框选。
+                    // 按钮、链接和复选框各自拦截按下事件；文字区域仍留给拖选。
+                    if !gpui_kit::base::TextSelection::is_selectable_at(event.position, window, cx) {
                         panel.selection.drag = Some(Drag {
                             first_anchor,
                             start: event.position,
@@ -664,9 +660,9 @@ mod tests {
             ..Default::default()
         };
         let visible = [0, 2, 499];
-        assert_eq!(TaskScope::default().targets(&view, &visible, 8).anchors, BTreeSet::from([1, 500]));
+        assert_eq!(TaskScope::Filtered.targets(&view, &visible, 8).anchors, BTreeSet::from([1, 500]));
         assert!(TaskScope::Filtered.targets(&view, &[2], 8).anchors.is_empty());
-        assert_eq!(TaskScope::AllSelected.targets(&view, &[], 8).anchors, BTreeSet::from([1, 2, 500]));
+        assert_eq!(TaskScope::default().targets(&view, &[], 8).anchors, BTreeSet::from([1, 2, 500]));
         assert_eq!(view.selected, BTreeSet::from([1, 2, 500]));
         assert_eq!(view.saved_selection.as_deref(), Some(&BTreeSet::from([2, 3])));
     }

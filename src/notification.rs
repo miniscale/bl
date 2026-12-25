@@ -44,14 +44,15 @@ pub fn room_url(room: u64) -> anyhow::Result<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Win(RecordId), Discovery(RecordId), RedDiscovery(RecordId), Stopped(u64), LoginExpired,
-    Live { source: u64, room: u64, anchor: u64 }, Joined(RecordId), Failed(RecordId),
+    Live { source: u64, room: u64, anchor: u64 }, Joined(RecordId), Failed(RecordId), Verification(RecordId),
 }
 impl Kind {
     // 四类重要提醒共享同一优先级；登录过期始终启用并定位账号页。
-    fn ordinary(self)->bool { !matches!(self,Self::Win(_)|Self::Stopped(_)|Self::Failed(_)|Self::LoginExpired) }
+    fn ordinary(self)->bool { !matches!(self,Self::Win(_)|Self::Stopped(_)|Self::Failed(_)|Self::Verification(_)|Self::LoginExpired) }
     pub fn target(self) -> Target {
         match self {
             Self::Live { room, .. } => Target::Room(room),
+            Self::Verification(key) => Target::Room(key.room),
             Self::Discovery(key) | Self::RedDiscovery(key) | Self::Win(key) | Self::Joined(key) | Self::Failed(key) => Target::Record(key),
             Self::Stopped(id) => Target::Log(id),
             Self::LoginExpired => Target::Account,
@@ -63,6 +64,7 @@ impl Kind {
             Self::Discovery(_) => config.notify_discovery && config.discovery_kind != "red",
             Self::RedDiscovery(_) => config.notify_discovery && config.discovery_kind != "anchor",
             Self::Stopped(_) => config.notify_stopped,
+            Self::Verification(_) => true,
             Self::LoginExpired => true,
             Self::Live { source, .. } => config.notify_live && config.live_notice_rooms.contains(&source),
             Self::Joined(_) => config.notify_joined,
@@ -238,6 +240,14 @@ mod tests {
         assert_eq!(view.notifications[2].title, "星河 开播了");
         let long = live_title(&"😀".repeat(70));
         assert!(long.ends_with(" 开播了") && long.encode_utf16().count() <= 63);
+    }
+
+    #[test]
+    fn verification_notice_always_routes_to_its_official_room() {
+        let key = RecordId { uid: 1, room: 22966160, red: false, id: 3 };
+        let config = Config { notify_failed: false, ..Default::default() };
+        assert!(Kind::Verification(key).enabled(&config));
+        assert_eq!(Kind::Verification(key).target(), Target::Room(22966160));
     }
     #[test]
     fn result_click_uses_latest_record_with_all_four_identifiers() {

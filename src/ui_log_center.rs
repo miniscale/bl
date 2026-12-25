@@ -952,8 +952,9 @@ impl LotteryApp {
                         .text_sm()
                         .child(text(message.to_owned()).line_clamp(2)),
                 );
+            let action = format!("查看 {time} {category}日志详情");
             let button = Button::new(("archive-details", index)).small().ghost().label("详情")
-                .accessibility_label(format!("查看 {time} {category}日志详情"))
+                .accessibility_label(action.clone())
                 .tooltip("查看并复制已保存的日志，按 Esc 关闭");
             #[cfg(test)]
             let item = item.on_children_prepainted(move |cells, _, _| {
@@ -961,7 +962,7 @@ impl LotteryApp {
                     tests::ROW_CELLS.with_borrow_mut(|rows| rows[index] = cells);
                 }
             });
-            log_detail_row(item.id(("archive-row", index)), p, button, open).into_any_element()
+            log_detail_row(item.id(("archive-row", index)), p, action, button, open).into_any_element()
         });
         panel.child(crate::ui_scroll::with_vertical_scrollbar(
             "archive-results",
@@ -974,16 +975,15 @@ impl LotteryApp {
     pub(super) fn log_center_view(&mut self, p: Palette, cx: &mut Context<Self>) -> Div {
         let tab = |page, label: &'static str| {
             let selected = self.page == page;
-            Button::new(("log-tab", page as usize)).small().ghost()
+            p.segment(Button::new(("log-tab", page as usize)), selected)
                 .icon(if page == Page::LogCenter { IconName::Activity } else { IconName::Clock })
-                .label(label).toggled(selected).rounded_md()
-                .when(selected, |b| b.bg(p.tint).text_color(p.accent))
+                .label(label)
                 .on_click(cx.listener(move |ui, _, window, cx| {
                     if ui.page != page { ui.navigate(page, window, cx); }
                 }))
         };
         // 与其他页面的分段切换器保持同一外观：容器描边、内边距和选中项的强调色。
-        let tabs = row().gap_1().p_1().rounded_lg().bg(p.panel).border_1().border_color(p.line)
+        let tabs = p.segment_bar()
             .flex_shrink_0().flex_wrap()
             .child(tab(Page::LogCenter, "运行动态"))
             .child(tab(Page::LogArchive, "历史日志")
@@ -1671,7 +1671,6 @@ mod tests {
                                     if state.item_count()==200 && viewport.size.height > px(45.) && viewport.size.width > px(200.) && state.bounds_for_item(0).is_some() {
                                         checked.set(checked.get()+1);
                                     }
-                                    let archived = app.read(cx).log_center.result.rows[page].clone();
                                     // 在真实排版后的中文行内拖选，不能触发行点击，也不写系统剪贴板。
                                     use gpui_kit::{base::TextSelection, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
                                     let start = point(long[2].left() + px(1.), long[2].top() + px(9.));
@@ -1690,7 +1689,8 @@ mod tests {
                                     let selected = TextSelection::selected_text(window, cx);
                                     assert!(selected.starts_with("测试") && selected.chars().count() < 10, "选区 {selected:?}");
                                     assert!(!window.has_active_dialog(cx));
-                                    super::show_archive_detail(&archived, None, window, cx);
+                                    // 紧接拖选后的第一次普通单击也必须能打开详情。
+                                    click(window, cx, start);
                                     window.refresh();
                                     window.draw(cx).clear(cx);
                                     assert!(window.has_active_dialog(cx));
