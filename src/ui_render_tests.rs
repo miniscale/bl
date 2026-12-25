@@ -258,6 +258,39 @@ fn check_page_feedback(app: &Entity<LotteryApp>, window: &mut Window, cx: &mut A
 }
 
 // 批量选择只作用于当前筛选结果；筛选或直播快照变化后，隐藏房间必须从选择中移除。
+// 独立复测批量状态，不依赖记录详情的无障碍树或鼠标命中测试。
+#[test]
+#[ignore = "需要 Windows 图形环境，单独运行 --ignored --nocapture"]
+fn hidden_room_batch_selection() {
+    let checked = Rc::new(Cell::new(false));
+    let done = checked.clone();
+    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+        gpui_kit::init(cx);
+        let options = WindowOptions { show: false, focus: false, ..Default::default() };
+        let open = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| {
+            let (config, shared, _) = preview::sample();
+            let mut ui = LotteryApp::new(config, shared, None, true, None, window, cx);
+            ui.native = None;
+            ui
+        }));
+        let done = done.clone();
+        cx.spawn(async move |cx| {
+            let opened = open.await;
+            cx.update(|cx| {
+                if let Ok((handle, app)) = opened {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        app.update(cx, |ui, cx| ui.refresh(window, cx));
+                        check_room_batch_selection(&app, window, cx);
+                        done.set(true);
+                    });
+                }
+                cx.quit();
+            });
+        }).detach();
+    });
+    assert!(checked.get(), "批量选择回归未执行");
+}
+
 fn check_room_batch_selection(app: &Entity<LotteryApp>, window: &mut Window, cx: &mut App) {
     use super::Live;
     app.update(cx, |ui, cx| {
@@ -301,6 +334,15 @@ fn check_room_batch_selection(app: &Entity<LotteryApp>, window: &mut Window, cx:
             ui.room_batch_selection.is_empty(),
             "切换直播状态筛选后，不再可见的房间必须从批量选择中移除"
         );
+        ui.clear_room_filter(window, cx);
+        ui.save_room_label(10001, "批量测试", "", false).unwrap();
+        ui.ui_preferences.room_group = Some(crate::ui_layout::RoomGroup::Named("批量测试".into()));
+        ui.room_filter_changed(cx);
+        ui.set_room_batch_all(&[10001, 10002], true, cx);
+        assert_eq!(ui.room_batch_selection.len(), 1);
+        assert!(ui.room_batch_selection.contains(&10001));
+        ui.save_room_label(10001, "", "", false).unwrap();
+        assert!(ui.room_batch_selection.is_empty(), "移出当前分组后不应保留隐藏选择");
         ui.clear_room_filter(window, cx);
         ui.toggle_room_batch(cx);
     });

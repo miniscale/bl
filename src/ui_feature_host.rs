@@ -604,7 +604,7 @@ impl LotteryApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if record.status == "win" {
+        if crate::database::claims::eligible(record) {
             self.open_claims(Some(record.clone()), window, cx);
         }
     }

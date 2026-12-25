@@ -184,6 +184,21 @@ impl Ledger {
     /// 立即发布恢复的工作集。后续快照反映已提交的变化和内存裁剪，保留全库记录总数。
     /// 快照保留账号与原始状态；经过开奖时间本身不构成中奖或未中奖证据。
     pub fn attach_view(&mut self,view:Shared){self.view=Some(view);self.publish();}
+    /// 详情日志与账本分开保存。启动时用已有的有效名单修复旧版遗留的发现/跳过状态，避免等待不会再来的新推送。
+    pub(crate) fn reconcile_logged_draws(&mut self,view:&Shared)->Result<usize> {
+        let candidates=self.rows.iter().filter(|row|matches!(row.status.as_str(),"found"|"skipped")
+            && matches!(row.kind.as_str(),"red"|"anchor")).cloned().collect::<Vec<_>>();
+        let mut reconciled=0;
+        for mut row in candidates {
+            let winners=crate::lottery_result::winner_list::load(&row,view);
+            if winners.entries.is_empty(){continue;}
+            if row.status=="found" {row.detail="已收到获奖名单，活动已结束".into();}
+            row.status="ended".into();
+            self.put(row)?;
+            reconciled+=1;
+        }
+        Ok(reconciled)
+    }
     fn publish(&self){
         if let Some(view)=&self.view {
             let mut view=view.lock().unwrap();
@@ -378,6 +393,42 @@ impl Ledger {
         fs::File::create(oversized.join("records.json")).unwrap().set_len(16*1024*1024+1).unwrap();
         assert!(Ledger::open(&oversized).is_err());
         fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn startup_reconciles_existing_valid_winner_logs_into_old_discovery_records()->Result<()> {
+        use crate::{lottery_result::log_draw,model::Config};
+        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let directory=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target")
+            .join(format!("lottery-reconcile-test-{}-{stamp}",std::process::id()));
+        fs::create_dir_all(&directory).context("create reconciliation test database directory")?;
+        let view=Arc::new(Mutex::new(View::default()));
+        view.lock().unwrap().configure_logs(Arc::new(Config::default()));
+        let found=Record{end:0,detail:"弹幕发现，等待接口核实".into(),..row("found")};
+        let skipped=Record{id:4,end:0,detail:"资格条件不满足".into(),..row("skipped")};
+        let draw=serde_json::json!({"award_num":7,"winners":[[2],[3],[4],[5],[6],[7],[8]]});
+        log_draw(&found,&draw,&view);
+        log_draw(&skipped,&draw,&view);
+        let mut ledger=Ledger::open(&directory).context("open reconciliation test database")?;
+        ledger.put(found).context("save found reconciliation fixture")?;
+        ledger.put(skipped).context("save skipped reconciliation fixture")?;
+        ledger.put(Record{id:5,end:0,..row("found")})?;
+        drop(ledger);
+        let mut ledger=Ledger::open(&directory).context("reload old discovery records")?;
+        ledger.attach_view(view.clone());
+        assert_eq!(ledger.reconcile_logged_draws(&view)?,2);
+        assert_eq!(ledger.find(1,2,"red",3).unwrap().status,"ended");
+        assert_eq!(ledger.find(1,2,"red",3).unwrap().detail,"已收到获奖名单，活动已结束");
+        assert_eq!(ledger.find(1,2,"red",4).unwrap().status,"ended");
+        assert_eq!(ledger.find(1,2,"red",4).unwrap().detail,"资格条件不满足");
+        assert_eq!(ledger.reconcile_logged_draws(&view)?,0);
+        assert_eq!(view.lock().unwrap().records,ledger.rows);
+        drop(ledger);
+        let reopened=Ledger::open(&directory)?;
+        assert_eq!(reopened.find(1,2,"red",3).unwrap().status,"ended");
+        assert_eq!(reopened.find(1,2,"red",5).unwrap().status,"found");
+        drop(reopened);
+        fs::remove_dir_all(directory).context("clean up reconciliation test database")?;
+        Ok(())
     }
     #[test]fn result_recovery_stops_at_the_exact_deadline_for_both_lottery_types(){
         for kind in ["red","anchor"] {for status in ["joined","uncertain"] {

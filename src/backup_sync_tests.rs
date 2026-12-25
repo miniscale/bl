@@ -6,6 +6,7 @@ use std::{fs, sync::atomic::Ordering};
 fn row(uid:u64,id:u64,status:&str)->Record {
     Record { uid,room:42,kind:"red".into(),id,title:format!("同步奖品{id}"),status:status.into(),detail:String::new(),end:1,updated:1,info:Default::default() }
 }
+fn claim_win(uid:u64)->Record { Record { kind:"anchor".into(), ..row(uid,1,"win") } }
 fn setup()->Sandbox {let dir=Sandbox::new();drop(crate::database::open(&dir.0).unwrap());dir}
 fn count(dir:&Path,table:&str)->usize {
     let db=super::super::read_only(dir).unwrap();db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get(0)).unwrap()
@@ -157,7 +158,7 @@ fn backup_sync_all_submitted_states_dominate_all_weak_states_after_reopen(){
 }
 #[test]
 fn backup_sync_normal_claim_edit_supersedes_old_choice_after_sync_replay_and_reopen(){
-    let a=setup();let b=setup();let record=row(7,1,"win");let key=Key::of(&record);
+    let a=setup();let b=setup();let record=claim_win(7);let key=Key::of(&record);
     let data=Data{records:vec![record.clone()],claims:vec![ClaimRow{key:key.clone(),stage:2,note:"甲".into()},ClaimRow{key,stage:3,note:"乙".into()}],..Default::default()};
     apply(&a.0,&data).unwrap();let conflict=conflicts(&a.0,0).unwrap().0.remove(0);resolve(&a.0,&conflict,false).unwrap();
     let old=export(&crate::database::read_only(&a.0).unwrap()).unwrap();
@@ -182,7 +183,7 @@ fn backup_sync_claim_schema_is_shared_by_save_apply_and_resolve(){
         let ddl=schema(dir);assert!(ddl.contains("CHECK(stage BETWEEN 0 AND 3)")&&ddl.contains("WITHOUT ROWID"));
         assert!(db.execute("INSERT INTO lottery_claims VALUES('1','42','red','1',4,'bad')",[]).is_err());
     }
-    let record=row(7,1,"win");
+    let record=claim_win(7);
     let local=setup();
     crate::database::save(&mut crate::database::open_existing(&local.0).unwrap(),&[record.clone()]).unwrap();
     let entry=crate::database::claims::single(&local.0,&record).unwrap();
@@ -202,7 +203,7 @@ fn backup_sync_claim_schema_is_shared_by_save_apply_and_resolve(){
 
 #[test]
 fn backup_sync_local_claim_edit_uses_target_key_indexes_and_export_remains_strict(){
-    let dir=setup();let target=row(7,1,"win");let other=row(7,2,"win");
+    let dir=setup();let target=claim_win(7);let other=row(7,2,"win");
     let mut db=crate::database::open_existing(&dir.0).unwrap();crate::database::save(&mut db,&[target.clone(),other.clone()]).unwrap();drop(db);
     let initial=crate::database::claims::single(&dir.0,&target).unwrap();
     crate::database::claims::save(&dir.0,&initial,&crate::database::claims::Claim{stage:crate::database::claims::Stage::Done,note:"target edit".into()}).unwrap();
@@ -355,10 +356,10 @@ fn backup_sync_export_rejects_tampered_variant_key_and_hash_atomically(){
 
 #[test]
 fn backup_sync_local_claim_edit_limits_fail_atomically(){
-    let record=row(7,1,"win");let key=Key::of(&record);
+    let record=claim_win(7);let key=Key::of(&record);
     let dir=setup();let mut db=crate::database::open_existing(&dir.0).unwrap();crate::database::save(&mut db,&[record.clone()]).unwrap();
     super::super::claims::ensure_schema(&db).unwrap();
-    db.execute("INSERT INTO lottery_claims VALUES('7','42','red','1',0,'')",[]).unwrap();
+    db.execute("INSERT INTO lottery_claims VALUES('7','42','anchor','1',0,'')",[]).unwrap();
     let original=crate::database::claims::single(&dir.0,&record).unwrap();
     db.execute_batch(SYNC_SCHEMA).unwrap();
     for n in 0..256 {
@@ -372,7 +373,7 @@ fn backup_sync_local_claim_edit_limits_fail_atomically(){
     assert_eq!(count(&dir.0,"sync_variants"),256);
 
     let dir=setup();let mut db=crate::database::open_existing(&dir.0).unwrap();crate::database::save(&mut db,&[record.clone()]).unwrap();
-    super::super::claims::ensure_schema(&db).unwrap();db.execute("INSERT INTO lottery_claims VALUES('7','42','red','1',0,'')",[]).unwrap();
+    super::super::claims::ensure_schema(&db).unwrap();db.execute("INSERT INTO lottery_claims VALUES('7','42','anchor','1',0,'')",[]).unwrap();
     let original=crate::database::claims::single(&dir.0,&record).unwrap();db.execute_batch(SYNC_SCHEMA).unwrap();
     let old=ClaimRow{key:key.clone(),stage:2,note:"old".into()};let old_bytes=canonical(&old).unwrap();let old_hash=hash(&old_bytes).unwrap();
     db.execute("INSERT INTO sync_variants VALUES('claim',?,?,?)",params![serde_json::to_string(&key).unwrap(),old_hash,std::str::from_utf8(&old_bytes).unwrap()]).unwrap();
@@ -428,7 +429,7 @@ fn backup_sync_causal_decisions_replace_two_and_three_device_choices_without_clo
 }
 #[test]
 fn backup_sync_stale_opposite_resolution_is_rejected_without_changing_values_or_choices(){
-    let dir=setup();let record=row(7,1,"win");
+    let dir=setup();let record=claim_win(7);
     let data=Data{records:vec![record.clone()],claims:vec![ClaimRow{key:Key::of(&record),stage:2,note:"甲".into()},ClaimRow{key:Key::of(&record),stage:3,note:"乙".into()}],..Default::default()};
     apply(&dir.0,&data).unwrap();let stale=conflicts(&dir.0,0).unwrap().0.remove(0);
     resolve(&dir.0,&stale,false).unwrap();assert_eq!(conflicts(&dir.0,0).unwrap().1,0);
@@ -445,7 +446,7 @@ fn backup_sync_stale_opposite_resolution_is_rejected_without_changing_values_or_
 }
 #[test]
 fn backup_sync_nonrecord_components_do_not_reapply_old_claim_choices(){
-    let dir=setup();let record=row(7,1,"win");
+    let dir=setup();let record=claim_win(7);
     let data=Data{records:vec![record.clone()],claims:vec![ClaimRow{key:Key::of(&record),stage:2,note:"甲".into()},ClaimRow{key:Key::of(&record),stage:3,note:"乙".into()}],..Default::default()};
     apply(&dir.0,&data).unwrap();let conflict=conflicts(&dir.0,0).unwrap().0.remove(0);resolve(&dir.0,&conflict,false).unwrap();
     let initial=crate::database::claims::single(&dir.0,&record).unwrap();let current=crate::database::claims::Claim{stage:crate::database::claims::Stage::Waiting,note:"后来正常编辑".into()};
@@ -499,7 +500,7 @@ fn backup_sync_idempotent_full_keys_conflicts_choices_and_no_executable_tasks(){
 }
 #[test]
 fn backup_sync_immediate_recheck_and_partial_failure_roll_back_projection_and_rows(){
-    let dir=setup();let input=Data{records:vec![row(1,1,"win"),row(1,2,"joined")],..Default::default()};
+    let dir=setup();let input=Data{records:vec![claim_win(1),row(1,2,"joined")],..Default::default()};
     let mut db=crate::database::open_existing(&dir.0).unwrap();
     {let tx=db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();assert!(apply_tx(&tx,&input,None,Some(1)).is_err());}
     assert_eq!(count(&dir.0,"lottery_records"),0);assert_eq!(count(&dir.0,"lottery_search"),0);assert_eq!(count(&dir.0,"operation_logs"),0);

@@ -142,7 +142,7 @@ fn open_detail_with_owner(
                 });
         #[cfg(all(test, feature = "room-records-ui-test"))]
         let actions = actions.on_children_prepainted(|cells, _, _| room_record_tests::DETAIL_ACTIONS.set(cells));
-                let actions = actions.when(item.record.status == "win", |r| {
+                let actions = actions.when(crate::database::claims::eligible(&item.record), |r| {
                     let owner = app.downgrade();
                     let ui = app.read(cx);
                     let record = item.record.clone();

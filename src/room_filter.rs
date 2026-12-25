@@ -128,7 +128,7 @@ impl RoomFilter {
 
     // 查询规范化只做一次，闭包同时服务实际行和侧栏计数，确保状态推导与搜索口径一致。
     // 返回的 index 属于调用者输入序列；占位计数路径仅使用是否匹配，不将这个索引用于渲染。
-    fn matcher(
+    pub(crate) fn matcher(
         self,
         running: bool,
         search: &str,

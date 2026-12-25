@@ -1,21 +1,34 @@
 //! 工作台房间的批量选择与批量操作。
 use super::view::{row, text};
 use super::*;
-use crate::room_filter;
 use std::collections::BTreeSet;
 
+// 快照按已排序的配置同步，置顶只调整展示下标。保存配置后可能暂缺新增行，
+// 因此分别核对配置与快照，不能直接用配置下标读取快照。
+fn batch_matcher<'a>(
+    configured: &'a [u64],
+    rooms: &'a [RoomSnapshot],
+    prefs: &'a Preferences,
+    running: bool,
+) -> impl Fn(&u64) -> bool + 'a {
+    let matches = prefs.room_filter.matcher(running, &prefs.room_search);
+    move |&id| {
+        configured.binary_search(&id).is_ok()
+            && prefs.matches_group(id)
+            && rooms
+                .binary_search_by_key(&id, |room| room.source)
+                .is_ok_and(|i| matches((i, &rooms[i])).is_some())
+    }
+}
+
 impl LotteryApp {
-    fn visible_room_batch_ids(&self) -> BTreeSet<u64> {
-        let rows = self.ui_preferences.room_filter.rows(
+    fn batch_visible(&self) -> impl Fn(&u64) -> bool + '_ {
+        batch_matcher(
+            &self.config.rooms,
             &self.rooms,
+            &self.ui_preferences,
             self.runner.is_some() || self.preview,
-            &self.ui_preferences.room_search,
-        );
-        let rows = self.grouped_room_rows(rows);
-        self.current_room_batch_ids(&rows)
-            .into_iter()
-            .filter(|id| self.config.rooms.binary_search(id).is_ok())
-            .collect()
+        )
     }
 
     fn checked_room_batch_selection(&self) -> Result<BTreeSet<u64>> {
@@ -23,9 +36,8 @@ impl LotteryApp {
         ensure!(!self.json_dirty, "请先应用或重置高级 JSON");
         let selected = self.room_batch_selection.clone();
         ensure!(!selected.is_empty(), "请先选择至少一个直播间");
-        let visible = self.visible_room_batch_ids();
         ensure!(
-            selected.iter().all(|id| visible.contains(id)),
+            selected.iter().all(self.batch_visible()),
             "所选房间已不在当前筛选结果中，请重新选择"
         );
         Ok(selected)
@@ -36,9 +48,14 @@ impl LotteryApp {
         if !self.room_batch_mode || self.room_batch_selection.is_empty() {
             return false;
         }
-        let visible = self.visible_room_batch_ids();
+        let visible = batch_matcher(
+            &self.config.rooms,
+            &self.rooms,
+            &self.ui_preferences,
+            self.runner.is_some() || self.preview,
+        );
         let before = self.room_batch_selection.len();
-        self.room_batch_selection.retain(|id| visible.contains(id));
+        self.room_batch_selection.retain(visible);
         before != self.room_batch_selection.len()
     }
 
@@ -58,7 +75,7 @@ impl LotteryApp {
             || self.stopping
             || self.exiting
             || self.json_dirty
-            || !self.visible_room_batch_ids().contains(&id)
+            || !self.batch_visible()(&id)
         {
             return;
         }
@@ -72,15 +89,20 @@ impl LotteryApp {
 
     pub(super) fn set_room_batch_all(
         &mut self,
-        ids: &BTreeSet<u64>,
+        ids: &[u64],
         checked: bool,
         cx: &mut Context<Self>,
     ) {
         if !self.room_batch_mode || self.stopping || self.exiting || self.json_dirty {
             return;
         }
-        let current = self.visible_room_batch_ids();
-        let applicable = current.intersection(ids).copied();
+        let visible = batch_matcher(
+            &self.config.rooms,
+            &self.rooms,
+            &self.ui_preferences,
+            self.runner.is_some() || self.preview,
+        );
+        let applicable = ids.iter().copied().filter(visible);
         if checked {
             self.room_batch_selection.extend(applicable);
         } else {
@@ -89,12 +111,6 @@ impl LotteryApp {
             }
         }
         cx.notify();
-    }
-
-    fn current_room_batch_ids(&self, rows: &[room_filter::RoomRow]) -> BTreeSet<u64> {
-        rows.iter()
-            .filter_map(|row| self.rooms.get(row.index).map(|room| room.source))
-            .collect()
     }
 
     pub(super) fn batch_update_room_notice(
@@ -194,5 +210,34 @@ impl LotteryApp {
                         ),
                 )
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{batch_matcher, Preferences, RoomSnapshot};
+
+    #[test]
+    fn batch_visibility_checks_both_configuration_and_snapshot() {
+        let rooms = [7, 42, 99].map(|source| RoomSnapshot {
+            source,
+            id: 42,
+            live: Some(1),
+            ..Default::default()
+        });
+        let configured = [7, 8, 99];
+        let mut prefs = Preferences::default();
+        let candidates = [7, 8, 42, 99];
+        let selected = |prefs: &Preferences| {
+            candidates
+                .into_iter()
+                .filter(batch_matcher(&configured, &rooms, prefs, true))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(selected(&prefs), [7, 99]);
+        prefs.room_search = "#99".into();
+        assert_eq!(selected(&prefs), [99]);
+        prefs.room_filter.live = Some(crate::room_filter::Live::Offline);
+        assert!(selected(&prefs).is_empty());
     }
 }

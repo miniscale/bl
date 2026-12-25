@@ -314,6 +314,7 @@ impl LotteryApp {
                 .scroll_to_item_strict(0, ScrollStrategy::Top);
         }
         self.ui_preferences = next;
+        self.prune_room_batch_selection();
         self.preference_write = Default::default();
         Ok(())
     }

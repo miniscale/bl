@@ -903,23 +903,37 @@ impl LotteryApp {
                     ),
                 )
         };
+        let actions = row()
+            .gap_2()
+            .ml_auto()
+            .flex_shrink_0()
+            .child(
+                Button::new("archive-reset")
+                    .small()
+                    .ghost()
+                    .label("重置")
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |ui, _, window, cx| {
+                        ui.log_center.form_mut(page).reset(window, cx);
+                        ui.search_logs(cx);
+                    })),
+            )
+            .child(
+                Button::new("archive-query")
+                    .small()
+                    .primary()
+                    .label("查询")
+                    .icon(IconName::Search)
+                    .tooltip("按本地时间查询，包含结束时刻。日期可调整到秒，留空不限。")
+                    .disabled(disabled)
+                    .on_click(cx.listener(|ui, _, _, cx| ui.search_logs(cx))),
+            );
         let dates = row()
             .gap_2()
             .flex_wrap()
             .child(picker(&center.from, "从", "开始时间"))
             .child(picker(&center.to, "至", "结束时间"))
-            .child(
-                row().gap_2().ml_auto().flex_shrink_0().child(quick).child(
-                    Button::new("archive-query")
-                        .small()
-                        .primary()
-                        .label("查询")
-                        .icon(IconName::Search)
-                        .tooltip("按本地时间查询，包含结束时刻。日期可调整到秒，留空不限。")
-                        .disabled(disabled)
-                        .on_click(cx.listener(|ui, _, _, cx| ui.search_logs(cx))),
-                ),
-            );
+            .child(actions);
         #[cfg(test)]
         let dates = dates.on_children_prepainted(|cells, _, _| tests::DATE_CELLS.set(cells));
         let keyword = div().flex_1().min_w(rems(13.)).child(
@@ -946,6 +960,7 @@ impl LotteryApp {
                     .flex_wrap()
                     .child(keyword)
                     .child(category)
+                    .child(quick)
                     .child(
                         Button::new("archive-previous")
                             .small()
@@ -964,17 +979,6 @@ impl LotteryApp {
                             .on_click(cx.listener(move |ui, _, _, cx| {
                                 let form = ui.log_center.form_mut(page);
                                 form.previous = !form.previous;
-                                ui.search_logs(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("archive-reset")
-                            .small()
-                            .ghost()
-                            .label("重置")
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |ui, _, window, cx| {
-                                ui.log_center.form_mut(page).reset(window, cx);
                                 ui.search_logs(cx);
                             })),
                     ),
@@ -1001,8 +1005,7 @@ impl LotteryApp {
             .gap_2()
             .flex_wrap()
             .flex_shrink_0()
-            .child(export(false))
-            .child(export(true))
+            .child(row().gap_1().flex_shrink_0().child(export(false)).child(export(true)))
             .child(
                 Button::new("archive-delete")
                     .small()
@@ -1210,6 +1213,14 @@ impl LotteryApp {
             .child(tab(Page::LogCenter, "运行动态"))
             .child(tab(Page::LogNetwork, "网络请求").tooltip("查看监控和勋章任务的接口请求与响应"))
             .child(tab(Page::LogArchive, "历史日志").tooltip("查询、导出或清理本地已保存的日志"));
+        let header = |status: String| {
+            row()
+                .gap_2()
+                .flex_shrink_0()
+                .flex_wrap()
+                .child(tabs)
+                .child(text(status).ml_auto().text_xs().text_color(p.muted))
+        };
         let view = col().size_full().min_h_0().gap_2();
         if self.page == Page::LogNetwork {
             let center = &self.log_center;
@@ -1224,24 +1235,40 @@ impl LotteryApp {
             } else {
                 panel.child(self.logs(p, cx))
             };
-            return view.child(row().gap_2().flex_shrink_0().flex_wrap()
-                .child(tabs)
-                .child(text(format!("{} 条日志", center.live_rows.len())).text_xs().text_color(p.muted))
-                .child(div().flex_1()).child(self.log_follow_control(p, cx)))
-                .child(row().gap_2().flex_shrink_0().child(div().flex_1().min_w_0().child(
-                    Input::new(&center.network_keyword).small().prefix(icon(IconName::Search))
-                        .aria_label("搜索网络请求").cleanable(true).disabled(self.exiting)))
-                    .child(Button::new("network-log-settings").small().icon(IconName::Settings2)
-                        .label("网络诊断设置").disabled(self.exiting)
+            let search = row()
+                .flex_wrap()
+                .child(div().flex_1().min_w(rems(13.)).child(
+                    Input::new(&center.network_keyword)
+                        .small()
+                        .prefix(icon(IconName::Search))
+                        .aria_label("搜索网络请求")
+                        .cleanable(true)
+                        .disabled(self.exiting),
+                ))
+                .child(
+                    Button::new("network-log-settings")
+                        .small()
+                        .icon(IconName::Settings2)
+                        .label("网络诊断设置")
+                        .disabled(self.exiting)
                         .on_click(cx.listener(|ui, _, window, cx| {
                             ui.reset_setting_search(window, cx);
                             ui.setting_group = "日志";
                             ui.log_section = "网络诊断";
                             ui.navigate(Page::Settings, window, cx);
-                        }))))
+                        })),
+                );
+            let filters = card(p)
+                .p_3()
+                .gap_2()
+                .flex_shrink_0()
+                .child(search)
                 .when_some(network_hint(&self.config), |view, hint| {
                     view.child(text(hint).text_xs().text_color(p.amber).flex_shrink_0())
-                })
+                });
+            return view
+                .child(header(format!("{} 条日志", center.live_rows.len())).child(self.log_follow_control(p, cx)))
+                .child(filters)
                 .child(panel.child(list_corner_mask(p)));
         }
         if self.page == Page::LogCenter {
@@ -1279,16 +1306,7 @@ impl LotteryApp {
                 panel.child(self.logs(p, cx))
             };
             return view
-                .child(
-                    row()
-                        .gap_2()
-                        .flex_shrink_0()
-                        .flex_wrap()
-                        .child(tabs)
-                        .child(text(count).text_xs().text_color(p.muted))
-                        .child(div().flex_1())
-                        .child(self.log_follow_control(p, cx)),
-                )
+                .child(header(count).child(self.log_follow_control(p, cx)))
                 .child(self.log_filters(self.exiting, cx))
                 .when_some(hint, |view, (message, color)| {
                     view.child(text(message).text_xs().text_color(color).flex_shrink_0())
@@ -1327,14 +1345,7 @@ impl LotteryApp {
             }
             archive_warning(&self.config, center.history.category).map(str::to_owned)
         });
-        view.child(
-            row()
-                .gap_2()
-                .flex_shrink_0()
-                .flex_wrap()
-                .child(tabs)
-                .child(text(status).text_xs().text_color(p.muted)),
-        )
+        view.child(header(status))
         .when_some(warning, |view, message| {
             view.child(
                 text(message.clone())

@@ -5,6 +5,11 @@ use rusqlite::{params, Connection, TransactionBehavior};
 use std::path::Path;
 
 pub(crate) const PAGE_SIZE: usize = 12;
+pub(crate) fn eligible(record: &Record) -> bool {
+    record.kind == "anchor" && record.status == "win"
+}
+
+const CLAIMABLE: &str = "r.status='win' AND r.kind='anchor'";
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS lottery_claims(
     uid TEXT NOT NULL, room TEXT NOT NULL, kind TEXT NOT NULL, lot TEXT NOT NULL,
     stage INTEGER NOT NULL CHECK(stage BETWEEN 0 AND 3), note TEXT NOT NULL,
@@ -100,7 +105,7 @@ fn query_parts(db: &Connection) -> Result<(String, String, &'static str)> {
         ("", "0", "''")
     };
     let select = format!("SELECT r.payload,{stage},{note},r.uid,r.room,r.kind,r.lot,r.seq");
-    let from = format!("FROM lottery_records r {join} WHERE r.status='win'");
+    let from = format!("FROM lottery_records r {join} WHERE {CLAIMABLE}");
     Ok((select, from, stage))
 }
 
@@ -115,7 +120,7 @@ fn read_page(db: &Connection, filter: Option<Stage>, page: usize) -> Result<Clai
         tx.query_row(&format!("SELECT count(*) {from}"), [code], |row| row.get(0))?
     } else {
         tx.query_row(
-            "SELECT count(*) FROM lottery_records WHERE status='win'",
+            &format!("SELECT count(*) FROM lottery_records r WHERE {CLAIMABLE}"),
             [],
             |row| row.get(0),
         )?
@@ -140,7 +145,7 @@ fn read_page(db: &Connection, filter: Option<Stage>, page: usize) -> Result<Clai
 fn read_entry(row: &rusqlite::Row<'_>) -> Result<Entry> {
     let record: Record = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
     ensure!(
-        record.status == "win"
+        eligible(&record)
             && record.uid.to_string() == row.get_ref(3)?.as_str()?
             && record.room.to_string() == row.get_ref(4)?.as_str()?
             && record.kind == row.get_ref(5)?.as_str()?
@@ -246,7 +251,7 @@ mod tests {
         Record {
             uid: u64::MAX,
             room: u64::MAX,
-            kind: "red".into(),
+            kind: "anchor".into(),
             id,
             title: "奖品".into(),
             status: "win".into(),
@@ -260,6 +265,7 @@ mod tests {
     #[test]
     fn old_db_pages_include_only_wins_and_clamp_after_processing() -> Result<()> {
         let mut rows: Vec<_> = (0..=PAGE_SIZE as u64).map(win).collect();
+        rows.push(Record { kind: "red".into(), ..win(0) });
         rows.push(Record {
             status: "lose".into(),
             ..win(99)
@@ -289,6 +295,23 @@ mod tests {
             "已到账"
         );
         verify(&db)
+    }
+
+    #[test]
+    fn legacy_red_claim_is_preserved_but_not_listed() -> Result<()> {
+        let red = Record { kind: "red".into(), ..win(7) };
+        let db = database(&[red, win(7)])?;
+        super::ensure_schema(&db)?;
+        db.execute_batch("INSERT INTO lottery_claims SELECT uid,room,kind,lot,1,'旧备注'
+                          FROM lottery_records WHERE kind='red'")?;
+        let all = read_page(&db, None, 0)?;
+        assert_eq!((all.total, all.rows.len()), (1, 1));
+        assert_eq!(all.rows[0].record.kind, "anchor");
+        assert_eq!(all.rows[0].claim, Claim::default());
+        assert_eq!(read_page(&db, Some(Stage::Waiting), 0)?.total, 0);
+        let note: String = db.query_row("SELECT note FROM lottery_claims", [], |r| r.get(0))?;
+        assert_eq!(note, "旧备注");
+        Ok(())
     }
 
     #[test]
@@ -419,7 +442,7 @@ mod tests {
                 ..key.clone()
             },
             Record {
-                kind: "anchor".into(),
+                kind: "red".into(),
                 ..key.clone()
             },
             win(1),
@@ -433,7 +456,15 @@ mod tests {
         write(&mut db, &old, &draft)?;
         assert_eq!(read_page(&db, Some(Stage::Waiting), 0)?.total, 1);
         for other in &rows[1..] {
-            assert_eq!(current(&db, other)?.claim, Claim::default());
+            if other.kind == "red" {
+                assert!(!super::eligible(other));
+                assert!(current(&db, other).is_err());
+                let mut stale = old.clone();
+                stale.record = other.clone();
+                assert!(write(&mut db, &stale, &draft).is_err());
+            } else {
+                assert_eq!(current(&db, other)?.claim, Claim::default());
+            }
         }
         assert!(write(&mut db, &old, &Claim::default()).is_err());
         save(
@@ -456,7 +487,7 @@ mod tests {
         .is_err());
         assert_eq!(current(&db, &key)?.claim, draft);
         write(&mut db, &latest, &Claim::default())?;
-        assert_eq!(read_page(&db, Some(Stage::Pending), 0)?.total, rows.len());
+        assert_eq!(read_page(&db, Some(Stage::Pending), 0)?.total, rows.len() - 1);
         save(
             &mut db,
             &[Record {

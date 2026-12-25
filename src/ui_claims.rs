@@ -71,12 +71,28 @@ struct Panel {
     list: Option<ClaimPage>,
     scroll: ScrollHandle,
     editor: Option<Editor>,
+    discard_warning: bool,
     busy: bool,
     error: Option<String>,
     saved: bool,
 }
 
 impl Panel {
+    // Esc 和取消按钮只退出当前编辑层；只有详情直达时才关闭整个跟进弹窗。
+    fn cancel_edit(&mut self) -> bool {
+        if self.busy {
+            return false;
+        }
+        if self.direct {
+            return true;
+        }
+        self.editor = None;
+        self.discard_warning = false;
+        self.selected = None;
+        self.error = None;
+        false
+    }
+
     fn select_row(&mut self, index: usize, seq: i64) -> bool {
         if self.busy || self.editor.is_some() || self.selected.is_some() {
             return false;
@@ -96,6 +112,7 @@ impl Panel {
     // 返回值只表示是否需刷新列表，失败时必须留住原草稿而不是重读覆盖。
     fn finish_save(&mut self, result: Result<()>) -> Option<(Option<Stage>, usize)> {
         self.busy = false;
+        self.discard_warning = false;
         match result {
             Err(err) => {
                 // 失败时保留原始版本、所选进度和输入实体，重试仍需检查并发修改。
@@ -137,13 +154,31 @@ pub(in crate::ui) fn open(
         let panel = state.borrow();
         let max_height = window.viewport_size().height * 0.54;
         let dialog = dialog
-            .title("中奖跟进")
+            .title("天选中奖跟进")
             .width((cx.theme().font_size * 46.).min(window.viewport_size().width * 0.92));
         if let Some(editor) = &panel.editor {
-            // 编辑期间只允许显式放弃草稿。提交时同时锁定输入和退出操作。
+            let cancel = state.clone();
             return dialog
                 .close_button(false)
-                .keyboard(false)
+                .keyboard(!panel.busy)
+                .on_ok(|_, _, _| false)
+                .on_cancel(move |_, w, cx| {
+                    let mut panel = cancel.borrow_mut();
+                    if panel.busy {
+                        return false;
+                    }
+                    let Some(editor) = &panel.editor else { return false };
+                    if editor.stage != editor.original.claim.stage
+                        || editor.note.read(cx).value().as_str() != editor.original.claim.note
+                    {
+                        panel.discard_warning = true;
+                        w.refresh();
+                        return false;
+                    }
+                    let close = panel.cancel_edit();
+                    if !close { w.refresh(); }
+                    close
+                })
                 .overlay_closable(false)
                 .child(dialog_scroll_area(
                     "claim-editor",
@@ -153,6 +188,9 @@ pub(in crate::ui) fn open(
                 ))
                 .when_some(panel.error.clone(), |d, msg| {
                     d.child(text(msg).text_sm().text_color(p.danger))
+                })
+                .when(panel.discard_warning && !panel.busy, |d| {
+                    d.child(text("有未保存的更改。请保存，或点击「取消编辑」放弃更改。").text_sm())
                 })
                 .footer(editor_footer(&state, &panel, host.clone()));
         }
@@ -171,7 +209,7 @@ pub(in crate::ui) fn open(
                     if panel.filter.is_some() {
                         "可切换到「全部」查看其他状态。"
                     } else {
-                        "本机账本中确认中奖的记录会显示在这里。"
+                        "这里只显示已确认中奖的天选记录，红包无需跟进。"
                     },
                     IconName::Trophy,
                     p,
@@ -595,17 +633,9 @@ fn editor_footer(state: &Handle, panel: &Panel, host: ClaimsHost) -> Div {
                 .label("取消编辑")
                 .disabled(panel.busy)
                 .on_click(move |_, w, cx| {
-                    let mut panel = cancel.borrow_mut();
-                    if panel.busy {
-                        return;
-                    }
-                    if panel.direct {
-                        drop(panel);
+                    if cancel.borrow_mut().cancel_edit() {
                         w.close_dialog(cx);
                     } else {
-                        panel.editor = None;
-                        panel.selected = None;
-                        panel.error = None;
                         w.refresh();
                     }
                 }),
@@ -635,7 +665,7 @@ pub(in crate::ui) fn check_restore_rejects_reads(
     let record = Record {
         uid: 42,
         room: 8,
-        kind: "red".into(),
+        kind: "anchor".into(),
         id: 1,
         title: "奖品".into(),
         status: "win".into(),
@@ -690,11 +720,24 @@ mod tests {
     use super::{Claim, ClaimPage, Entry, Panel, Record, Stage};
 
     #[test]
+    fn cancel_returns_to_original_page_or_closes_direct_entry_unless_saving() {
+        let mut panel = Panel { page: 3, filter: Some(Stage::Waiting), error: Some("旧错误".into()), ..Default::default() };
+        assert!(!panel.cancel_edit());
+        assert_eq!((panel.page, panel.filter), (3, Some(Stage::Waiting)));
+        assert!(panel.error.is_none());
+        panel.direct = true;
+        panel.busy = true;
+        assert!(!panel.cancel_edit());
+        panel.busy = false;
+        assert!(panel.cancel_edit());
+    }
+
+    #[test]
     fn failed_save_keeps_selection_until_retry_and_refreshes_only_the_original_list() {
         let record = Record {
             uid: 42,
             room: 8,
-            kind: "red".into(),
+            kind: "anchor".into(),
             id: 1,
             title: "奖品".into(),
             status: "win".into(),

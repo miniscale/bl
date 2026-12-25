@@ -40,12 +40,12 @@ impl Palette {
     pub fn for_mode(dark: bool, accent: Hsla, tint: Hsla) -> Self {
         let tone = |light, night| rgb(if dark { night } else { light }).into();
         Self {
-            bg: tone(0xeff3f8, 0x10141c),
-            panel: tone(0xffffff, 0x1a202c),
-            soft: tone(0xf5f7fa, 0x252e3d),
-            ink: tone(0x172235, 0xf2f5fb),
-            muted: tone(0x526078, 0xb8c5d9),
-            line: tone(0xd9e1ec, 0x394659),
+            bg: tone(0xf3f5f9, 0x10131a),
+            panel: tone(0xffffff, 0x1b202a),
+            soft: tone(0xf5f7fb, 0x262d3a),
+            ink: tone(0x182033, 0xf3f5fa),
+            muted: tone(0x53617a, 0xbac6da),
+            line: tone(0xe0e5ef, 0x353f52),
             accent,
             tint,
             green: tone(0x106a50, 0x69dfb5),
@@ -68,7 +68,7 @@ impl Palette {
 
     pub fn segment(self, button: Button, selected: bool) -> Button {
         button.ghost().small().rounded_md().toggled(selected)
-            .when(selected, |b| b.bg(self.tint).text_color(self.accent))
+            .when(selected, |b| b.bg(self.tint).text_color(self.accent).font_weight(gpui_kit::FontWeight::SEMIBOLD))
             .when(!selected, |b| b.text_color(self.muted))
     }
 

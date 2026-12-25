@@ -71,6 +71,7 @@ impl Runner {
                 // 先核验并维护账本，失败时直接退出，避免在缺少防重记录的情况下启动网络工作。
                 let mut ledger=Ledger::prepare(&crate::store::dir(),&initial,recovered,true).context("参与记录校验失败，已阻止启动监控")?;
                 ledger.attach_view(runtime_view.clone());
+                ledger.reconcile_logged_draws(&runtime_view).context("恢复已保存的开奖名单状态失败")?;
                 if flag.load(Ordering::Relaxed) {return Ok(());}
                 event_log(&runtime_view,LogEvent::Monitor,"账本已确认，正在验证账号并连接房间");
                 run_background(run(runtime_config.clone(),api,ledger,flag.clone(),runtime_view.clone(),requests))

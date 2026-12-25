@@ -379,6 +379,7 @@ pub(super) fn panel(
         .when_some(recent, |panel, (live, offline)| {
             panel.child(
                 row()
+                    .id("room-stream-recent")
                     .gap_2()
                     .border_b_1()
                     .border_color(p.line)

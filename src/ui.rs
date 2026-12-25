@@ -110,6 +110,36 @@ enum AccountTab {
     Json,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum DisplaySection {
+    #[default]
+    Appearance,
+    Window,
+    Startup,
+    Player,
+    History,
+}
+
+impl DisplaySection {
+    const TABS: [(Self, &'static str); 5] = [
+        (Self::Appearance, "外观与排版"),
+        (Self::Window, "窗口尺寸"),
+        (Self::Startup, "启动与托盘"),
+        (Self::Player, "直播间打开方式"),
+        (Self::History, "刷新与历史"),
+    ];
+
+    fn for_key(key: &str) -> Self {
+        match key {
+            "window_width" | "window_height" | "start_maximized" => Self::Window,
+            "start_with_windows" | "start_to_tray" | "auto_start_monitor" | "close_to_tray" => Self::Startup,
+            "room_open_mode" | "room_open_program" => Self::Player,
+            "ui_refresh_seconds" | "history_display_limit" | "history_retention_days" => Self::History,
+            _ => Self::Appearance,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Dashboard,
@@ -570,6 +600,8 @@ struct LotteryApp {
     changed_only: bool,
     custom_only: bool,
     log_section: &'static str,
+    display_section: DisplaySection,
+    history_tools_open: [bool; 2],
     editors: Vec<SettingEditor>,
     saved_fields: Vec<String>,
     accent_picker: Entity<ColorPickerState>,
@@ -1147,6 +1179,8 @@ impl LotteryApp {
             changed_only: false,
             custom_only: false,
             log_section: settings::LOG_SECTIONS[0],
+            display_section: DisplaySection::default(),
+            history_tools_open: [false; 2],
             editors,
             saved_fields,
             accent_picker,
@@ -1239,7 +1273,8 @@ impl LotteryApp {
             let mut ledger = crate::ledger::Ledger::prepare(&store::dir(), &config, None, false)
                 .context("恢复参与记录失败，启动监控时将重新校验")?;
             ledger.restore_hosts(&shared, &config.rooms);
-            ledger.attach_view(shared);
+            ledger.attach_view(shared.clone());
+            ledger.reconcile_logged_draws(&shared).context("恢复已保存开奖名单状态失败")?;
             Ok::<_, anyhow::Error>(ledger)
         });
         cx.spawn(async move |weak, cx| {
@@ -1669,15 +1704,8 @@ impl LotteryApp {
         self.report(result, "房间已添加", cx);
     }
     fn sync_wall_rooms(&mut self, cx: &mut Context<Self>) {
-        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if self.wall_rooms_revision == Some(shared.rooms_revision) {
-            return;
-        }
-        self.wall_rooms_revision = Some(shared.rooms_revision);
-        let rooms = shared.rooms.clone();
-        drop(shared);
         self.medal_panel.update(cx, |panel, cx| {
-            panel.set_monitored_rooms(&self.config.rooms, &rooms, cx)
+            panel.sync_monitored_rooms(&self.config.rooms, &self.shared, &mut self.wall_rooms_revision, cx)
         });
     }
 

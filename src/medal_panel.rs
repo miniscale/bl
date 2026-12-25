@@ -143,7 +143,7 @@ struct MonitoredRooms {
 }
 
 impl MonitoredRooms {
-    fn update(&mut self, rooms: &[u64], snapshots: &[crate::model::RoomSnapshot]) -> bool {
+    fn sync_identities(&mut self, rooms: &[u64], snapshots: &[crate::model::RoomSnapshot]) -> bool {
         // 标题、开播状态等频繁变化，不参与配置身份比较。
         let identities = snapshots.iter().map(|s| (s.source, s.id, s.anchor));
         if self.sources == rooms && self.identities.iter().copied().eq(identities.clone()) {
@@ -152,7 +152,11 @@ impl MonitoredRooms {
         rooms.clone_into(&mut self.sources);
         self.identities.clear();
         self.identities.extend(identities);
-        let configured: HashSet<_> = rooms.iter().copied().filter(|&id| id != 0).collect();
+        true
+    }
+
+    fn rebuild(&mut self, medals: &[Medal]) {
+        let configured: HashSet<_> = self.sources.iter().copied().filter(|&id| id != 0).collect();
         self.anchors.clear();
         self.unresolved.clear();
         self.unresolved.extend(configured.iter().map(|&id| (id, 0)));
@@ -169,7 +173,7 @@ impl MonitoredRooms {
                 self.unresolved.remove(&id);
             }
         }
-        true
+        self.count_links(medals);
     }
 
     // 仅在配置身份或墙行变化时统计。缓存房号可能被重用，无法唯一定位时不打标。
@@ -582,9 +586,15 @@ impl MedalPanel {
     pub fn set_room_opener(&mut self, opener: crate::room_open::RoomOpener) {
         self.room_opener = opener;
     }
-    pub(crate) fn set_monitored_rooms(&mut self, rooms: &[u64], snapshots: &[crate::model::RoomSnapshot], cx: &mut Context<Self>) {
-        if !self.monitored.update(rooms, snapshots) { return; }
-        self.monitored.count_links(&self.view.medals);
+    pub(crate) fn sync_monitored_rooms(&mut self, rooms: &[u64], shared: &crate::model::Shared,
+        revision: &mut Option<u64>, cx: &mut Context<Self>) {
+        // 锁内只比较和复制数字身份；不克隆标题、昵称和开播时间，也不在锁内遍历勋章墙。
+        let state = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if *revision == Some(state.rooms_revision) { return; }
+        *revision = Some(state.rooms_revision);
+        if !self.monitored.sync_identities(rooms, &state.rooms) { return; }
+        drop(state);
+        self.monitored.rebuild(&self.view.medals);
         self.search_cache.get_mut().key = None;
         if self.monitor_filter != MonitorFilter::All {
             self.selection.cancel_drag();
@@ -2002,12 +2012,6 @@ impl MedalPanel {
         bar = bar.child(chip(format!("已保存 {saved}"), c.muted, c));
         bar = bar.child(chip(format!("直播中 {live}"), c.green, c));
         bar = bar.child(chip(format!("今日未获取 {no_feed}"), c.amber, c));
-        if self.view.auto_like_enabled() {
-            bar = bar.child(chip("进入时自动点赞已开启", c.amber, c));
-        }
-        if self.view.sync_details {
-            bar = bar.child(chip("刷新时同步明细", c.blue, c));
-        }
         measured_group("header-summary", bar)
     }
 
@@ -2061,15 +2065,13 @@ impl MedalPanel {
                 .on_click(cx.listener(|panel, _, _, cx| {
                     panel.toggle_pause(cx)
                 }));
-            bar = bar.child(pause);
+            let stop = Button::new("medal-stop")
+                .small()
+                .label("停止")
+                .tooltip("取消本批未发送的请求，等待已发送的请求返回。\n想稍后继续同一批，请点「暂停」。")
+                .on_click(cx.listener(|panel, _, _, cx| panel.stop(cx)));
+            bar = bar.child(row().gap_1().child(pause).child(stop));
         }
-        let stop = Button::new("medal-stop")
-            .small()
-            .label("停止")
-            .tooltip("取消本批未发送的请求，等待已发送的请求返回。\n想稍后继续同一批，请点「暂停」。")
-            .disabled(self.runner.is_none())
-            .on_click(cx.listener(|panel, _, _, cx| panel.stop(cx)));
-        bar = bar.child(stop);
         measured_group("header-actions", bar)
     }
 
@@ -2077,7 +2079,7 @@ impl MedalPanel {
         let mut bar = row().flex_wrap().items_center().gap_2();
         let scope = self.scope_controls(visible_selected, hidden_selected, c, cx);
         bar = bar.child(measured_group("header-scope", scope));
-        let mut danmaku = row().flex_1().min_w(px(400.)).flex_wrap().gap_2();
+        let mut danmaku = row().flex_1().min_w(px(360.)).flex_wrap().gap_2();
         danmaku = danmaku.child(label("任务弹幕").text_xs().text_color(c.muted));
         danmaku = danmaku.child(div().flex_1().min_w(px(180.)).child(
             Input::new(&self.message).small().aria_label("任务弹幕内容").disabled(disabled),
@@ -2097,9 +2099,11 @@ impl MedalPanel {
     }
 
     fn wall_auto(&self, locked: bool, saved: usize, c: Colors, cx: &mut Context<Self>) -> Div {
-        let mut bar = row().flex_wrap().gap_2().items_center().text_sm();
-        bar = bar.child(label("自动任务设置").text_xs().text_color(c.muted));
+        let mut bar = row().flex_wrap().gap_2().items_center().text_sm()
+            .border_t_1().border_color(c.line).pt_1();
+        bar = bar.child(label("自动任务").text_xs().text_color(c.muted));
         let auto_like = Checkbox::new("medal-auto-like")
+            .small()
             .label("进入或查到开播时自动点赞")
             .checked(self.view.auto_like_enabled())
             .tooltip("仅对本账号已保存的主播生效。查询到最新开播状态或进入勋章墙时，跳过今日已完成的点赞。30 秒内重复进入不触发。")
@@ -2107,6 +2111,7 @@ impl MedalPanel {
             .on_change(cx.listener(|panel, value: &bool, _, cx| panel.set_options(*value, panel.view.sync_details, cx)));
         bar = bar.child(auto_like);
         let sync = Checkbox::new("medal-sync-details")
+            .small()
             .label("刷新时同步明细")
             .checked(self.view.sync_details)
             .tooltip("刷新时查询全部已勾选且上次储存亲密度大于 0 的主播，不受手动任务范围限制。")
@@ -2114,6 +2119,7 @@ impl MedalPanel {
             .on_change(cx.listener(|panel, value: &bool, _, cx| panel.set_options(panel.view.auto_like, *value, cx)));
         bar = bar.child(sync);
         let danmaku = Checkbox::new("medal-auto-danmaku")
+            .small()
             .label("自动弹幕")
             .checked(self.view.auto_danmaku_enabled)
             .tooltip("开启即保存上方弹幕和时长。下次启动及北京时间跨天时检查已保存名单，按任务缺口自动发送，无需逐次确认。关闭不保存草稿。")
@@ -2122,7 +2128,7 @@ impl MedalPanel {
                 if *value { panel.save_danmaku_options(true, cx); }
                 else { panel.save_change(CacheChange::DisableDanmaku, cx); }
             }));
-        let settings = row().items_center().gap_1().child(danmaku).child(label("离线满"))
+        let settings = row().items_center().flex_wrap().gap_1().child(danmaku).child(label("离线满"))
             .child(div().w(px(68.)).child(Input::new(&self.danmaku_offline).small()
                 .aria_label("自动弹幕离线时长（分钟）").disabled(locked || self.preview)))
             .child(label("分钟"));
@@ -2194,6 +2200,7 @@ impl MedalPanel {
         let total = visible.len();
         let display_toggle = div().flex_shrink_0().child(
             Checkbox::new("medal-show-task-details")
+                .small()
                 .label("显示任务进度与提示")
                 .checked(self.show_task_details)
                 .on_change(cx.listener(|panel, value: &bool, _, cx| {
@@ -2202,6 +2209,7 @@ impl MedalPanel {
         );
         let completed_toggle = div().flex_shrink_0().child(
             Checkbox::new("medal-hide-completed-task-progress")
+                .small()
                 .label("隐藏已完成的点赞和弹幕进度")
                 .checked(self.hide_completed_task_progress)
                 .on_change(cx.listener(|panel, value: &bool, _, cx| {
@@ -2235,10 +2243,11 @@ impl MedalPanel {
                 }));
             filters = filters.child(button);
         }
-        filters = filters.child(label("监控配置").text_xs().text_color(c.muted));
-        for (mode, title) in [(MonitorFilter::All, "不限"), (MonitorFilter::Added, "仅看已添加"), (MonitorFilter::Missing, "仅看未添加")] {
+        let mut monitor = row().flex_wrap().gap_1()
+            .child(label("监控配置").text_xs().text_color(c.muted));
+        for (mode, title) in [(MonitorFilter::All, "不限"), (MonitorFilter::Added, "已添加"), (MonitorFilter::Missing, "未添加")] {
             let active = self.monitor_filter == mode;
-            filters = filters.child(c.segment(Button::new(("medal-monitor-filter", mode as usize)), active)
+            monitor = monitor.child(c.segment(Button::new(("medal-monitor-filter", mode as usize)), active)
                 .compact().label(title)
                 .tooltip("已监控表示已添加到监控配置，不代表正在运行。未匹配到配置的勋章归入未添加。")
                 .on_click(cx.listener(move |panel, _, _, cx| {
@@ -2246,10 +2255,12 @@ impl MedalPanel {
                     panel.filter_changed(cx);
                 })));
         }
-        filters = filters.child(label(format!("显示 {total} / {}", self.view.medals.len())).ml_auto().text_xs().text_color(c.muted));
+        filters = filters.child(monitor)
+            .child(label(format!("显示 {total} / {}", self.view.medals.len())).ml_auto().text_xs().text_color(c.muted));
         let mut card = c.panel_frame(col()).flex_shrink_0().gap_1().p_2();
         card = card.child(filters);
-        card = card.child(self.highlight_controls(c, locked, cx));
+        card = card.child(self.highlight_controls(c, locked, cx)
+            .child(display_toggle.ml_auto()).child(completed_toggle));
         let mut controls = row().flex_shrink_0().flex_wrap().gap_2();
         controls = controls.child(div().flex_1().min_w(px(160.)).child(
             Input::new(&self.search).small().aria_label("搜索勋章墙").cleanable(true)
@@ -2262,7 +2273,6 @@ impl MedalPanel {
             .tooltip("勾选符合当前分类和搜索条件的所有主播，包括屏幕下方的结果。\n保留其他勾选。")
             .disabled(locked || total == 0)
             .on_click(cx.listener(|p, _, _, cx| p.select_visible(true, cx)));
-        controls = controls.child(select);
         let deselect = Button::new("medal-deselect-visible")
             .small()
             .compact()
@@ -2270,7 +2280,6 @@ impl MedalPanel {
             .tooltip("取消勾选当前分类和搜索结果中的所有主播。其他勾选保持不变。")
             .disabled(locked || total == 0)
             .on_click(cx.listener(|p, _, _, cx| p.select_visible(false, cx)));
-        controls = controls.child(deselect);
         let save = Button::new("medal-save-selection")
             .small()
             .primary()
@@ -2279,9 +2288,7 @@ impl MedalPanel {
             .tooltip("记住本账号的全部勾选，下次打开时恢复。\n保存空名单后，下次也不会自动勾选直播中的主播。")
             .disabled(locked)
             .on_click(cx.listener(|p, _, _, cx| p.save_selection(cx)));
-        controls = controls.child(save);
-        controls = controls.child(display_toggle);
-        controls = controls.child(completed_toggle);
+        controls = controls.child(row().flex_wrap().gap_1().child(select).child(deselect).child(save));
         let view_switch = ui_layout::view_switch(
             "medal-view-mode",
             mode,
@@ -2513,10 +2520,10 @@ mod tests {
             RoomSnapshot { source: 55, id: 55, anchor: 5, ..Default::default() },
         ];
         let mut rooms = MonitoredRooms::default();
-        assert!(rooms.update(&[0, 7, 8], &snapshots));
-        rooms.count_links(&view.medals);
+        assert!(rooms.sync_identities(&[0, 7, 8], &snapshots));
+        rooms.rebuild(&view.medals);
         snapshots[0].title = "新标题".into();
-        assert!(!rooms.update(&[0, 7, 8], &snapshots));
+        assert!(!rooms.sync_identities(&[0, 7, 8], &snapshots));
         let mut search = SearchCache::default();
         assert_eq!(*search.filtered(&view, Filter::All, 1, "", Added, &rooms), [0, 2]);
         assert_eq!(*search.filtered(&view, Filter::All, 1, "", Missing, &rooms), [1, 3, 4]);
@@ -2524,8 +2531,8 @@ mod tests {
         assert_eq!(*search.filtered(&view, Filter::Selected, 1, "9", Missing, &rooms), [1]);
         assert_eq!(*search.filtered(&view, Filter::All, 1, "UID:9", All, &rooms), [0]);
         assert_eq!(view.selected, [9, 99].into());
-        assert!(rooms.update(&[42], &snapshots));
-        rooms.count_links(&view.medals);
+        assert!(rooms.sync_identities(&[42], &snapshots));
+        rooms.rebuild(&view.medals);
         assert!(rooms.contains(&view.medals[1]));
         assert!(!rooms.contains(&view.medals[0]));
         let duplicates = [view.medals[1].clone(), Medal { anchor: 10, cached_room: Some(42), ..Default::default() }];
