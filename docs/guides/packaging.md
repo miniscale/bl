@@ -42,9 +42,9 @@ package.cmd -IsccPath "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 
 1. 安装 Rust MSVC 工具链和 Inno Setup，读取 `Cargo.toml` 的 `[package].version` 作为版本号。
 2. 运行 `package.cmd`：先执行 `cargo test --locked` 与 Release 构建、管理员/DPI 清单校验，再生成便携 ZIP、安装版安装包与 SHA-256 校验文件。
-3. 上传工作流构建产物，并创建或更新标签为 `v<版本>` 的 GitHub Release，附上上述三个文件；发布说明取自 `CHANGELOG.md` 中对应版本的段落。
+3. 在同一台 Windows 运行器上核对提交、版本、文件清单、长度和 SHA-256，直接将上述三个附件上传至 `v<版本>` 的 GitHub Release，不经过 Actions Artifact 存储。发布说明取自 `CHANGELOG.md` 中对应版本的段落。
 
-同一版本的 Release 只能由指向同一提交的运行更新；如果版本已绑定其他提交，发布会拒绝覆盖。中间 Artifact 保留一天，成功发布后由独立任务删除。发布使用该任务的内置 `GITHUB_TOKEN`（`contents: write`）。
+同一版本的 Release 只能由指向同一提交的运行更新；如果版本已绑定其他提交，发布会拒绝覆盖。构建和发布共用有 `contents: write` 权限的任务，不再具备独立任务的权限隔离。仅允许可信变更进入 `main`；检出不持久化凭据，Windows 任务仅在发布步骤显式设置 `GH_TOKEN`。
 
 公开期间，即使 README 为空，所有公开分支和历史仍可访问。请勿强制取消负责恢复私有的准备运行；如果 runner 丢失、令牌失效或 GitHub API 不可用，需在仓库 Settings 中手动恢复私有。公开状态下创建的新运行是否使用免费计算额度，需结合账户账单验证；仓库恢复私有后，同仓库的 Release 也不再公开下载。
 
