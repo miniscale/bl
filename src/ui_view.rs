@@ -1296,6 +1296,10 @@ impl LotteryApp {
         let entering_medals = self.page != page && page == Page::Medals;
         let entering_account = self.page != page && page == Page::Account;
         if self.page != page {
+            if self.in_standby() {
+                // 点击通知跳出极简页后，再次进入工具时不要意外回到极简模式。
+                self.tools_tab = 0;
+            }
             self.pending_medal_detail = None;
             self.pending_medal_room_lookup = None;
             if self.page == Page::Account {
@@ -2183,7 +2187,10 @@ impl LotteryApp {
 
     fn tools_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut tabs = row().flex_wrap().gap_2();
-        for (index, title) in ["资源与诊断", "计划与提醒", "统计与维护", "配置方案"].into_iter().enumerate() {
+        if self.in_standby() {
+            return self.standby_view(cx);
+        }
+        for (index, title) in ["资源与诊断", "计划与提醒", "统计与维护", "配置方案", "连接健康", "极简挂机"].into_iter().enumerate() {
             tabs = tabs.child(Button::new(("tools-tab", index)).label(title)
                 .toggled(self.tools_tab == index)
                 .on_click(cx.listener(move |ui, _, _, cx| {
@@ -2198,7 +2205,8 @@ impl LotteryApp {
             1 => self.automation_view(window, cx),
             2 => self.insights_view(window, cx),
             3 => self.profiles_view(window, cx),
-            _ => self.resources_view(window, cx),
+            4 => self.connections_view(window, cx),
+            _ => col().gap_3().child(self.performance_controls(cx)).child(self.resources_view(window, cx)),
         };
         // 统计页已有独立滚动区，需要父容器提供确定高度。
         col().w_full().gap_3()
@@ -4529,7 +4537,7 @@ impl Render for LotteryApp {
                 .min_h_0()
                 .items_stretch()
                 .gap_0()
-                .child(self.sidebar(p, short, room_count, cx))
+                .when(!self.in_standby(), |body| body.child(self.sidebar(p, short, room_count, cx)))
                 .child(
                     col()
                         .flex_1()

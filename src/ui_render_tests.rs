@@ -281,12 +281,19 @@ fn hidden_room_batch_selection() {
                     let _ = handle.update(cx, |_, window, cx| {
                         app.update(cx, |ui, cx| ui.refresh(window, cx));
                         check_room_batch_selection(&app, window, cx);
-                        for tab in 0..4 {
+                        for tab in 0..6 {
                             app.update(cx, |ui, cx| {
                                 ui.tools_tab = tab;
                                 ui.navigate(Page::Tools, window, cx);
                                 ui.tick_automation(cx);
                                 ui.tick_resources(cx);
+                                ui.tick_connections(cx);
+                                ui.tick_performance();
+                                assert_eq!(ui.in_standby(), tab == 5);
+                                if tab == 5 {
+                                    assert!(ui.display_interval() >= 10);
+                                    assert!(ui.logs.is_empty() && ui.rooms.is_empty());
+                                }
                             });
                             window.refresh();
                             window.draw(cx).clear(cx);

@@ -50,6 +50,12 @@ mod preview;
 mod room_batch;
 #[path = "ui_resources.rs"]
 mod resources;
+#[path = "ui_performance.rs"]
+mod performance;
+#[path = "ui_connections.rs"]
+mod connections;
+#[path = "ui_recovery.rs"]
+mod recovery;
 #[path = "ui_automation.rs"]
 mod automation;
 #[path = "ui_insights.rs"]
@@ -653,6 +659,10 @@ struct LotteryApp {
     rooms: Vec<RoomSnapshot>,
     room_rows_cache: Option<(bool, Rc<Vec<crate::room_filter::RoomRow>>)>,
     resources: resources::Resources,
+    performance: performance::Performance,
+    connections: connections::Connections,
+    exit_summary: String,
+    restore_summary: String,
     automation: automation::Automation,
     insights: insights::Insights,
     profiles: profiles::Profiles,
@@ -705,6 +715,9 @@ struct LotteryApp {
 /// 正式启动恢复配置和历史，预览仅构造内存样例；异步建窗错误在事件循环返回后上抛。
 pub fn run() -> Result<()> {
     let is_preview = std::env::args().any(|argument| argument == "--preview");
+    let mut recovery = recovery::Recovery::begin(is_preview);
+    let interrupted = recovery.interrupted();
+    let exit_summary = recovery.status();
     let mut log_worker = None;
     let (config, shared, mut initial_feedback) = if is_preview {
         preview::sample()
@@ -734,6 +747,13 @@ pub fn run() -> Result<()> {
         if let Err(error) = crate::startup::apply(config.start_with_windows) {
             initial_feedback = Some(format!("同步 Windows 登录启动任务失败：{error:#}"));
         }
+    }
+    if interrupted {
+        let mut message = format!("{exit_summary} 本次启动保持暂停，请核对运行工具中的恢复摘要。");
+        if let Some(previous) = initial_feedback.take() {
+            message.push_str(&previous);
+        }
+        initial_feedback = Some(message);
     }
     // 预览默认不创建托盘，只有显式 --preview-tray 才用离线数据验证真实托盘生命周期。
     let tray = if is_preview && !std::env::args().any(|argument| argument == "--preview-tray") {
@@ -798,7 +818,7 @@ pub fn run() -> Result<()> {
                 cx,
                 move |window, cx| {
                     cx.new(|cx| {
-                        LotteryApp::new(
+                        let mut ui = LotteryApp::new(
                             config,
                             shared,
                             tray,
@@ -806,7 +826,14 @@ pub fn run() -> Result<()> {
                             initial_feedback,
                             window,
                             cx,
-                        )
+                        );
+                        // 初始化回调尚未返回，异步账本结果和第一轮定时器均不能先于此处执行。
+                        ui.exit_summary = exit_summary;
+                        if interrupted {
+                            ui.restore.cancel_auto_start();
+                            ui.automation.hold_current_window();
+                        }
+                        ui
                     })
                 },
             );
@@ -828,7 +855,7 @@ pub fn run() -> Result<()> {
     if let Some(error) = error_result.borrow_mut().take() {
         anyhow::bail!(error);
     }
-    Ok(())
+    recovery.finish().context("清理运行标记失败")
 }
 
 fn theme_mode(config: &Config, appearance: WindowAppearance) -> ThemeMode {
@@ -944,7 +971,7 @@ impl LotteryApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let start_hidden = !is_preview && tray.is_some() && config.start_to_tray;
+        let start_hidden = !is_preview && tray.is_some() && config.start_to_tray && initial_feedback.is_none();
         let (ui_preferences, initial_feedback) = if is_preview {
             (Preferences::default(), initial_feedback)
         } else {
@@ -1240,6 +1267,10 @@ impl LotteryApp {
             rooms: Vec::new(),
             room_rows_cache: None,
             resources: Default::default(),
+            performance: Default::default(),
+            connections: Default::default(),
+            exit_summary: String::new(),
+            restore_summary: if is_preview { "预览模式不读写恢复标记".into() } else { "正在读取账本…".into() },
             automation: Default::default(),
             insights: Default::default(),
             profiles: Default::default(),
@@ -1311,6 +1342,12 @@ impl LotteryApp {
             let result = task.await;
             let _ = weak.update(cx, |ui, cx| {
                 let auto_start = ui.restore.finish(result.is_ok());
+                ui.restore_summary = if result.is_ok() {
+                    let view = ui.shared.lock().unwrap();
+                    format!("账本载入完成 · 共 {} 条记录，其中 {} 条在内存工作集中", view.record_total, view.records.len())
+                } else {
+                    "账本载入失败，请检查运行日志后再启动监控。".into()
+                };
                 if ui.restore_reloading || result.is_err() {
                     ui.insights = Default::default();
                     ui.automation.reset_after_restore();
@@ -2388,6 +2425,8 @@ impl LotteryApp {
         if !self.exiting && !self.restore_busy {
             self.tick_automation(cx);
             self.tick_resources(cx);
+            self.tick_connections(cx);
+            self.tick_performance();
         }
         // 先处理唤回、退出和原生可见性变化。不要在持有后台状态锁时整理堆。
         if !self.exiting && self.idle_reclaim.take_due(Instant::now()) {
@@ -2471,7 +2510,7 @@ impl LotteryApp {
                     background,
                     self.tray.is_some(),
                     self.inbox.muted() || (!self.ui_suspended && self.footer.current.is_none()),
-                    self.resource_slots < RESOURCE_SLOTS,
+                    self.in_standby() || self.resource_slots < RESOURCE_SLOTS,
                 )
             } else {
                 None
@@ -2492,7 +2531,8 @@ impl LotteryApp {
             cx.notify();
         }
         if let Some(mut notice) = notice {
-            if self.inbox.muted()
+            if self.in_standby()
+                || self.inbox.muted()
                 || self.tray.is_none()
                 || notice.channel(&self.config, background) == crate::notification::Channel::InApp
             {
@@ -2571,10 +2611,7 @@ impl LotteryApp {
             }
         }
         // 降低展示快照频率，不影响托盘、通知、任务或网络调度。
-        let mut interval = self.config.ui_refresh_seconds;
-        if self.resources.eco() && !matches!(self.page, Page::Pending | Page::Active) {
-            interval = interval.max(if self.native.is_some_and(NativeWindow::notification_background) { 10 } else { 3 });
-        }
+        let interval = self.display_interval();
         if !self.ui_suspended && self.last_refresh.is_none_or(|last| last.elapsed().as_secs() >= interval)
         {
             self.refresh(window, cx);

@@ -11,6 +11,7 @@ use anyhow::{bail, ensure, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{io, time::Duration};
+use super::connectivity::Pulse;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::mpsc,
@@ -50,6 +51,7 @@ type Sender = mpsc::Sender<(u64, u64, SocketEvent)>;
 /// delay 保留本次等待秒数，供下一次失败计算退避。last_url 用于在新节点列表中轮换。
 pub(super) struct SocketRetry {
     due: Instant,
+    retry_at: u64,
     delay: u64,
     last_url: Option<String>,
 }
@@ -58,6 +60,7 @@ impl SocketRetry {
     fn new(delay: u64, last_url: Option<String>) -> Self {
         Self {
             due: Instant::now() + Duration::from_secs(delay),
+            retry_at: crate::model::now().saturating_add(delay),
             delay,
             last_url,
         }
@@ -65,6 +68,10 @@ impl SocketRetry {
 
     pub(super) fn ready(&self) -> bool {
         Instant::now() >= self.due
+    }
+
+    pub(super) fn retry_at(&self) -> Option<u64> {
+        (!self.ready()).then_some(self.retry_at)
     }
 
     pub(super) fn report(&self, view: &Shared, room: u64, reason: Option<String>) {
@@ -154,7 +161,7 @@ impl Session {
             .map_err(|_| anyhow::anyhow!("弹幕事件队列已满或关闭"))
     }
 
-    async fn connect(&mut self, api: &Api, uid: u64) -> Result<()> {
+    async fn connect(&mut self, api: &Api, uid: u64, pulse: &Pulse) -> Result<()> {
         let info = api.danmu_info(self.room).await?;
         let key = text(&info["token"]);
         ensure!(!key.is_empty(), "缺少弹幕认证信息");
@@ -170,6 +177,7 @@ impl Session {
             .max_frame_size(Some(1024 * 1024));
         // 取节点到发起握手之间，其他任务也可能启动冷却。握手本身收到限流响应时也通知它们。
         ensure!(api.cooldown_seconds() == 0, crate::api::CooldownActive);
+        ensure!(!api.expired() && !api.login_unverified(), "等待核验登录状态");
         let (ws, _) = timeout(
             IO_TIMEOUT,
             connect_async_with_config(request, Some(limits), false),
@@ -179,16 +187,24 @@ impl Session {
                 api.start_shared_cooldown();
             }
         })?;
-        self.exchange(ws, uid, key, HEARTBEAT, api).await
+        self.exchange_observed(ws, uid, key, HEARTBEAT, api, pulse).await
     }
 
+    #[cfg(test)]
     async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self, ws: WebSocketStream<S>, uid: u64, key: &str, period: Duration, api: &Api,
+    ) -> Result<()> {
+        self.exchange_observed(ws, uid, key, period, api, &Pulse::default()).await
+    }
+
+    async fn exchange_observed<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         mut ws: WebSocketStream<S>,
         uid: u64,
         key: &str,
         period: Duration,
         api: &Api,
+        pulse: &Pulse,
     ) -> Result<()> {
         self.stage = "弹幕认证";
         let auth =
@@ -228,7 +244,9 @@ impl Session {
                         _ => continue,
                     };
                     // 一帧可能包含多个协议包，严格按解码顺序处理。认证前的心跳和业务包不能产生就绪证据。
-                    for (op, value) in codec::decode(&bytes)? {
+                    let decoded = codec::decode(&bytes)?;
+                    if self.opened.is_some() && !bytes.is_empty() { pulse.message(); }
+                    for (op, value) in decoded {
                         match op {
                             8 => {
                                 let code = value["code"].as_i64().context("认证回复缺少有效状态码")?;
@@ -238,12 +256,14 @@ impl Session {
                                 if self.opened.is_some() { continue; }
                                 let time = Instant::now();
                                 self.opened = Some(time);
+                                pulse.message();
                                 probe_start = Some(time);
                                 deadline = time + period;
                                 self.emit(SocketEvent::Open)?;
                                 self.stage = "弹幕接收";
                             }
                             3 if self.opened.is_some() => {
+                                pulse.heartbeat();
                                 self.last_reply = Some(Instant::now());
                                 probe_start = self.last_reply;
                             }
@@ -311,6 +331,7 @@ pub(super) async fn run(
     generation: u64,
     sender: Sender,
     retry: Option<SocketRetry>,
+    pulse: std::sync::Arc<Pulse>,
 ) {
     let delay = retry.as_ref().map_or(0, |retry| retry.delay);
     let mut session = Session {
@@ -322,7 +343,7 @@ pub(super) async fn run(
         last_reply: None,
         stage: "弹幕连接准备",
     };
-    let result = session.connect(&api, uid).await;
+    let result = session.connect(&api, uid, &pulse).await;
     session.finish(delay, result).await;
 }
 
