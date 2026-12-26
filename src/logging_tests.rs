@@ -150,6 +150,23 @@ fn retention_limits_validate_old_and_new_configs() {
 }
 
 #[test]
+fn reclaim_excess_capacity_preserves_log_content_and_sync_state() {
+    let mut view = View::default();
+    view.event(Win, "保留该记录");
+    view.logs.entries.reserve(4096);
+    let entries = view.logs.entries.clone();
+    let version = view.logs.revision();
+    let bytes = view.logs.retained_bytes();
+    let capacity = view.logs.capacity();
+    assert!(view.logs.reclaim_capacity());
+    assert!(view.logs.capacity() < capacity);
+    assert!(!view.logs.reclaim_capacity());
+    assert_eq!(view.logs.entries, entries);
+    assert_eq!(view.logs.revision(), version);
+    assert_eq!(view.logs.retained_bytes(), bytes);
+}
+
+#[test]
 fn incremental_log_rows_match_full_copy_after_merge_trim_and_restore() {
     let mut view = View::default();
     let mut cfg = Config { log_limit: 10000, log_requests: true, ..Default::default() };

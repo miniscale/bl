@@ -24,6 +24,11 @@ impl Account {
         self.client.borrow().clone()
     }
 
+    /// 不初始化客户端，不复制网络配置或读取磁盘。只用于本机界面的账号分区。
+    pub fn cached_uid(&self) -> Option<u64> {
+        self.client.borrow().as_ref().and_then(Api::local_medal_uid)
+    }
+
     // 需要登录的操作使用此入口，将尚无已保存凭据转换为可展示的错误。
     pub fn api(&self) -> Result<Api> {
         self.saved_api()?.ok_or_else(|| anyhow::anyhow!("请先在“账号与数据”登录"))

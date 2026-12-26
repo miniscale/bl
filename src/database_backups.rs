@@ -14,6 +14,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
 };
 
+#[path = "database_maintenance.rs"]
+pub(crate) mod maintenance;
+
 const KEEP: usize = 7;
 
 /// 已通过来源、完整性和独立文件检查的备份，供恢复向导展示与二次确认。
@@ -86,12 +89,16 @@ fn file_revision(path: &Path) -> io::Result<Option<BackupRevision>> {
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
+    handle_revision(&file)
+}
+
+fn handle_revision(file: &fs::File) -> io::Result<Option<BackupRevision>> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // 安全条件：file 在调用期间有效，info 是可写的同类型结构体。
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks != 1 {
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY) != 0 || info.nNumberOfLinks != 1 {
         return Ok(None);
     }
     Ok(Some(BackupRevision {

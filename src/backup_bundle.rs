@@ -152,7 +152,12 @@ pub(crate) fn capture(dir: &Path, options: &Options) -> Result<Loaded> {
         // 只序列化已知普通配置字段，未知JSON键中的凭据不能随导出泄漏。
         values.insert("configuration".into(), serde_json::to_value(config)?);
     }
-    if options.preferences { values.insert("preferences".into(), serde_json::to_value(crate::ui_layout::Preferences::load(dir)?)?); }
+    if options.preferences {
+        // 系统热键只属于当前机器，不经备份包或 WebDAV 传播。
+        let mut value = serde_json::to_value(crate::ui_layout::Preferences::load(dir)?)?;
+        if let Some(fields) = value.as_object_mut() { fields.remove("desktop_hotkeys"); }
+        values.insert("preferences".into(), value);
+    }
     let mut components = Vec::new();
     for (kind, value) in &values { let plain = canonical(value)?; components.push(Component::new(kind, &plain, &compress(&plain)?)?); }
     let loaded = Loaded { manifest: Manifest::new(components), values }; loaded.validate()?; Ok(loaded)
@@ -255,7 +260,8 @@ pub(crate) fn apply(dir: &Path, loaded: &Loaded) -> Result<crate::database::sync
         files.insert("config.json".to_string(), serde_json::to_vec_pretty(&safe_config(config)?)?);
     }
     if let Some(preferences) = loaded.values.get("preferences") {
-        let p: crate::ui_layout::Preferences = serde_json::from_value(preferences.clone())?;
+        let mut p: crate::ui_layout::Preferences = serde_json::from_value(preferences.clone())?;
+        p.desktop_hotkeys = crate::ui_layout::Preferences::load(dir)?.desktop_hotkeys;
         files.insert("ui-preferences.json".to_string(), serde_json::to_vec_pretty(&p)?);
     }
     for name in files.keys() { originals.insert(name.clone(), crate::store::read_limited(&dir.join(name), 2*1024*1024)?.map(|b| base64::engine::general_purpose::STANDARD.encode(b))); }

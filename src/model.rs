@@ -341,11 +341,40 @@ impl View {
             .unwrap_or("未知主播")
     }
 }
+/// 按原始房间号展示；同一规范房间的别名共享连接计数。时间均为本机 Unix 秒。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RoomConnection {
+    pub id: u64,
+    pub state: &'static str,
+    pub disconnects: u64,
+    pub failures: u64,
+    pub last_message: Option<u64>,
+    pub last_heartbeat: Option<u64>,
+    pub last_open: Option<u64>,
+    pub retry_at: Option<u64>,
+}
+
+/// 仅保留本轮监控的内存统计；累计量按连接事件计数，不对房间别名重复求和。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ConnectionHealth {
+    pub account_generation: u64,
+    pub network: Option<bool>,
+    pub blocked: Option<&'static str>,
+    pub connected: usize,
+    pub disconnects: u64,
+    pub failures: u64,
+    pub recoveries: u64,
+    pub last_check: Option<(u64, &'static str)>,
+    pub rooms: std::collections::HashMap<u64, RoomConnection>,
+}
+
 /// 后台发布给界面的快照和有界队列。
 /// records 仅保存内存工作集，record_total 还包括移出内存的旧记录。计算历史总数时不能只取向量长度。
 /// revision 标识一般更新。房间和账本各有独立版本号，界面可复用未变的列表。
 #[derive(Default)]
-pub struct View { pub records: Vec<crate::ledger::Record>, pub record_total: usize, pub notifications: VecDeque<crate::notification::Notice>, pub account_generation: u64, pub running: bool, pub account: String, pub rooms: Vec<RoomSnapshot>, pub rooms_revision: u64, pub logs: crate::logging::LogBuffer, pub revision: u64, pub records_revision: u64 }
+pub struct View { pub records: Vec<crate::ledger::Record>, pub record_total: usize, pub notifications: VecDeque<crate::notification::Notice>, pub account_generation: u64, pub running: bool, pub account: String, pub rooms: Vec<RoomSnapshot>, pub rooms_revision: u64, pub logs: crate::logging::LogBuffer, pub revision: u64, pub records_revision: u64,
+    pub connections: ConnectionHealth, pub connections_revision: u64,
+}
 pub fn local_time() -> String {
     // 直接读取 Windows 本地时间，使日志跟随系统时区及夏令时设置。
     unsafe {

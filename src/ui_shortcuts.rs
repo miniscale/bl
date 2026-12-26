@@ -3,7 +3,7 @@ use super::*;
 
 // 多个空白分隔词采用“全部命中”，每个词可以命中不同元数据字段或选项键/中文文案。
 // 调用方将查询中的 ASCII 字母转小写；这里沿用字段原文匹配，不解析设置值或更改输入草稿。
-fn matches_setting(def: &settings::SettingDef, query: &str) -> bool {
+pub(in crate::ui) fn matches_setting(def: &settings::SettingDef, query: &str) -> bool {
     let fields = [
         def.key,
         def.group,
@@ -230,6 +230,7 @@ impl LotteryApp {
             if self.dirty || self.json_dirty {
                 tip.push_str(" · 有未保存修改");
             }
+            self.desktop.set_summary(&tip);
             tray.set_status(
                 &tip,
                 active,
@@ -238,7 +239,11 @@ impl LotteryApp {
                 self.resume_at.is_some(),
             );
         }
-        if !self.ui_suspended && self.page == Page::Dashboard && self.timer_label != timer {
+        if !self.ui_suspended
+            && self.page == Page::Dashboard
+            && self.ui_preferences.dashboard.summary
+            && self.timer_label != timer
+        {
             self.timer_label = timer;
             cx.notify();
         }

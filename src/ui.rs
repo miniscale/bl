@@ -50,12 +50,30 @@ mod preview;
 mod room_batch;
 #[path = "ui_resources.rs"]
 mod resources;
+#[path = "ui_performance.rs"]
+mod performance;
+#[path = "ui_connections.rs"]
+mod connections;
+#[path = "ui_recovery.rs"]
+mod recovery;
 #[path = "ui_automation.rs"]
 mod automation;
 #[path = "ui_insights.rs"]
 mod insights;
+#[path = "ui_analytics.rs"]
+mod analytics;
+#[path = "ui_prizes.rs"]
+mod prizes;
+#[path = "ui_search.rs"]
+mod search;
 #[path = "ui_profiles.rs"]
 mod profiles;
+#[path = "ui_system.rs"]
+mod system;
+#[path = "ui_desktop.rs"]
+mod desktop;
+#[path = "ui_maintenance.rs"]
+mod maintenance;
 #[path = "tray.rs"]
 mod tray;
 #[path = "ui_view.rs"]
@@ -653,9 +671,19 @@ struct LotteryApp {
     rooms: Vec<RoomSnapshot>,
     room_rows_cache: Option<(bool, Rc<Vec<crate::room_filter::RoomRow>>)>,
     resources: resources::Resources,
+    performance: performance::Performance,
+    connections: connections::Connections,
+    exit_summary: String,
+    restore_summary: String,
     automation: automation::Automation,
     insights: insights::Insights,
+    analytics: analytics::Analytics,
+    prizes: prizes::Prizes,
+    search: search::Search,
     profiles: profiles::Profiles,
+    system: system::System,
+    desktop: desktop::Desktop,
+    maintenance: maintenance::Maintenance,
     tools_tab: usize,
     tools_scroll: ScrollHandle,
     sidebar_room_count: usize,
@@ -703,8 +731,15 @@ struct LotteryApp {
 }
 
 /// 正式启动恢复配置和历史，预览仅构造内存样例；异步建窗错误在事件循环返回后上抛。
-pub fn run() -> Result<()> {
+pub fn run(location_changed: bool) -> Result<()> {
+    let mut startup = system::Startup::new(Instant::now());
     let is_preview = std::env::args().any(|argument| argument == "--preview");
+    let mut recovery = recovery::Recovery::begin(is_preview);
+    let interrupted = recovery.interrupted() || location_changed;
+    let exit_summary = if location_changed {
+        "已切换数据目录，请核对账号和历史，防止重复参与。".to_owned()
+    } else { recovery.status() };
+    startup.mark("恢复与启动准备");
     let mut log_worker = None;
     let (config, shared, mut initial_feedback) = if is_preview {
         preview::sample()
@@ -728,6 +763,7 @@ pub fn run() -> Result<()> {
         }
         (config, shared, None)
     };
+    startup.mark("配置、缓存与日志");
     // 登录时按已保存开关对计划任务做收敛：关闭时也禁用已归属任务并清理自有旧 Run 项。
     // Run 项启动管理员程序会触发 UAC；真正登录启动由当前用户的最高权限交互任务执行。
     if !is_preview {
@@ -735,12 +771,21 @@ pub fn run() -> Result<()> {
             initial_feedback = Some(format!("同步 Windows 登录启动任务失败：{error:#}"));
         }
     }
+    startup.mark("登录启动任务");
+    if interrupted {
+        let mut message = format!("{exit_summary} 本次启动保持暂停，请核对运行工具中的恢复摘要。");
+        if let Some(previous) = initial_feedback.take() {
+            message.push_str(&previous);
+        }
+        initial_feedback = Some(message);
+    }
     // 预览默认不创建托盘，只有显式 --preview-tray 才用离线数据验证真实托盘生命周期。
     let tray = if is_preview && !std::env::args().any(|argument| argument == "--preview-tray") {
         None
     } else {
         Some(tray::Tray::new()?)
     };
+    startup.mark("托盘准备");
     // 初始化/迁移失败时必须让用户看见错误，不可把它藏在托盘。
     let start_hidden =
         !is_preview && tray.is_some() && config.start_to_tray && initial_feedback.is_none();
@@ -798,7 +843,7 @@ pub fn run() -> Result<()> {
                 cx,
                 move |window, cx| {
                     cx.new(|cx| {
-                        LotteryApp::new(
+                        let mut ui = LotteryApp::new(
                             config,
                             shared,
                             tray,
@@ -806,7 +851,16 @@ pub fn run() -> Result<()> {
                             initial_feedback,
                             window,
                             cx,
-                        )
+                        );
+                        // 初始化回调尚未返回，异步账本结果和第一轮定时器均不能先于此处执行。
+                        ui.exit_summary = exit_summary;
+                        startup.mark("窗口与首份快照");
+                        ui.system.startup = Some(startup);
+                        if interrupted {
+                            ui.restore.cancel_auto_start();
+                            ui.automation.hold_current_window();
+                        }
+                        ui
                     })
                 },
             );
@@ -828,7 +882,7 @@ pub fn run() -> Result<()> {
     if let Some(error) = error_result.borrow_mut().take() {
         anyhow::bail!(error);
     }
-    Ok(())
+    recovery.finish().context("清理运行标记失败")
 }
 
 fn theme_mode(config: &Config, appearance: WindowAppearance) -> ThemeMode {
@@ -944,7 +998,7 @@ impl LotteryApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let start_hidden = !is_preview && tray.is_some() && config.start_to_tray;
+        let start_hidden = !is_preview && tray.is_some() && config.start_to_tray && initial_feedback.is_none();
         let (ui_preferences, initial_feedback) = if is_preview {
             (Preferences::default(), initial_feedback)
         } else {
@@ -1240,9 +1294,19 @@ impl LotteryApp {
             rooms: Vec::new(),
             room_rows_cache: None,
             resources: Default::default(),
+            performance: Default::default(),
+            connections: Default::default(),
+            exit_summary: String::new(),
+            restore_summary: if is_preview { "预览模式不读写恢复标记".into() } else { "正在读取账本…".into() },
             automation: Default::default(),
             insights: Default::default(),
+            analytics: Default::default(),
+            prizes: Default::default(),
+            search: Default::default(),
             profiles: Default::default(),
+            system: Default::default(),
+            desktop: Default::default(),
+            maintenance: Default::default(),
             tools_tab: 0,
             tools_scroll: ScrollHandle::new(),
             sidebar_room_count: 0,
@@ -1268,7 +1332,7 @@ impl LotteryApp {
             last_record_page: None,
             next_record_refresh: None,
             last_refresh: None,
-            inbox: Default::default(),
+            inbox: view::inbox::Inbox::new(is_preview),
             resume_at: None,
             started_at: None,
             timer_label: String::new(),
@@ -1297,6 +1361,7 @@ impl LotteryApp {
     /// 在后台恢复账本并发布首份快照，成功后将账本留给下次启动的监控线程。
     /// 是否自动启动要等回调时再判断，因为用户可能在恢复期间暂停、改配置或请求退出。
     fn restore_ledger(&self, cx: &mut Context<Self>) {
+        let ledger_started = Instant::now();
         let config = self.config.clone();
         let shared = self.shared.clone();
         let task = cx.background_executor().spawn(async move {
@@ -1311,8 +1376,22 @@ impl LotteryApp {
             let result = task.await;
             let _ = weak.update(cx, |ui, cx| {
                 let auto_start = ui.restore.finish(result.is_ok());
+                if !ui.restore_reloading {
+                    ui.system.finish_ledger(ledger_started.elapsed(), result.is_ok());
+                } else {
+                    ui.maintenance = Default::default();
+                }
+                ui.restore_summary = if result.is_ok() {
+                    let view = ui.shared.lock().unwrap();
+                    format!("账本载入完成 · 共 {} 条记录，其中 {} 条在内存工作集中", view.record_total, view.records.len())
+                } else {
+                    "账本载入失败，请检查运行日志后再启动监控。".into()
+                };
                 if ui.restore_reloading || result.is_err() {
                     ui.insights = Default::default();
+                    ui.analytics = Default::default();
+                    ui.prizes = Default::default();
+                    ui.search = Default::default();
                     ui.automation.reset_after_restore();
                 }
                 ui.last_record_page = None;
@@ -1420,6 +1499,16 @@ impl LotteryApp {
             );
         }
         self.expanded_panel = next;
+        if !self.ui_preferences.dashboard.logs {
+            if next == Some(DashboardPanel::Logs) {
+                self.refresh(window, cx);
+            } else if self.last_logs_revision.is_some() {
+                self.saved_log_position = Some(LogPosition::capture(&self.log_scroll, &self.logs));
+                self.log_scroll.reset(0);
+                self.logs = Vec::new();
+                self.last_logs_revision = None;
+            }
+        }
         self.workspace_focus.focus(window, cx);
         cx.notify();
     }
@@ -1981,7 +2070,7 @@ impl LotteryApp {
         }
     }
     fn ready_to_exit(&self, cx: &App) -> bool {
-        !self.data_directory_gate(cx).blocks_exit()
+        !self.data_directory_gate(cx).blocks_exit() && !self.inbox.history_busy() && !self.maintenance.busy()
     }
     fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restore_busy {
@@ -2116,6 +2205,7 @@ impl LotteryApp {
                 };
                 store::save_cookie(&candidate.session)?;
                 self.health = Default::default();
+                self.health.last_result = Some(system::LoginResult::Verified);
                 self.health.message = format!("已登录 · {}", candidate.label);
             } else {
                 ensure!(self.sign_in.is_none(), "请先取消当前登录");
@@ -2132,7 +2222,7 @@ impl LotteryApp {
             self.pending_medal_detail = None;
             self.pending_medal_room_lookup = None;
             self.resume_at = None;
-            self.inbox = Default::default();
+            self.inbox.reset_account();
             self.medal_panel
                 .update(cx, |panel, cx| panel.reset(window, cx))
         })();
@@ -2278,6 +2368,13 @@ impl LotteryApp {
     }
     /// 固定轻量轮询处理托盘、线程回收及通知；后台挂起时跳过展示快照刷新。
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.exiting {
+            self.inbox.set_account_uid(self.account_client.cached_uid());
+        }
+        if self.inbox.poll_history() {
+            cx.notify();
+            window.refresh();
+        }
         if let Some((uid, anchor, room)) = self.pending_medal_detail.take() {
             self.open_medal_room_detail(uid, anchor, room, window, cx);
         }
@@ -2383,11 +2480,15 @@ impl LotteryApp {
                 }
             }
         }
+        self.tick_desktop(window, cx);
         self.sync_visibility(window, cx);
         self.tick_login(cx);
         if !self.exiting && !self.restore_busy {
             self.tick_automation(cx);
             self.tick_resources(cx);
+            self.tick_system(cx);
+            self.tick_connections(cx);
+            self.tick_performance();
         }
         // 先处理唤回、退出和原生可见性变化。不要在持有后台状态锁时整理堆。
         if !self.exiting && self.idle_reclaim.take_due(Instant::now()) {
@@ -2471,7 +2572,7 @@ impl LotteryApp {
                     background,
                     self.tray.is_some(),
                     self.inbox.muted() || (!self.ui_suspended && self.footer.current.is_none()),
-                    self.resource_slots < RESOURCE_SLOTS,
+                    self.in_standby() || self.resource_slots < RESOURCE_SLOTS,
                 )
             } else {
                 None
@@ -2492,7 +2593,8 @@ impl LotteryApp {
             cx.notify();
         }
         if let Some(mut notice) = notice {
-            if self.inbox.muted()
+            if self.in_standby()
+                || self.inbox.muted()
                 || self.tray.is_none()
                 || notice.channel(&self.config, background) == crate::notification::Channel::InApp
             {
@@ -2571,10 +2673,7 @@ impl LotteryApp {
             }
         }
         // 降低展示快照频率，不影响托盘、通知、任务或网络调度。
-        let mut interval = self.config.ui_refresh_seconds;
-        if self.resources.eco() && !matches!(self.page, Page::Pending | Page::Active) {
-            interval = interval.max(if self.native.is_some_and(NativeWindow::notification_background) { 10 } else { 3 });
-        }
+        let interval = self.display_interval();
         if !self.ui_suspended && self.last_refresh.is_none_or(|last| last.elapsed().as_secs() >= interval)
         {
             self.refresh(window, cx);
@@ -2630,6 +2729,7 @@ impl LotteryApp {
             return;
         }
         let now = Instant::now();
+        self.inbox.set_account_uid(self.account_client.cached_uid());
         if self.inbox.collect(&notice, now) {
             cx.notify();
             return;
@@ -2785,7 +2885,8 @@ impl LotteryApp {
         }
         let mut log_position = None;
         let mut log_tail = None;
-        if self.page.shows_live_logs() {
+        if self.page.shows_live_logs() && (self.page != Page::Dashboard
+            || self.ui_preferences.dashboard.logs || self.expanded_panel == Some(DashboardPanel::Logs)) {
             if self.last_logs_revision != Some(state.logs.revision()) {
                 log_position = Some(self.saved_log_position.take().unwrap_or_else(|| {
                     LogPosition::capture(&self.log_scroll, self.visible_logs())

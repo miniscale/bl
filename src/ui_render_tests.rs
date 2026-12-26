@@ -264,43 +264,83 @@ fn check_page_feedback(app: &Entity<LotteryApp>, window: &mut Window, cx: &mut A
 fn hidden_room_batch_selection() {
     let checked = Rc::new(Cell::new(false));
     let done = checked.clone();
-    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
-        gpui_kit::init(cx);
-        let options = WindowOptions { show: false, focus: false, ..Default::default() };
-        let open = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| {
-            let (config, shared, _) = preview::sample();
-            let mut ui = LotteryApp::new(config, shared, None, true, None, window, cx);
-            ui.native = None;
-            ui
-        }));
-        let done = done.clone();
-        cx.spawn(async move |cx| {
-            let opened = open.await;
-            cx.update(|cx| {
-                if let Ok((handle, app)) = opened {
-                    let _ = handle.update(cx, |_, window, cx| {
-                        app.update(cx, |ui, cx| ui.refresh(window, cx));
-                        check_room_batch_selection(&app, window, cx);
-                        for tab in 0..4 {
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let options = WindowOptions {
+                show: false,
+                focus: false,
+                ..Default::default()
+            };
+            let open = gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| {
+                    let (config, shared, _) = preview::sample();
+                    let mut ui = LotteryApp::new(config, shared, None, true, None, window, cx);
+                    ui.native = None;
+                    ui
+                })
+            });
+            let done = done.clone();
+            cx.spawn(async move |cx| {
+                let opened = open.await;
+                cx.update(|cx| {
+                    if let Ok((handle, app)) = opened {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            app.update(cx, |ui, cx| ui.refresh(window, cx));
+                            check_room_batch_selection(&app, window, cx);
                             app.update(cx, |ui, cx| {
-                                ui.tools_tab = tab;
                                 ui.navigate(Page::Tools, window, cx);
-                                ui.tick_automation(cx);
-                                ui.tick_resources(cx);
+                                ui.ui_preferences.dashboard.logs = false;
+                                ui.ui_preferences.dashboard.summary = false;
+                                ui.ui_preferences.dashboard.visible = [false; 5];
+                                ui.navigate(Page::Dashboard, window, cx);
+                                assert!(ui.logs.is_empty());
+                                ui.toggle_panel(super::DashboardPanel::Logs, window, cx);
+                                assert!(!ui.logs.is_empty());
+                                ui.toggle_panel(super::DashboardPanel::Logs, window, cx);
+                                assert!(ui.logs.is_empty());
                             });
                             window.refresh();
                             window.draw(cx).clear(cx);
-                            let ui = app.read(cx);
-                            assert!(ui.page == Page::Tools && ui.preview && ui.runner.is_none());
-                            assert_eq!(ui.data_reads.active(), 0);
-                        }
-                        done.set(true);
-                    });
-                }
-                cx.quit();
-            });
-        }).detach();
-    });
+                            for tab in 0..=super::maintenance::TAB {
+                                app.update(cx, |ui, cx| {
+                                    ui.tools_tab = tab;
+                                    ui.navigate(Page::Tools, window, cx);
+                                    ui.tick_automation(cx);
+                                    ui.tick_resources(cx);
+                                    ui.tick_system(cx);
+                                    ui.tick_desktop(window, cx);
+                                    ui.tick_connections(cx);
+                                    ui.tick_performance();
+                                    assert_eq!(ui.in_standby(), tab == 5);
+                                    if tab == 5 {
+                                        assert!(ui.display_interval() >= 10);
+                                        assert!(ui.logs.is_empty() && ui.rooms.is_empty());
+                                    }
+                                });
+                                window.refresh();
+                                window.draw(cx).clear(cx);
+                                let ui = app.read(cx);
+                                assert!(
+                                    ui.page == Page::Tools && ui.preview && ui.runner.is_none()
+                                );
+                                assert_eq!(ui.data_reads.active(), 0);
+                            }
+                            app.update(cx, |ui, cx| {
+                                ui.navigate(Page::Dashboard, window, cx);
+                                ui.focus_search(window, cx);
+                                assert!(ui.page == Page::Tools && ui.tools_tab == 9);
+                                assert!(!ui.inbox.history_busy());
+                            });
+                            done.set(true);
+                        });
+                    }
+                    cx.quit();
+                });
+            })
+            .detach();
+        });
     assert!(checked.get(), "批量选择回归未执行");
 }
 
@@ -358,7 +398,10 @@ fn check_room_batch_selection(app: &Entity<LotteryApp>, window: &mut Window, cx:
         assert_eq!(ui.room_batch_selection.len(), 1);
         assert!(ui.room_batch_selection.contains(&10001));
         ui.save_room_label(10001, "", "", false).unwrap();
-        assert!(ui.room_batch_selection.is_empty(), "移出当前分组后不应保留隐藏选择");
+        assert!(
+            ui.room_batch_selection.is_empty(),
+            "移出当前分组后不应保留隐藏选择"
+        );
         ui.clear_room_filter(window, cx);
         ui.toggle_room_batch(cx);
     });
@@ -923,7 +966,11 @@ fn hidden_restore_wizard_reloads_selected_backup() {
                                 let _ = handle.update(cx, |_, window, cx| {
                                     app.update(cx, |ui, cx| {
                                         ui.navigate(Page::Account, window, cx);
-                                        ui.select_account_tab(super::AccountTab::Restore, window, cx);
+                                        ui.select_account_tab(
+                                            super::AccountTab::Restore,
+                                            window,
+                                            cx,
+                                        );
                                     });
                                 });
                             });

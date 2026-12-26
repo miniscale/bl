@@ -18,6 +18,16 @@ pub(super) struct Insights {
     report: Option<Result<Report, String>>,
 }
 
+impl Insights {
+    pub(super) fn release_idle_report(&mut self) -> bool {
+        if !self.loading && matches!(&self.report, Some(Ok(_))) {
+            *self = Self::default();
+            return true;
+        }
+        false
+    }
+}
+
 struct Report {
     at: String,
     days: u64,

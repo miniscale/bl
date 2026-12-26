@@ -408,18 +408,26 @@ impl LogCenter {
         cx: &mut Context<LotteryApp>,
         subscriptions: &mut Vec<Subscription>,
     ) -> Self {
-        let network_keyword = cx.new(|cx| InputState::new(window, cx)
-            .placeholder("搜索接口路径、请求编号、房号或 HTTP 状态"));
-        subscriptions.push(cx.subscribe(&network_keyword, |ui, _, event: &InputEvent, cx| {
-            if ui.page == Page::LogNetwork && matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                ui.search_logs(cx);
-            }
-        }));
+        let network_keyword = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索接口路径、请求编号、房号或 HTTP 状态")
+        });
+        subscriptions.push(
+            cx.subscribe(&network_keyword, |ui, _, event: &InputEvent, cx| {
+                if ui.page == Page::LogNetwork
+                    && matches!(event, InputEvent::Change | InputEvent::PressEnter { .. })
+                {
+                    ui.search_logs(cx);
+                }
+            }),
+        );
         Self {
             history: FilterForm::new(Page::LogArchive, window, cx, subscriptions),
             live: FilterForm::new(Page::LogCenter, window, cx, subscriptions),
             network_keyword,
-            network_filter: Filter { category: NETWORK_CATEGORY.into(), ..Default::default() },
+            network_filter: Filter {
+                category: NETWORK_CATEGORY.into(),
+                ..Default::default()
+            },
             live_applied: Draft::default(),
             live_filter: None,
             live_rows: Vec::new(),
@@ -461,8 +469,17 @@ impl LogCenter {
     }
 
     // 切页时释放展示副本；网络页与运行动态共用增量列表，但不共用筛选条件。
-    pub(crate) fn update_live_rows(&mut self, page: Page, rows: &[LogEntry], old_tail: Option<u64>) {
-        let filter = if page == Page::LogNetwork { Some(&self.network_filter) } else { self.live_filter.as_ref() };
+    pub(crate) fn update_live_rows(
+        &mut self,
+        page: Page,
+        rows: &[LogEntry],
+        old_tail: Option<u64>,
+    ) {
+        let filter = if page == Page::LogNetwork {
+            Some(&self.network_filter)
+        } else {
+            self.live_filter.as_ref()
+        };
         if let Some(filter) = filter {
             sync_matches(&mut self.live_rows, rows, filter, old_tail);
         } else {
@@ -515,7 +532,9 @@ impl LotteryApp {
     /// 只有日志中心显示筛选后的行。详情仍从完整快照查找同次请求的其他阶段。
     pub(crate) fn visible_logs(&self) -> &[LogEntry] {
         let center = &self.log_center;
-        if self.page == Page::LogNetwork || (self.page == Page::LogCenter && center.live_filter.is_some()) {
+        if self.page == Page::LogNetwork
+            || (self.page == Page::LogCenter && center.live_filter.is_some())
+        {
             &center.live_rows
         } else {
             &self.logs
@@ -526,7 +545,12 @@ impl LotteryApp {
     fn search_live_logs(&mut self, cx: &mut Context<Self>) {
         let center = &mut self.log_center;
         if self.page == Page::LogNetwork {
-            center.network_filter.keyword = center.network_keyword.read(cx).value().trim().to_ascii_lowercase();
+            center.network_filter.keyword = center
+                .network_keyword
+                .read(cx)
+                .value()
+                .trim()
+                .to_ascii_lowercase();
         } else if let Some((draft, mut filter)) = center.live.validated(cx) {
             filter.keyword.make_ascii_lowercase();
             center.live_filter = (draft != Draft::default()).then_some(filter);
@@ -1005,7 +1029,13 @@ impl LotteryApp {
             .gap_2()
             .flex_wrap()
             .flex_shrink_0()
-            .child(row().gap_1().flex_shrink_0().child(export(false)).child(export(true)))
+            .child(
+                row()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(export(false))
+                    .child(export(true)),
+            )
             .child(
                 Button::new("archive-delete")
                     .small()
@@ -1087,19 +1117,21 @@ impl LotteryApp {
         };
         let panel = list_frame(col(), p).flex_1().min_h_0();
         if let Some(message) = placeholder {
-            return panel.child(scroll_area(
-                "archive-state",
-                &center.state_scroll,
-                div()
-                    .p_4()
-                    .text_sm()
-                    .text_color(if center.error.is_some() {
-                        p.danger
-                    } else {
-                        p.muted
-                    })
-                    .child(text(message.to_owned())),
-            )).child(list_corner_mask(p));
+            return panel
+                .child(scroll_area(
+                    "archive-state",
+                    &center.state_scroll,
+                    div()
+                        .p_4()
+                        .text_sm()
+                        .text_color(if center.error.is_some() {
+                            p.danger
+                        } else {
+                            p.muted
+                        })
+                        .child(text(message.to_owned())),
+                ))
+                .child(list_corner_mask(p));
         }
         let row_height = log_row_height(&self.config);
         center
@@ -1181,12 +1213,14 @@ impl LotteryApp {
             log_detail_row(item.id(("archive-row", index)), p, action, button, open)
                 .into_any_element()
         });
-        panel.child(crate::ui_scroll::with_vertical_scrollbar(
-            "archive-results",
-            "archive-scrollbar",
-            &center.scroll.state,
-            list,
-        )).child(list_corner_mask(p))
+        panel
+            .child(crate::ui_scroll::with_vertical_scrollbar(
+                "archive-results",
+                "archive-scrollbar",
+                &center.scroll.state,
+                list,
+            ))
+            .child(list_corner_mask(p))
     }
 
     pub(super) fn log_center_view(&mut self, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -1231,20 +1265,28 @@ impl LotteryApp {
                 } else {
                     "暂无网络日志。监控或勋章任务产生的已开启诊断会自动显示在这里。"
                 };
-                panel.child(div().p_4().text_sm().text_color(p.muted).child(text(message)))
+                panel.child(
+                    div()
+                        .p_4()
+                        .text_sm()
+                        .text_color(p.muted)
+                        .child(text(message)),
+                )
             } else {
                 panel.child(self.logs(p, cx))
             };
             let search = row()
                 .flex_wrap()
-                .child(div().flex_1().min_w(rems(13.)).child(
-                    Input::new(&center.network_keyword)
-                        .small()
-                        .prefix(icon(IconName::Search))
-                        .aria_label("搜索网络请求")
-                        .cleanable(true)
-                        .disabled(self.exiting),
-                ))
+                .child(
+                    div().flex_1().min_w(rems(13.)).child(
+                        Input::new(&center.network_keyword)
+                            .small()
+                            .prefix(icon(IconName::Search))
+                            .aria_label("搜索网络请求")
+                            .cleanable(true)
+                            .disabled(self.exiting),
+                    ),
+                )
                 .child(
                     Button::new("network-log-settings")
                         .small()
@@ -1267,7 +1309,10 @@ impl LotteryApp {
                     view.child(text(hint).text_xs().text_color(p.amber).flex_shrink_0())
                 });
             return view
-                .child(header(format!("{} 条日志", center.live_rows.len())).child(self.log_follow_control(p, cx)))
+                .child(
+                    header(format!("{} 条日志", center.live_rows.len()))
+                        .child(self.log_follow_control(p, cx)),
+                )
                 .child(filters)
                 .child(panel.child(list_corner_mask(p)));
         }
@@ -1346,30 +1391,30 @@ impl LotteryApp {
             archive_warning(&self.config, center.history.category).map(str::to_owned)
         });
         view.child(header(status))
-        .when_some(warning, |view, message| {
-            view.child(
-                text(message.clone())
-                    .text_xs()
-                    .text_color(p.amber)
-                    .truncate()
-                    .flex_shrink_0()
-                    .tooltip(move |window, cx| Tooltip::new(message.clone()).build(window, cx)),
-            )
-        })
-        .child(self.log_filters(disabled, cx))
-        .when_some(
-            center.history.range_error.as_ref().filter(|_| !disabled),
-            |view, error| {
+            .when_some(warning, |view, message| {
                 view.child(
-                    text(error.clone())
+                    text(message.clone())
                         .text_xs()
-                        .text_color(p.danger)
-                        .flex_shrink_0(),
+                        .text_color(p.amber)
+                        .truncate()
+                        .flex_shrink_0()
+                        .tooltip(move |window, cx| Tooltip::new(message.clone()).build(window, cx)),
                 )
-            },
-        )
-        .child(self.log_actions(!can_act, cx))
-        .child(self.archived_rows(p, cx))
+            })
+            .child(self.log_filters(disabled, cx))
+            .when_some(
+                center.history.range_error.as_ref().filter(|_| !disabled),
+                |view, error| {
+                    view.child(
+                        text(error.clone())
+                            .text_xs()
+                            .text_color(p.danger)
+                            .flex_shrink_0(),
+                    )
+                },
+            )
+            .child(self.log_actions(!can_act, cx))
+            .child(self.archived_rows(p, cx))
     }
 }
 
@@ -2355,22 +2400,57 @@ mod tests {
         assert!(super::network_hint(&cfg).unwrap().contains("请求响应状态"));
         cfg.log_request_end = true;
         view.configure_logs(cfg.into());
-        let req = RequestInfo { id: 123, encoding: "GET · 查询字符串", fields: 1,
-            endpoint: Some("/x/web-interface/nav"), kind: RequestKind::Poll, lookup: Default::default() };
+        let req = RequestInfo {
+            id: 123,
+            encoding: "GET · 查询字符串",
+            fields: 1,
+            endpoint: Some("/x/web-interface/nav"),
+            kind: RequestKind::Poll,
+            lookup: Default::default(),
+        };
         view.log("HTTP 429");
-        view.event_with_request_template(LogEvent::End(req.kind), Some(req), Some("private-template".into()), |_| "账号验证 · HTTP 429 · 12 毫秒");
-        let other = RequestInfo { id: 124, endpoint: Some("/private?secret=test"), encoding: "unknown-secret", ..req };
-        view.event_with_request(LogEvent::End(req.kind), Some(other), |_| "未收到响应 · 连接失败");
+        view.event_with_request_template(
+            LogEvent::End(req.kind),
+            Some(req),
+            Some("private-template".into()),
+            |_| "账号验证 · HTTP 429 · 12 毫秒",
+        );
+        let other = RequestInfo {
+            id: 124,
+            endpoint: Some("/private?secret=test"),
+            encoding: "unknown-secret",
+            ..req
+        };
+        view.event_with_request(LogEvent::End(req.kind), Some(other), |_| {
+            "未收到响应 · 连接失败"
+        });
         let rows = view.logs.iter().cloned().collect::<Vec<_>>();
         let mut matched = Vec::new();
-        for (keyword, count) in [("", 2), ("http 429", 1), ("/nav", 1), ("#124", 1), ("连接失败", 1), ("private", 0), ("secret", 0)] {
-            let filter = Filter { category: super::NETWORK_CATEGORY.into(), keyword: keyword.into(), ..Default::default() };
+        for (keyword, count) in [
+            ("", 2),
+            ("http 429", 1),
+            ("/nav", 1),
+            ("#124", 1),
+            ("连接失败", 1),
+            ("private", 0),
+            ("secret", 0),
+        ] {
+            let filter = Filter {
+                category: super::NETWORK_CATEGORY.into(),
+                keyword: keyword.into(),
+                ..Default::default()
+            };
             super::sync_matches(&mut matched, &rows, &filter, None);
             assert_eq!(matched.len(), count, "{keyword}");
         }
         let meta = super::data::network_metadata(req);
-        assert!(meta.contains("#123") && meta.contains("GET") && meta.contains("/x/web-interface/nav"));
-        assert_eq!(super::data::network_metadata(other), "请求 #124 · 参数 1 项");
+        assert!(
+            meta.contains("#123") && meta.contains("GET") && meta.contains("/x/web-interface/nav")
+        );
+        assert_eq!(
+            super::data::network_metadata(other),
+            "请求 #124 · 参数 1 项"
+        );
     }
 
     #[test]

@@ -2,7 +2,11 @@
 use super::view::{row, text};
 use super::*;
 use crate::ui_layout::Palette;
+use stats::{elapsed_text, Alerts, Growth, Metric, Summary, MAX_GAP};
 use std::{collections::VecDeque, fs::OpenOptions, io::Write};
+
+#[path = "ui_resource_stats.rs"]
+mod stats;
 
 const TREND_LIMIT: usize = 120;
 const LONG_TEST_LIMIT: usize = 24 * 60 * 60 / 5;
@@ -43,8 +47,13 @@ pub(super) struct Resources {
     cpu_previous: Option<(u64, Instant)>,
     eco: bool,
     sampling_enabled: bool,
+    alerts: Alerts,
     test_duration: Option<TestDuration>,
     test_started: Option<Instant>,
+    summary: Option<Summary>,
+    baseline: Option<Summary>,
+    last_hourly: Option<u64>,
+    hourly: Option<[u64; 3]>,
     report: String,
     feedback: String,
 }
@@ -62,7 +71,7 @@ impl Resources {
         {
             return true;
         }
-        self.test_started = None;
+        self.stop_test(now);
         self.feedback = "长测达到设定时长并自动停止。".into();
         false
     }
@@ -70,15 +79,68 @@ impl Resources {
         self.eco
     }
 
-    fn push(&mut self, sample: Sample, long_test: bool) {
-        push_bounded(&mut self.samples, sample.clone(), TREND_LIMIT);
-        if long_test {
-            push_bounded(&mut self.long_samples, sample, LONG_TEST_LIMIT);
+    pub(super) fn latest_load(&self) -> Option<(f32, u64)> {
+        let (_, cpu, memory) = self.new_sample()?;
+        Some((cpu?, memory?))
+    }
+
+    /// 同一个采样点返回相同时间戳，多个只读消费者各自按时间戳去重。
+    pub(super) fn new_sample(&self) -> Option<(Instant, Option<f32>, Option<u64>)> {
+        let at = self.last_sample?;
+        let latest = self.latest_at(Instant::now())?;
+        Some((at, latest.cpu_percent, latest.memory_bytes))
+    }
+
+    fn latest_at(&self, now: Instant) -> Option<&Sample> {
+        if now.checked_duration_since(self.last_sample?)? > MAX_GAP {
+            return None;
         }
+        self.samples.back()
+    }
+
+    fn push(&mut self, mut sample: Sample, now: Instant, fresh_threads: bool) {
+        self.alerts.observe(now, &sample, fresh_threads);
+        // 趋势始终使用同一时间原点，长测 CSV 则从本轮开始计时。
+        sample.at_seconds = now
+            .duration_since(*self.started.get_or_insert(now))
+            .as_secs();
+        push_bounded(&mut self.samples, sample.clone(), TREND_LIMIT);
+        if let Some(start) = self.test_started {
+            sample.at_seconds = now.duration_since(start).as_secs();
+            if let Some(summary) = self.summary.as_mut() {
+                summary.add(&sample);
+            }
+            let minute = sample.at_seconds / 60;
+            if self
+                .long_samples
+                .back()
+                .is_some_and(|s| sample.at_seconds.saturating_sub(s.at_seconds) > MAX_GAP.as_secs())
+                || sample.memory_bytes.is_none()
+            {
+                self.hourly = None;
+            }
+            push_bounded(&mut self.long_samples, sample, LONG_TEST_LIMIT);
+            if self.last_hourly != Some(minute) {
+                self.last_hourly = Some(minute);
+                self.hourly = stats::hourly_growth(&self.long_samples);
+            }
+        }
+        self.last_sample = Some(now);
+    }
+
+    fn show_alert(&mut self, footer: &mut Footer, foreground: bool, now: Instant) -> bool {
+        if !foreground || footer.current.is_some() || footer.hovered_since.is_some() {
+            return false;
+        }
+        let Some(message) = self.alerts.take_notice(now) else {
+            return false;
+        };
+        footer.show(FeedbackKind::Warning, message, now);
+        true
     }
 
     fn report_text(&self, counts: (usize, usize, usize)) -> String {
-        let latest = self.samples.back();
+        let latest = self.latest_at(Instant::now());
         let (warning, network, other) = counts;
         format!(
             "资源诊断报告\n采样点：{}\nCPU：{}\n内存：{}\n线程：{}\n连接：{}\n缓存：{}\n日志分类统计（仅计数）：警告 {}，网络 {}，其他 {}\n低资源模式：{}\n",
@@ -90,6 +152,24 @@ impl Resources {
             warning, network, other, if self.eco { "开启" } else { "关闭" })
     }
 
+    fn begin_test(&mut self, duration: TestDuration, now: Instant) {
+        self.test_duration = Some(duration);
+        self.test_started = Some(now);
+        self.summary = Some(Summary::new(duration, self.eco));
+        self.cpu_previous = None;
+        self.last_thread_sample = None;
+        self.long_samples.clear();
+        self.last_hourly = None;
+        self.hourly = None;
+        self.feedback = "长测已开始；约每 5 秒记录一次，停止后可手动保存基线。".into();
+    }
+
+    fn stop_test(&mut self, now: Instant) {
+        if let (Some(start), Some(summary)) = (self.test_started.take(), self.summary.as_mut()) {
+            summary.elapsed(now.duration_since(start).as_secs());
+        }
+    }
+
     fn toggle_test(
         &mut self,
         duration: TestDuration,
@@ -97,20 +177,35 @@ impl Resources {
         cx: &mut Context<LotteryApp>,
     ) {
         if self.test_started.is_some() {
-            self.test_started = None;
+            self.stop_test(Instant::now());
             self.feedback = "长测已停止，可导出当前记录。".into();
         } else {
-            self.test_duration = Some(duration);
-            self.test_started = Some(Instant::now());
-            self.started.get_or_insert_with(Instant::now);
-            self.last_sample = None;
-            self.cpu_previous = None;
-            self.last_thread_sample = None;
-            self.long_samples.clear();
-            self.feedback = "长测已开始；持续运行时按 5 秒间隔记录，最多保留 24 小时数据。".into();
+            self.begin_test(duration, Instant::now());
         }
         window.refresh();
         cx.notify();
+    }
+
+    fn save_baseline(&mut self, preview: bool, dir: &Path) -> Result<()> {
+        ensure!(!preview, "预览不保存基线");
+        ensure!(self.test_started.is_none(), "请先停止长测");
+        let summary = self
+            .summary
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("尚无长测摘要"))?;
+        summary.save(dir)?;
+        self.baseline = None;
+        Ok(())
+    }
+
+    fn load_baseline(&mut self, preview: bool, dir: &Path) -> Result<()> {
+        ensure!(!preview, "预览不读取基线");
+        self.baseline = Summary::load(dir)?;
+        ensure!(
+            self.baseline.is_some(),
+            "尚无基线，请先保存一次已停止的长测。"
+        );
+        Ok(())
     }
 
     fn export_long_test(
@@ -141,14 +236,12 @@ impl Resources {
     }
 
     fn sample(&mut self, shared: &crate::model::Shared, now: Instant) {
-        let mut sample = Sample {
-            at_seconds: self
-                .test_started
-                .or(self.started)
-                .map(|s| now.duration_since(s).as_secs())
-                .unwrap_or_default(),
-            ..Sample::default()
-        };
+        // 休眠或长时间离开资源页后，不把整段空档折算为当前负载。
+        if self.latest_at(now).is_none() {
+            self.cpu_previous = None;
+            self.last_thread_sample = None;
+        }
+        let mut sample = Sample::default();
         sample.cpu_percent = process_cpu_percent(&mut self.cpu_previous, now);
         let enumerate_threads = self
             .last_thread_sample
@@ -173,9 +266,7 @@ impl Resources {
                     .min(u32::MAX as usize) as u32,
             );
         }
-        let active = self.test_started.is_some();
-        self.push(sample, active);
-        self.last_sample = Some(now);
+        self.push(sample, now, enumerate_threads);
     }
 }
 
@@ -184,7 +275,7 @@ impl LotteryApp {
         let p = Palette::new(cx);
         let resources = &mut self.resources;
         resources.started.get_or_insert_with(Instant::now);
-        let latest = resources.samples.back();
+        let latest = resources.latest_at(Instant::now());
         let status = |name: &'static str, value: String| {
             row()
                 .gap_2()
@@ -198,13 +289,38 @@ impl LotteryApp {
                 .seconds();
             format!(
                 "长测运行中：{} / {} 小时，记录 {} 点",
-                start.elapsed().as_secs() / 3600,
+                elapsed_text(start.elapsed().as_secs()),
                 duration / 3600,
                 resources.long_samples.len()
             )
         } else {
             format!("长测已停止，保留 {} 点", resources.long_samples.len())
         };
+        let mut rules = row().flex_wrap().gap_2().child(
+            Button::new("resource-alerts")
+                .small()
+                .label(if resources.alerts.enabled {
+                    "资源告警：开"
+                } else {
+                    "资源告警：关"
+                })
+                .on_click(cx.listener(|ui, _, _, cx| {
+                    ui.resources.alerts.toggle();
+                    cx.notify();
+                })),
+        );
+        for metric in Metric::ALL {
+            rules = rules.child(
+                Button::new(("alert-rule", metric as usize))
+                    .small()
+                    .label(resources.alerts.label(metric))
+                    .on_click(cx.listener(move |ui, _, _, cx| {
+                        ui.resources.alerts.cycle(metric);
+                        cx.notify();
+                    })),
+            );
+        }
+        let alerts = resources.alerts.active();
         div()
             .flex()
             .flex_col()
@@ -239,6 +355,16 @@ impl LotteryApp {
                     .map(bytes)
                     .unwrap_or_else(|| "未知".into()),
             ))
+            .child(text(Growth::measure(&resources.samples).description()).text_sm())
+            .child(rules)
+            .child(
+                text("点击阈值切换；开启后后台也会采样，持续超限 60 秒在前台提示。仅本次运行。 ")
+                    .text_sm()
+                    .text_color(p.muted),
+            )
+            .when(!alerts.is_empty(), |body| {
+                body.child(text(format!("持续超限：{alerts}")).text_color(p.amber))
+            })
             .child(text(test_text).text_color(p.muted))
             .child(
                 row()
@@ -254,6 +380,11 @@ impl LotteryApp {
                             })
                             .on_click(cx.listener(|ui, _, window, cx| {
                                 ui.resources.eco = !ui.resources.eco;
+                                if ui.resources.test_started.is_some() {
+                                    if let Some(summary) = ui.resources.summary.as_mut() {
+                                        summary.observe_mode(ui.resources.eco);
+                                    }
+                                }
                                 window.refresh();
                                 cx.notify();
                             })),
@@ -323,6 +454,76 @@ impl LotteryApp {
                             })),
                     ),
             )
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("baseline-save")
+                            .small()
+                            .label("将已停止长测设为基线（覆盖）")
+                            .disabled(
+                                self.preview
+                                    || resources.test_started.is_some()
+                                    || resources.long_samples.is_empty(),
+                            )
+                            .on_click(cx.listener(|ui, _, _, cx| {
+                                ui.resources.feedback = match ui
+                                    .resources
+                                    .save_baseline(ui.preview, &store::dir())
+                                {
+                                    Ok(()) => "已保存本次摘要。开始另一轮长测后可读取对比。".into(),
+                                    Err(e) => format!("基线未保存：{e}"),
+                                };
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("baseline-compare")
+                            .small()
+                            .label("读取基线对比")
+                            .disabled(self.preview)
+                            .on_click(cx.listener(|ui, _, _, cx| {
+                                ui.resources.feedback =
+                                    match ui.resources.load_baseline(ui.preview, &store::dir()) {
+                                        Ok(()) => {
+                                            "已读取本机基线。请比较相同时长和工作负载的样本。"
+                                                .into()
+                                        }
+                                        Err(e) => {
+                                            ui.resources.baseline = None;
+                                            format!("无法对比：{e}")
+                                        }
+                                    };
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when_some(resources.summary.as_ref(), |body, summary| {
+                let growth = if let Some([a, b, c]) = resources.hourly {
+                    let trend = if c > b && b > a {
+                        "连续上升，建议检查缓存（不等同于泄漏）"
+                    } else {
+                        "未连续上升"
+                    };
+                    format!(
+                        "近三小时私有内存中位数：{} → {} → {} · {trend}",
+                        bytes(a),
+                        bytes(b),
+                        bytes(c)
+                    )
+                } else {
+                    "最近三小时连续样本不足，暂不判断长期趋势。".into()
+                };
+                body.child(text(summary.describe("本次")).text_sm())
+                    .child(text(growth).text_sm())
+            })
+            .when_some(resources.baseline.as_ref(), |body, base| {
+                body.child(text(base.describe("基线")).text_sm())
+                    .when_some(resources.summary.as_ref(), |d, summary| {
+                        d.child(text(summary.compare(base)).text_sm())
+                    })
+            })
             .when(!resources.feedback.is_empty(), |body| {
                 body.child(text(resources.feedback.clone()).text_color(p.muted))
             })
@@ -333,9 +534,15 @@ impl LotteryApp {
 
     pub(super) fn tick_resources(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
-        let visible = !self.ui_suspended && self.page == Page::Tools && self.tools_tab == 0;
+        let visible = !self.ui_suspended && ((self.page == Page::Tools && self.tools_tab == 0)
+            || (self.page == Page::Dashboard && self.ui_preferences.dashboard.resources && self.expanded_panel.is_none()));
         let active = self.resources.test_active(now);
-        if !visible && !self.resources.sampling_enabled && !active {
+        if !visible
+            && !self.resources.sampling_enabled
+            && !active
+            && !self.resources.alerts.enabled
+            && !(self.performance.adaptive() && !self.ui_suspended)
+        {
             self.resources.cpu_previous = None;
             return;
         }
@@ -347,7 +554,12 @@ impl LotteryApp {
             return;
         }
         self.resources.sample(&self.shared, now);
-        if visible {
+        let foreground = self.resources.alerts.enabled
+            && !self.ui_suspended
+            && !self
+                .native
+                .is_some_and(NativeWindow::notification_background);
+        if self.resources.show_alert(&mut self.footer, foreground, now) || visible {
             cx.notify();
         }
     }
@@ -648,6 +860,7 @@ mod tests {
                 cpu_percent: Some(4.0),
                 ..Sample::default()
             },
+            Instant::now(),
             false,
         );
         let output = report.report_text((warning, network, other));
@@ -677,6 +890,48 @@ mod tests {
             std::fs::remove_file(file)?;
         }
         std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn baseline_round_trip_is_explicit_and_preserves_damaged_data() -> anyhow::Result<()> {
+        let dir = crate::webdav::tests::Sandbox::new();
+        let mut r = Resources::default();
+        let now = Instant::now();
+        r.begin_test(super::TestDuration::EightHours, now);
+        r.push(
+            Sample {
+                cpu_percent: Some(2.),
+                memory_bytes: Some(10),
+                ..Default::default()
+            },
+            now,
+            true,
+        );
+        assert!(r.save_baseline(false, &dir.0).is_err());
+        r.stop_test(now + Duration::from_secs(5));
+        assert!(r.save_baseline(true, &dir.0).is_err());
+        r.save_baseline(false, &dir.0)?;
+        let mut second = Resources::default();
+        second.load_baseline(false, &dir.0)?;
+        assert_eq!(r.summary, second.baseline);
+        second.begin_test(super::TestDuration::EightHours, now);
+        second.push(
+            Sample {
+                cpu_percent: Some(5.),
+                ..Default::default()
+            },
+            now,
+            true,
+        );
+        assert!(second
+            .summary
+            .unwrap()
+            .compare(second.baseline.as_ref().unwrap())
+            .contains("+3.0 个百分点"));
+        let path = dir.0.join("resource-baseline.json");
+        std::fs::write(&path, b"bad")?;
+        assert!(r.save_baseline(false, &dir.0).is_err());
+        assert_eq!(std::fs::read(&path)?, b"bad");
         Ok(())
     }
     #[test]

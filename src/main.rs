@@ -54,13 +54,25 @@ use std::process::ExitCode;
 
 // 先建立用户数据目录的进程独占，再将窗口与后台任务的生命周期交给界面事件循环。
 fn main() -> ExitCode {
-    let dir = store::dir();
+    let home = store::default_dir();
+    let preview = std::env::args_os().any(|a| a == "--preview");
+    let mut changed = false;
+    let locks = database::backups::maintenance::location::open(&home, preview, confirm_location, &mut changed);
     run_startup(
-        instance::InstanceGuard::acquire(&dir),
-        || backup_bundle::recover_pending(&dir),
-        ui::run,
+        locks,
+        || if preview { Ok(false) } else { backup_bundle::recover_pending(&store::dir()) },
+        || ui::run(changed),
         startup_message,
     )
+}
+
+fn confirm_location(message: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let body: Vec<_> = message.encode_utf16().chain(Some(0)).collect();
+    let title: Vec<_> = "直播抽奖助手 · 数据目录迁移".encode_utf16().chain(Some(0)).collect();
+    // 未进入 GPUI 事件循环。关闭、失败或默认选择均不得授权迁移。
+    unsafe { MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(),
+        MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES }
 }
 
 fn run_startup<G>(

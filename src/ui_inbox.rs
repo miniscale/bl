@@ -1,7 +1,10 @@
-//! 只在本次运行中保留近期通知。沿用原始通知时间，避免系统渠道回退时重复记入。
+//! 收件箱保留本次运行的完整通知；可选的按账号本地历史只保留固定类别、时间与已读状态。
 use super::*;
 use crate::notification::{Kind, Notice};
 use std::collections::VecDeque;
+
+#[path = "ui_notice_history.rs"]
+mod history;
 
 /// 通知目标对应的操作文案。底部反馈和近期通知共用这一份，避免同一目标出现两套名称。
 pub(super) fn notice_action_label(target: crate::notification::Target) -> &'static str {
@@ -27,18 +30,20 @@ enum Category {
 }
 
 impl Category {
+    const OPTIONS: [(Self, &'static str); 5] = [
+        (Self::All, "全部"),
+        (Self::Win, "中奖"),
+        (Self::Attention, "需关注"),
+        (Self::Lottery, "活动"),
+        (Self::Live, "开播"),
+    ];
+
+    fn includes(self, event: history::Event) -> bool {
+        self == Self::All || self == event.category()
+    }
+
     fn matches(self, kind: Kind) -> bool {
-        self == Self::All
-            || self
-                == match kind {
-                    Kind::Win(_) => Self::Win,
-                    Kind::LoginExpired
-                    | Kind::Stopped(_)
-                    | Kind::Failed(_)
-                    | Kind::Verification(_) => Self::Attention,
-                    Kind::Discovery(_) | Kind::RedDiscovery(_) | Kind::Joined(_) => Self::Lottery,
-                    Kind::Live { .. } => Self::Live,
-                }
+        self.includes(kind.into())
     }
 }
 
@@ -47,12 +52,52 @@ impl Category {
 #[derive(Default)]
 pub(in crate::ui) struct Inbox {
     entries: VecDeque<(String, Notice)>,
+    // 用户清空列表或旧项被挤出后，仍应识别同一次通知的迟到渠道回退。
+    seen: VecDeque<(Kind, Instant)>,
+    history: history::History,
     until: Option<Instant>,
     unread: bool,
     category: Category,
     pending_clear: Vec<(Kind, Instant)>,
 }
 impl Inbox {
+    pub(in crate::ui) fn new(preview: bool) -> Self {
+        Self {
+            history: history::History::new(preview),
+            ..Self::default()
+        }
+    }
+
+    pub(in crate::ui) fn reset_account(&mut self) {
+        let mut history = std::mem::take(&mut self.history);
+        history.select(None);
+        *self = Self {
+            history,
+            ..Self::default()
+        };
+    }
+
+    pub(in crate::ui) fn set_account_uid(&mut self, uid: Option<u64>) {
+        let uid = uid.filter(|&id| id > 0);
+        if !self.history.available() || self.history.uid() == uid {
+            return;
+        }
+        if self.history.uid().is_some() {
+            self.reset_account();
+        }
+        if uid.is_some() {
+            self.history.select(uid);
+        }
+    }
+
+    pub(in crate::ui) fn poll_history(&mut self) -> bool {
+        self.history.poll()
+    }
+
+    pub(in crate::ui) fn history_busy(&self) -> bool {
+        self.history.busy()
+    }
+
     fn remaining_minutes(&self, now: Instant) -> Option<u128> {
         self.until?
             .checked_duration_since(now)
@@ -84,19 +129,21 @@ impl Inbox {
         self.until.is_some()
     }
     pub(in crate::ui) fn expire(&mut self, now: Instant) -> bool {
+        self.seen
+            .retain(|&(_, at)| !crate::notification::expired(at));
         self.until.take_if(|at| *at <= now).is_some()
     }
     // 返回是否仍处于免打扰，供分发端决定渠道；免打扰期间仍收集通知并设置未读状态。
     // 同种通知且创建瞬间一致视为渠道回退的同一事件，不重复入队，也不重写首次展示时间。
     pub(in crate::ui) fn collect(&mut self, n: &Notice, now: Instant) -> bool {
         self.expire(now);
-        if !self
-            .entries
-            .iter()
-            .any(|(_, prev)| prev.kind == n.kind && prev.created_at() == n.created_at())
-        {
-            self.entries
-                .push_front((crate::model::local_time(), n.clone()));
+        let key = (n.kind, n.created_at());
+        if !self.seen.contains(&key) {
+            self.seen.push_front(key);
+            self.seen.truncate(512);
+            let at = crate::model::local_time();
+            self.history.capture(n.kind, &at);
+            self.entries.push_front((at, n.clone()));
             self.entries.truncate(50);
             self.unread = true;
         }
@@ -104,6 +151,128 @@ impl Inbox {
     }
 }
 impl LotteryApp {
+    pub(super) fn notice_history_view(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let history = &self.inbox.history;
+        let p = Palette::new(cx);
+        let owner = cx.weak_entity();
+        let scroll = self.tools_scroll.clone();
+        let mut content = col().gap_3();
+        content = content.child(
+            row().flex_wrap().gap_2().items_center()
+                .child(text("通知历史仅保存通知类别、发生时间和已读状态；标题、正文、账号标识及日志不会写入。"))
+                .child(Button::new("history-enabled").label(if history.snapshot.as_ref().is_some_and(|s| s.enabled) { "已开启" } else { "已关闭" })
+                    .disabled(self.preview || history.uid().is_none() || history.locked() || history.error.is_some() || history.snapshot.is_none())
+                    .on_click(cx.listener(|ui, _, _, cx| { ui.inbox.history.toggle(); cx.notify(); })))
+                .child(Button::new("history-read-all").label("全部标为已读")
+                    .disabled(history.locked() || history.error.is_some() || history.snapshot.is_none())
+                    .on_click(cx.listener(|ui, _, _, cx| { ui.inbox.history.mark_read(None); cx.notify(); })))
+                .child(Button::new("history-clear").label(if history.pending_clear.is_some() { "确认清空" } else { "清空历史" })
+                    .disabled(history.locked() || history.error.is_some() || history.snapshot.as_ref().is_none_or(|s| s.entries.is_empty()))
+                    .on_click(cx.listener(|ui, _, _, cx| { ui.inbox.history.clear(ui.inbox.history.pending_clear.is_some()); cx.notify(); })))
+        );
+        if self.preview {
+            content = content.child(text("示例预览不会读取或写入通知历史。").text_color(p.muted));
+        } else if history.uid().is_none() {
+            content = content.child(
+                text("账号标识尚未初始化；打开账号相关页面或开始监控后自动加载历史。")
+                    .text_color(p.muted),
+            );
+        } else if let Some(error) = history.error {
+            content = content.child(text(error).text_color(p.danger));
+        } else if history.snapshot.is_none() {
+            content = content.child(text("正在读取通知历史…").text_color(p.muted));
+        } else if history.snapshot.as_ref().is_some_and(|s| !s.enabled) {
+            content = content.child(
+                text("历史记录已关闭。开启后新通知将按类别、时间和已读状态保存。")
+                    .text_color(p.muted),
+            );
+        } else if let Some(snapshot) = &history.snapshot {
+            let mut filters = row().gap_1().flex_wrap();
+            for (i, (category, label)) in Category::OPTIONS.into_iter().enumerate() {
+                let count = snapshot
+                    .entries
+                    .iter()
+                    .filter(|e| category.includes(e.event))
+                    .count();
+                let select = owner.clone();
+                filters = filters.child(
+                    Button::new(("history-filter", i))
+                        .small()
+                        .ghost()
+                        .label(format!("{label} {count}"))
+                        .toggled(history.category == category)
+                        .on_click(move |_, w, cx| {
+                            let _ = select.update(cx, |ui, cx| {
+                                ui.inbox.history.category = category;
+                                ui.inbox.history.pending_clear = None;
+                                ui.tools_scroll.set_offset(Default::default());
+                                cx.notify();
+                            });
+                            w.refresh();
+                        }),
+                );
+            }
+            content = content.child(filters);
+            let visible = snapshot
+                .entries
+                .iter()
+                .filter(|e| history.category.includes(e.event));
+            let mut rows = col().gap_2();
+            let mut any = false;
+            for entry in visible {
+                any = true;
+                let serial = entry.serial;
+                let next_read = !entry.read;
+                let select = owner.clone();
+                rows = rows.child(
+                    row()
+                        .gap_3()
+                        .p_2()
+                        .rounded_lg()
+                        .bg(p.soft)
+                        .flex_shrink_0()
+                        .child(text(entry.at.clone()).text_xs().text_color(p.muted))
+                        .child(text(entry.event.label()).flex_1())
+                        .child(
+                            text(if entry.read { "已读" } else { "未读" })
+                                .text_color(if entry.read { p.muted } else { p.accent }),
+                        )
+                        .child(
+                            Button::new(("history-read", serial))
+                                .small()
+                                .link()
+                                .label(if entry.read {
+                                    "标为未读"
+                                } else {
+                                    "标为已读"
+                                })
+                                .disabled(history.locked() || history.error.is_some())
+                                .on_click(move |_, w, cx| {
+                                    let _ = select.update(cx, |ui, cx| {
+                                        ui.inbox.history.mark_read(Some((serial, next_read)));
+                                        cx.notify();
+                                    });
+                                    w.refresh();
+                                }),
+                        ),
+                );
+            }
+            if !any {
+                rows = rows.child(text("此分类暂无通知历史。").text_color(p.muted));
+            }
+            content = content.child(rows);
+        }
+        col().flex_1().min_h_0().child(scroll_area(
+            "notice-history-scroll",
+            &self.tools_scroll,
+            content,
+        ))
+    }
+
     pub(super) fn inbox_button(&self, p: Palette, cx: &mut Context<Self>) -> Button {
         let muted = self.inbox.muted();
         Button::new("recent-notices")
@@ -140,16 +309,7 @@ impl LotteryApp {
             let inbox = &app.read(cx).inbox;
             let p = Palette::new(cx);
             let mut filters = row().gap_1().flex_wrap();
-            for (i, (category, label)) in [
-                (Category::All, "全部"),
-                (Category::Win, "中奖"),
-                (Category::Attention, "需关注"),
-                (Category::Lottery, "活动"),
-                (Category::Live, "开播"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            for (i, (category, label)) in Category::OPTIONS.into_iter().enumerate() {
                 let count = inbox
                     .entries
                     .iter()
@@ -234,6 +394,7 @@ impl LotteryApp {
             }
             let clear = owner.clone();
             let cancel = owner.clone();
+            let history = owner.clone();
             let confirming = !inbox.pending_clear.is_empty();
             let remaining = inbox.remaining_minutes(Instant::now());
             let mut mute = row().gap_1().flex_wrap().items_center().child(
@@ -290,7 +451,7 @@ impl LotteryApp {
                                 .label(if confirming {
                                     format!("确认清空 {} 条", inbox.pending_clear.len())
                                 } else if inbox.category == Category::All {
-                                    "清空全部".into()
+                                    "清空本次".into()
                                 } else {
                                     "清空此分类".into()
                                 })
@@ -317,6 +478,22 @@ impl LotteryApp {
                                     w.refresh();
                                 },
                             ))
+                        })
+                        .when(!confirming, |footer| {
+                            footer.child(
+                                Button::new("open-notice-history")
+                                    .label("通知历史")
+                                    .on_click(move |_, w, cx| {
+                                        w.close_dialog(cx);
+                                        let _ = history.update(cx, |ui, cx| {
+                                            if !ui.preview && !ui.exiting {
+                                                ui.tools_tab = 8;
+                                                ui.tools_scroll.set_offset(Default::default());
+                                                ui.navigate(Page::Tools, w, cx);
+                                            }
+                                        });
+                                    }),
+                            )
                         })
                         .child(
                             Button::new("close-inbox")

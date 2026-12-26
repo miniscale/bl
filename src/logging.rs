@@ -256,6 +256,13 @@ impl Deref for LogBuffer {
 
 impl LogBuffer {
     pub(crate) fn retained_bytes(&self) -> usize { self.bytes }
+    // 仅释放闲置队列容量，不改变保留条数、顺序、日志正文或增量同步版本。
+    pub(crate) fn reclaim_capacity(&mut self) -> bool {
+        let target = self.entries.len().max(256);
+        if self.entries.capacity() <= target.saturating_mul(3) { return false; }
+        self.entries.shrink_to(target);
+        true
+    }
     pub fn revision(&self) -> (u64, u64) { (self.revision, self.layout_revision) }
 
     /// 布局版本一致时，按行编号移除已淘汰的前缀，刷新可能被合并的旧末行，再追加新行。

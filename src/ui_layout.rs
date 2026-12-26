@@ -34,7 +34,11 @@ pub(crate) struct Palette {
 impl Palette {
     // 主色和选中衬底取运行中主题，其余中性色按当前深浅模式配对，避免读尚未保存的表单值。
     pub fn new(cx: &App) -> Self {
-        Self::for_mode(cx.theme().mode == ThemeMode::Dark, cx.theme().primary, cx.theme().selection)
+        Self::for_mode(
+            cx.theme().mode == ThemeMode::Dark,
+            cx.theme().primary,
+            cx.theme().selection,
+        )
     }
 
     pub fn for_mode(dark: bool, accent: Hsla, tint: Hsla) -> Self {
@@ -58,22 +62,46 @@ impl Palette {
 
     /// 仅定义面板外框；列表、表单与勋章墙分别管理内容边距和滚动区域。
     pub fn panel_frame(self, content: Div) -> Div {
-        content.bg(self.panel).border_1().border_color(self.line).rounded_xl()
+        content
+            .bg(self.panel)
+            .border_1()
+            .border_color(self.line)
+            .rounded_xl()
     }
 
     pub fn segment_bar(self) -> Div {
-        div().flex().items_center().gap_1().p_1().rounded_lg()
-            .bg(self.panel).border_1().border_color(self.line)
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .p_1()
+            .rounded_lg()
+            .bg(self.panel)
+            .border_1()
+            .border_color(self.line)
     }
 
     pub fn segment(self, button: Button, selected: bool) -> Button {
-        button.ghost().small().rounded_md().toggled(selected)
-            .when(selected, |b| b.bg(self.tint).text_color(self.accent).font_weight(gpui_kit::FontWeight::SEMIBOLD))
+        button
+            .ghost()
+            .small()
+            .rounded_md()
+            .toggled(selected)
+            .when(selected, |b| {
+                b.bg(self.tint)
+                    .text_color(self.accent)
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            })
             .when(!selected, |b| b.text_color(self.muted))
     }
 
     pub fn empty_icon(self, name: IconName) -> Div {
-        div().flex_shrink_0().p_3().rounded_full().bg(self.tint).text_color(self.accent)
+        div()
+            .flex_shrink_0()
+            .p_3()
+            .rounded_full()
+            .bg(self.tint)
+            .text_color(self.accent)
             .child(Icon::new(name).size_6())
     }
 
@@ -104,7 +132,11 @@ pub(crate) fn rem_size(font_size: u64) -> f32 {
 
 /// 按基准字号折算，保证侧栏、表头和实际内容使用同一宽度基准。
 pub fn sidebar_width(collapsed: bool) -> f32 {
-    if collapsed { 64. } else { 188. }
+    if collapsed {
+        64.
+    } else {
+        188.
+    }
 }
 
 /// 先将窗口宽度折回默认字号，再扣除当前侧栏和两侧留白，避免字号缩放被计算两次。
@@ -183,12 +215,59 @@ pub enum RoomGroup {
     Named(String),
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DashboardLayout {
+    pub order: [usize; 5],
+    pub visible: [bool; 5],
+    pub summary: bool,
+    pub logs: bool,
+    pub rooms: bool,
+    pub shortcuts: bool,
+    pub resources: bool,
+    pub network: bool,
+    pub medal_task: bool,
+    pub logs_first: bool,
+}
+
+impl Default for DashboardLayout {
+    fn default() -> Self {
+        Self {
+            order: [0, 1, 2, 3, 4],
+            visible: [true; 5],
+            summary: true,
+            logs: true,
+            rooms: true,
+            shortcuts: false,
+            resources: false,
+            network: false,
+            medal_task: false,
+            logs_first: false,
+        }
+    }
+}
+
+impl DashboardLayout {
+    pub fn safe_order(self) -> [usize; 5] {
+        let mut sorted = self.order;
+        sorted.sort_unstable();
+        if sorted == Self::default().order {
+            self.order
+        } else {
+            Self::default().order
+        }
+    }
+}
+
 /// 各记录页和勋章墙分别保存展示模式，旧版偏好文件缺失字段取默认值。
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Preferences {
     // 侧栏、页面模式、筛选与房间标记共用一个本地偏好文件，与 Config 的草稿/保存流程独立。
     pub sidebar_collapsed: bool,
+    // 顺序固定为唤回主窗口、切换悬浮窗；旧偏好未指定时不占用任何系统热键。
+    pub desktop_hotkeys: [bool; 2],
+    pub dashboard: DashboardLayout,
     pub pending: ViewMode,
     pub active: ViewMode,
     pub ended: ViewMode,
@@ -209,6 +288,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             sidebar_collapsed: false,
+            desktop_hotkeys: [false; 2],
+            dashboard: Default::default(),
             pending: ViewMode::List,
             active: ViewMode::List,
             ended: ViewMode::List,
@@ -235,8 +316,14 @@ impl Preferences {
         match &self.room_group {
             None => true,
             Some(RoomGroup::Pinned) => self.room_labels.get(&source).is_some_and(|r| r.pinned),
-            Some(RoomGroup::Ungrouped) => self.room_labels.get(&source).is_none_or(|r| r.group.is_empty()),
-            Some(RoomGroup::Named(name)) => self.room_labels.get(&source).is_some_and(|r| &r.group == name),
+            Some(RoomGroup::Ungrouped) => self
+                .room_labels
+                .get(&source)
+                .is_none_or(|r| r.group.is_empty()),
+            Some(RoomGroup::Named(name)) => self
+                .room_labels
+                .get(&source)
+                .is_some_and(|r| &r.group == name),
         }
     }
 
@@ -285,8 +372,7 @@ pub fn record_grid(width: f32, scale: f32, gap: f32) -> (u16, f32) {
 /// 宽度和间距均为逻辑像素；计算时只扣除相邻卡片间的 N - 1 个间距。
 pub fn card_columns_with_gap(width: f32, minimum: f32, gap: f32, maximum: u16) -> u16 {
     // N 列需要 N * minimum + (N - 1) * gap；整理为此商后向下取整，再限制上下界。
-    (((width.max(0.) + gap) / (minimum + gap)).floor() as u16)
-        .clamp(1, maximum.max(1))
+    (((width.max(0.) + gap) / (minimum + gap)).floor() as u16).clamp(1, maximum.max(1))
 }
 
 /// 生成共享的视图切换器；父组件提供独立 ID 和回调，负责更新及保存偏好。
@@ -299,26 +385,24 @@ pub fn view_switch(
     // 控件本身不改偏好；共享回调由父页面持有保存与回滚策略，同组按钮以模式区分元素身份。
     let on_change = Rc::new(on_change);
     let p = Palette::new(cx);
-    p.segment_bar()
-        .flex_shrink_0()
-        .children(
-            [
-                (ViewMode::List, IconName::List, "列表视图"),
-                (ViewMode::Cards, IconName::LayoutGrid, "卡片视图"),
-            ]
-            .into_iter()
-            .map(|(mode, icon, label)| {
-                let on_change = on_change.clone();
-                p.segment(Button::new((id, mode as usize)), mode == current)
-                    .icon(icon)
-                    .accessibility_label(label)
-                    .tooltip(match mode {
-                        ViewMode::List => "列表视图 · 每行显示一项。只记住当前页的布局。",
-                        ViewMode::Cards => "卡片视图 · 根据窗口宽度排列。只记住当前页的布局。",
-                    })
-                    .on_click(move |_, window, cx| on_change(&mode, window, cx))
-            }),
-        )
+    p.segment_bar().flex_shrink_0().children(
+        [
+            (ViewMode::List, IconName::List, "列表视图"),
+            (ViewMode::Cards, IconName::LayoutGrid, "卡片视图"),
+        ]
+        .into_iter()
+        .map(|(mode, icon, label)| {
+            let on_change = on_change.clone();
+            p.segment(Button::new((id, mode as usize)), mode == current)
+                .icon(icon)
+                .accessibility_label(label)
+                .tooltip(match mode {
+                    ViewMode::List => "列表视图 · 每行显示一项。只记住当前页的布局。",
+                    ViewMode::Cards => "卡片视图 · 根据窗口宽度排列。只记住当前页的布局。",
+                })
+                .on_click(move |_, window, cx| on_change(&mode, window, cx))
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -344,6 +428,7 @@ mod tests {
         );
         let preferences = Preferences {
             sidebar_collapsed: true,
+            desktop_hotkeys: [true, false],
             pending: ViewMode::Cards,
             active: ViewMode::List,
             medals: ViewMode::List,
@@ -385,7 +470,9 @@ mod tests {
                 highlights: preferences.medal_filters.highlights.clone(),
                 task_scope: preferences.medal_filters.task_scope,
                 show_task_details: preferences.medal_filters.show_task_details,
-                hide_completed_task_progress: preferences.medal_filters.hide_completed_task_progress,
+                hide_completed_task_progress: preferences
+                    .medal_filters
+                    .hide_completed_task_progress,
                 ..Default::default()
             },
             ..preferences
@@ -441,20 +528,41 @@ mod tests {
                 assert_eq!(preferences.room_search, "旧查询");
                 let saved = serde_json::to_value(&preferences).unwrap();
                 assert_eq!(saved["room_filter"], legacy["room_filter"]);
-                assert_eq!(serde_json::from_value::<Preferences>(saved).unwrap(), preferences);
+                assert_eq!(
+                    serde_json::from_value::<Preferences>(saved).unwrap(),
+                    preferences
+                );
             }
         }
         for (json, expected) in [
             (r#"{}"#, RoomFilter::default()),
             (r#"{"room_filter":{}}"#, RoomFilter::default()),
-            (r#"{"room_filter":{"live":null,"connection":null}}"#, RoomFilter::default()),
-            (r#"{"room_filter":{"live":"streaming"}}"#, RoomFilter { live: Some(Live::Streaming), connection: None }),
-            (r#"{"room_filter":{"connection":"paused"}}"#, RoomFilter { live: None, connection: Some(Connection::Paused) }),
+            (
+                r#"{"room_filter":{"live":null,"connection":null}}"#,
+                RoomFilter::default(),
+            ),
+            (
+                r#"{"room_filter":{"live":"streaming"}}"#,
+                RoomFilter {
+                    live: Some(Live::Streaming),
+                    connection: None,
+                },
+            ),
+            (
+                r#"{"room_filter":{"connection":"paused"}}"#,
+                RoomFilter {
+                    live: None,
+                    connection: Some(Connection::Paused),
+                },
+            ),
         ] {
             let preferences: Preferences = serde_json::from_str(json).unwrap();
             assert_eq!(preferences.room_filter, expected);
             let saved = serde_json::to_string(&preferences).unwrap();
-            assert_eq!(serde_json::from_str::<Preferences>(&saved).unwrap(), preferences);
+            assert_eq!(
+                serde_json::from_str::<Preferences>(&saved).unwrap(),
+                preferences
+            );
         }
     }
 
@@ -462,12 +570,19 @@ mod tests {
     fn old_medal_filters_keep_details_visible_and_preserve_filters() {
         let preferences: Preferences = serde_json::from_str(
             r#"{"medal_filters":{"filter":"selected","search":"保留","highlights":["live"]}}"#,
-        ).unwrap();
+        )
+        .unwrap();
         assert!(preferences.medal_filters.show_task_details);
         assert_eq!(preferences.medal_filters.task_scope, TaskScope::AllSelected);
-        assert_eq!(preferences.medal_filters.filter, crate::medal::Filter::Selected);
+        assert_eq!(
+            preferences.medal_filters.filter,
+            crate::medal::Filter::Selected
+        );
         assert_eq!(preferences.medal_filters.search, "保留");
-        assert_eq!(preferences.medal_filters.highlights, [crate::medal::Filter::Live]);
+        assert_eq!(
+            preferences.medal_filters.highlights,
+            [crate::medal::Filter::Live]
+        );
         assert!(!preferences.medal_filters.hide_completed_task_progress);
     }
 
@@ -520,7 +635,9 @@ mod tests {
             ..Default::default()
         };
         let size = serde_json::to_vec_pretty(&prefs).unwrap().len();
-        prefs.room_search.push_str(&"x".repeat(MAX_PREFERENCES_BYTES - size));
+        prefs
+            .room_search
+            .push_str(&"x".repeat(MAX_PREFERENCES_BYTES - size));
         prefs.save(&directory).unwrap();
         let saved = fs::read(&path).unwrap();
         assert_eq!(saved.len(), MAX_PREFERENCES_BYTES);
@@ -537,9 +654,18 @@ mod tests {
     #[test]
     fn trends_chart_preference_is_backward_and_forward_compatible() {
         for (json, expected) in [
-            (r#"{"sidebar_collapsed":true,"room_search":"保留"}"#, TrendChartMode::Bar),
-            (r#"{"sidebar_collapsed":true,"room_search":"保留","trends_chart_mode":"future-mode"}"#, TrendChartMode::Bar),
-            (r#"{"sidebar_collapsed":true,"room_search":"保留","trends_chart_mode":"line"}"#, TrendChartMode::Line),
+            (
+                r#"{"sidebar_collapsed":true,"room_search":"保留"}"#,
+                TrendChartMode::Bar,
+            ),
+            (
+                r#"{"sidebar_collapsed":true,"room_search":"保留","trends_chart_mode":"future-mode"}"#,
+                TrendChartMode::Bar,
+            ),
+            (
+                r#"{"sidebar_collapsed":true,"room_search":"保留","trends_chart_mode":"line"}"#,
+                TrendChartMode::Line,
+            ),
         ] {
             let preferences: Preferences = serde_json::from_str(json).unwrap();
             assert_eq!(preferences.trends_chart_mode, expected);
@@ -548,8 +674,13 @@ mod tests {
             let saved = serde_json::to_string(&preferences).unwrap();
             assert!(saved.contains(if expected == TrendChartMode::Line {
                 "\"trends_chart_mode\":\"line\""
-            } else { "\"trends_chart_mode\":\"bar\"" }));
-            assert_eq!(serde_json::from_str::<Preferences>(&saved).unwrap(), preferences);
+            } else {
+                "\"trends_chart_mode\":\"bar\""
+            }));
+            assert_eq!(
+                serde_json::from_str::<Preferences>(&saved).unwrap(),
+                preferences
+            );
         }
     }
 
@@ -565,6 +696,22 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_layout_preserves_legacy_defaults_and_rejects_invalid_indices() {
+        let mut prefs: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(prefs.dashboard.logs && prefs.dashboard.summary);
+        prefs.dashboard.order = [4, 0, 3, 1, 2];
+        prefs.dashboard.visible[0] = false;
+        let restored: Preferences =
+            serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
+        assert_eq!(restored.dashboard.safe_order(), prefs.dashboard.order);
+        assert!(!restored.dashboard.visible[0]);
+        for invalid in [[4, 4, 1, 2, 3], [0, 1, 2, 3, usize::MAX]] {
+            prefs.dashboard.order = invalid;
+            assert_eq!(prefs.dashboard.safe_order(), [0, 1, 2, 3, 4]);
+        }
+    }
+
+    #[test]
     fn page_width_tracks_sidebar_and_scaled_fonts() {
         assert_eq!(content_width(1200., 1., false), 972.);
         assert_eq!(content_width(1200., 1., true), 1096.);
@@ -573,7 +720,15 @@ mod tests {
         let width = content_width(minimum, scale, false);
         assert!((510.0..530.0).contains(&width));
         assert_eq!(record_grid((width - 12.) * scale, scale, 8.).0, 1);
-        assert_eq!(record_grid((content_width(minimum, scale, true) - 12.) * scale, scale, 8.).0, 2);
+        assert_eq!(
+            record_grid(
+                (content_width(minimum, scale, true) - 12.) * scale,
+                scale,
+                8.
+            )
+            .0,
+            2
+        );
         assert_eq!(content_width(100., scale, false), 0.);
     }
 
@@ -582,7 +737,10 @@ mod tests {
         assert_eq!(record_grid(948., 1., 8.), (3, 932. / 3.));
         assert_eq!(record_grid(948., 1., 24.), (2, 462.));
         assert_eq!(record_grid(708., 1., 8.), (2, 350.));
-        assert_eq!(record_grid(636., font_scale(crate::model::MAX_UI_FONT_SIZE), 8.).0, 1);
+        assert_eq!(
+            record_grid(636., font_scale(crate::model::MAX_UI_FONT_SIZE), 8.).0,
+            1
+        );
         assert_eq!(record_grid(1668., 1., 8.).0, 5);
         assert_eq!(record_grid(0., 1., 8.), (1, 0.));
     }

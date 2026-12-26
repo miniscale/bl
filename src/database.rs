@@ -944,6 +944,11 @@ pub fn history(dir:&Path,query:&Query,time:u64)->Result<History> {
     HistoryReader::default().page(dir,query,time)
 }
 impl HistoryReader {
+pub(crate) fn release_idle(&mut self) -> bool {
+    if self.source.is_none() { return false; }
+    *self = Self::default();
+    true
+}
 // 目录切换时重建连接；单页汇总与记录来自同一事务，允许缓存失效后重新聚合。
 pub fn page(&mut self,dir:&Path,query:&Query,time:u64)->Result<History> {
     if self.source.as_ref().is_none_or(|(path,_)|path!=dir) {
