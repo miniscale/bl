@@ -1,5 +1,8 @@
 //! 今日获取显示的边界与真实隐藏窗口鼠标回归；只使用预览数据，不发网络请求。
-use super::{feed_display, progress_ratio, MedalPanel, CHECKBOX_TEST_BOUNDS, DETAIL_TEST_EVENTS, FEED_TEST_BOUNDS, FEED_TEST_VALUES};
+use super::{
+    feed_display, progress_ratio, MedalPanel, CHECKBOX_TEST_BOUNDS, DETAIL_TEST_EVENTS,
+    FEED_TEST_BOUNDS, FEED_TEST_VALUES,
+};
 use crate::{
     account::Account,
     medal::{self, Medal},
@@ -7,9 +10,9 @@ use crate::{
     ui_layout::{self, ViewMode},
 };
 use gpui_kit::{
-    App, AppContext, Bounds, Entity, KeyDownEvent, KeyUpEvent, Keystroke, ListOffset, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, PlatformInput, Point,
-    Window, WindowBounds, WindowOptions, point, px, size,
+    point, px, size, App, AppContext, Bounds, Entity, KeyDownEvent, KeyUpEvent, Keystroke,
+    ListOffset, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput,
+    Point, Window, WindowBounds, WindowOptions,
 };
 use std::{cell::Cell, rc::Rc, time::Duration};
 
@@ -24,8 +27,14 @@ fn feed_display_uses_100_through_boundary_and_preserves_unknown_limit() {
         assert!((ratio - feed as f32 / 750_000.).abs() < 0.000001);
     }
     assert_eq!(feed_display(101, 750_000, true, false).0, "101/750000");
-    assert_eq!(feed_display(0, 750_000, false, false), ("0/100 · 待刷新".into(), 0.));
-    assert_eq!(feed_display(0, 750_000, false, true), ("0/750000 · 待刷新".into(), 0.));
+    assert_eq!(
+        feed_display(0, 750_000, false, false),
+        ("0/100 · 待刷新".into(), 0.)
+    );
+    assert_eq!(
+        feed_display(0, 750_000, false, true),
+        ("0/750000 · 待刷新".into(), 0.)
+    );
     assert_eq!(feed_display(77, 0, true, false), ("77/100".into(), 0.77));
     for feed in [0, 77, 101, u64::MAX] {
         let (text, ratio) = feed_display(feed, 0, true, true);
@@ -46,15 +55,34 @@ fn draw(window: &mut Window, cx: &mut App) {
 }
 
 fn move_pointer(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
-    window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }), cx);
+    window.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            ..Default::default()
+        }),
+        cx,
+    );
     draw(window, cx);
 }
 
 fn click_at(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
     for event in [
-        PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
-        PlatformInput::MouseDown(MouseDownEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
-        PlatformInput::MouseUp(MouseUpEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            ..Default::default()
+        }),
+        PlatformInput::MouseDown(MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        }),
+        PlatformInput::MouseUp(MouseUpEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        }),
     ] {
         window.dispatch_event(event, cx);
         draw(window, cx);
@@ -70,13 +98,25 @@ fn visible_center(bounds: Bounds<Pixels>, viewport: Bounds<Pixels>) -> Option<Po
 }
 
 fn assert_feed(expected: &str, ratio: f32) {
-    let (text, actual) = FEED_TEST_VALUES.with_borrow(|values| values.get(&1).cloned()).expect("首个主播应实际绘制今日获取");
+    let (text, actual) = FEED_TEST_VALUES
+        .with_borrow(|values| values.get(&1).cloned())
+        .expect("首个主播应实际绘制今日获取");
     assert_eq!(text, expected);
     assert!(actual.is_finite());
-    assert!((actual - ratio).abs() < 0.000001, "{text}: {actual} != {ratio}");
+    assert!(
+        (actual - ratio).abs() < 0.000001,
+        "{text}: {actual} != {ratio}"
+    );
 }
 
-fn check_case(panel: &Entity<MedalPanel>, feed: u64, limit: u64, stale: bool, window: &mut Window, cx: &mut App) {
+fn check_case(
+    panel: &Entity<MedalPanel>,
+    feed: u64,
+    limit: u64,
+    stale: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let day = medal::beijing_day(crate::model::now());
     let before = panel.update(cx, |panel, cx| {
         panel.feed_hovered.set(None);
@@ -90,30 +130,59 @@ fn check_case(panel: &Entity<MedalPanel>, feed: u64, limit: u64, stale: bool, wi
             state.rows_changed();
         }
         panel.tick(window, cx, true);
-        panel.scroll.state.scroll_to(ListOffset { item_ix: 1, offset_in_item: px(0.) });
+        panel.scroll.state.scroll_to(ListOffset {
+            item_ix: 1,
+            offset_in_item: px(0.),
+        });
         panel.state.lock().unwrap().medals[0].clone()
     });
     move_pointer(point(px(1.), px(1.)), window, cx);
     let displayed = if stale { 0 } else { feed };
     let suffix = if stale { " · 待刷新" } else { "" };
     let default_limit = if displayed > 100 { limit } else { 100 };
-    let unknown_default = if default_limit == 0 { " · 上限未知" } else { "" };
+    let unknown_default = if default_limit == 0 {
+        " · 上限未知"
+    } else {
+        ""
+    };
     let normal = format!("{displayed}/{default_limit}{unknown_default}{suffix}");
     assert_feed(&normal, progress_ratio(displayed, default_limit));
-    let target = FEED_TEST_BOUNDS.with_borrow(|bounds| bounds.get(&1).copied()).expect("今日获取行应有真实绘制边界");
+    let target = FEED_TEST_BOUNDS
+        .with_borrow(|bounds| bounds.get(&1).copied())
+        .expect("今日获取行应有真实绘制边界");
     let viewport = panel.read(cx).scroll.state.viewport_bounds();
     let position = target.center();
-    assert!(viewport.contains(&position) && position.x >= px(0.) && position.y >= px(0.)
-        && position.x < window.viewport_size().width && position.y < window.viewport_size().height,
-        "今日获取鼠标目标必须位于窗口与滚动视口内：{target:?} / {viewport:?}");
+    assert!(
+        viewport.contains(&position)
+            && position.x >= px(0.)
+            && position.y >= px(0.)
+            && position.x < window.viewport_size().width
+            && position.y < window.viewport_size().height,
+        "今日获取鼠标目标必须位于窗口与滚动视口内：{target:?} / {viewport:?}"
+    );
     move_pointer(position, window, cx);
-    assert_eq!(panel.read(cx).feed_hovered.get(), Some(1), "真实鼠标进入必须触发悬浮");
+    assert_eq!(
+        panel.read(cx).feed_hovered.get(),
+        Some(1),
+        "真实鼠标进入必须触发悬浮"
+    );
     let unknown = if limit == 0 { " · 上限未知" } else { "" };
-    assert_feed(&format!("{displayed}/{limit}{unknown}{suffix}"), progress_ratio(displayed, limit));
+    assert_feed(
+        &format!("{displayed}/{limit}{unknown}{suffix}"),
+        progress_ratio(displayed, limit),
+    );
     move_pointer(point(px(1.), px(1.)), window, cx);
-    assert_eq!(panel.read(cx).feed_hovered.get(), None, "鼠标离开后必须恢复默认");
+    assert_eq!(
+        panel.read(cx).feed_hovered.get(),
+        None,
+        "鼠标离开后必须恢复默认"
+    );
     assert_feed(&normal, progress_ratio(displayed, default_limit));
-    assert_eq!(panel.read(cx).state.lock().unwrap().medals[0], before, "悬浮不可改写接口数据或任务状态");
+    assert_eq!(
+        panel.read(cx).state.lock().unwrap().medals[0],
+        before,
+        "悬浮不可改写接口数据或任务状态"
+    );
 }
 
 #[test]
@@ -270,15 +339,21 @@ fn hidden_medal_card_click_checkbox_and_drag_do_not_conflict() {
                     click_at(click_position, window, cx);
                     assert_eq!(DETAIL_TEST_EVENTS.with_borrow(Clone::clone), vec![(7, 1, 0)],
                         "卡片/列表行空白处单击应打开 room=0 的详情，不应改变勾选");
-                    for key in ["enter", "space", "ctrl-enter"] {
+                    // 先点击第一位，再只移动鼠标到另一位；不靠坐标猜卡片的列数。
+                    let second_box = CHECKBOX_TEST_BOUNDS.with_borrow(|bounds| bounds.get(&2).copied())
+                        .expect("第二位主播也应可见");
+                    let second_position = point(second_box.left() - px(6.), second_box.center().y);
+                    assert!(viewport.contains(&second_position), "第二位主播的内边距应在视口内");
+                    for (key, position, anchor) in [("enter", second_position, 2), ("space", click_position, 1), ("ctrl-enter", click_position, 1)] {
                         DETAIL_TEST_EVENTS.with_borrow_mut(Vec::clear);
+                        move_pointer(position, window, cx);
                         let keystroke = Keystroke::parse(key).unwrap();
                         window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
                             keystroke: keystroke.clone(), is_held: false, prefer_character_input: false,
                         }), cx);
                         window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
                         draw(window, cx);
-                        let expected = if key == "ctrl-enter" { vec![] } else { vec![(7, 1, 0)] };
+                        let expected = if key == "ctrl-enter" { vec![] } else { vec![(7, anchor, 0)] };
                         assert_eq!(DETAIL_TEST_EVENTS.with_borrow(Clone::clone), expected, "聚焦卡片/行：{key}");
                     }
                     assert!(panel.read(cx).state.lock().unwrap().selected.is_empty());

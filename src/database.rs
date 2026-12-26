@@ -11,6 +11,8 @@ use std::{fs, io::{BufWriter, Write}, path::{Path,PathBuf},time::Duration};
 pub(crate) mod claims;
 #[path = "database_trends.rs"]
 pub(crate) mod trends;
+#[path = "database_room_stats.rs"]
+pub(crate) mod room_stats;
 #[path = "database_backups.rs"]
 pub(crate) mod backups;
 #[path = "database_sync.rs"]
@@ -95,19 +97,32 @@ fn history_search_version(db:&Connection)->Result<i64> {
     if !exists {return Ok(0);}
     Ok(db.query_row("SELECT coalesce(max(version),0) FROM lottery_search_meta",[],|r|r.get(0))?)
 }
+// 旧库无需重建检索投影；补齐排序索引即可。只读旧库也可按同一表达式查询。
+const DRAW_INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS search_draw ON lottery_search(coalesce(nullif(ends,0),updated) DESC,updated DESC,seq);
+CREATE INDEX IF NOT EXISTS search_status_draw ON lottery_search(status,coalesce(nullif(ends,0),updated) DESC,updated DESC,seq);";
+
 /// 为已有第一版主库建立检索投影。
 /// 结构变更、回填、FTS 索引与版本标记同时提交或回滚。
-fn ensure_history_search(db:&mut Connection)->Result<()> {
-    if history_search_version(db)?==2 {return Ok(());}
-    let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    match history_search_version(&tx)? {
-        2=>{tx.commit()?;return Ok(());},
-        0|1=>{},
-        other=>anyhow::bail!("历史检索索引版本不匹配：{other}"),
+fn ensure_history_search(db: &mut Connection) -> Result<()> {
+    if history_search_version(db)? == 2 {
+        db.execute_batch(DRAW_INDEXES)?;
+        return Ok(());
     }
-    let previous_version=history_search_version(&tx)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    match history_search_version(&tx)? {
+        2 => {
+            tx.execute_batch(DRAW_INDEXES)?;
+            tx.commit()?;
+            return Ok(());
+        }
+        0 | 1 => {}
+        other => anyhow::bail!("历史检索索引版本不匹配：{other}"),
+    }
+    let previous_version = history_search_version(&tx)?;
     tx.execute_batch(SEARCH_TABLES)?;
-    if previous_version==1 {
+    tx.execute_batch(DRAW_INDEXES)?;
+    if previous_version == 1 {
         // v1 已有 FTS 投影；只补充一/二标量 posting，保留旧 FTS 内容与原始投影。
         tx.execute_batch("DROP TRIGGER IF EXISTS lottery_records_search_cleanup;
             CREATE TRIGGER lottery_records_search_cleanup AFTER DELETE ON lottery_records BEGIN
@@ -780,12 +795,11 @@ pub struct Query {
 }
 impl Query {
     fn effective_status(&self) -> Option<&'static str> {
-        if self.wins { Some("win") } else { self.status }
-    }
-
-    // 单状态等值条件固定索引首列，余下的 (updated DESC, seq) 仍支持双向游标。
-    fn order_index(&self) -> &'static str {
-        if self.effective_status().is_some() { "search_status" } else { "search_recent" }
+        if self.wins {
+            Some("win")
+        } else {
+            self.status
+        }
     }
 
     pub fn filtered(&self) -> bool {
@@ -814,9 +828,13 @@ const SEARCH_TEXT: &str = "(p.room=?2 OR p.lot=?2 OR instr(p.title,?2)>0
     OR instr(p.host,?2)>0 OR instr(p.awards,?2)>0 OR instr(p.detail,?2)>0 OR instr(p.derived,?2)>0)";
 const FTS_MATCHES: &str = " AND p.seq IN (SELECT rowid FROM lottery_search_fts WHERE lottery_search_fts MATCH ?3)";
 const GRAM_MATCHES: &str = " AND p.seq IN (SELECT seq FROM lottery_search_grams WHERE gram=?3)";
-const HISTORY_ORDER: &str = " ORDER BY p.updated DESC,p.seq";
+const DRAW_TIME: &str = "coalesce(nullif(p.ends,0),p.updated)";
+const HISTORY_ORDER: &str = " ORDER BY draw_time DESC,p.updated DESC,p.seq";
 
-enum SearchCandidate { Fts(String), Gram(String) }
+enum SearchCandidate {
+    Fts(String),
+    Gram(String),
+}
 // trigram 至少需要三个 Unicode 标量；一/二标量改查精确 gram posting，NUL 沿旧残筛路径处理。
 // FTS 使用短语字面量，双引号翻倍，避免把 * - OR 等当成查询语法。
 fn search_candidate(search: &str) -> Option<SearchCandidate> {
@@ -891,17 +909,23 @@ impl HistoryFilter {
             sql.push_str(" AND ");
             sql.push_str(SEARCH_TEXT);
         }
-        Ok(Self { sql, args, range, fts, gram })
+        Ok(Self {
+            sql,
+            args,
+            range,
+            fts,
+            gram,
+        })
     }
 }
 
-// 首尾键取自 SQLite 的 (updated, seq) 索引列，不能用可能超出 i64 的 payload 时间。
+// 开奖时间（未知时用更新时间）、更新时间、首次写入序号。以 SQLite 实际键为准。
 #[derive(Clone, Copy)]
 struct PageCursor {
     page: usize,
     limit: usize,
-    first: (i64, i64),
-    last: (i64, i64),
+    first: (i64, i64, i64),
+    last: (i64, i64, i64),
 }
 
 // 游标随同一快照的汇总一起失效，不缓存行。data_version 只在同一只读连接中有比较意义。
@@ -990,72 +1014,136 @@ pub fn page(&mut self,dir:&Path,query:&Query,time:u64)->Result<History> {
         format!("WITH matches(seq) AS MATERIALIZED ({candidates})
             SELECT {counts},coalesce(sum(p.battery),0),
             count(*) FILTER(WHERE p.battery IS NOT NULL AND p.legacy=1)
-            FROM matches m JOIN lottery_search p ON p.seq=m.seq{filter}{summary_only}")
-    } else {
-        format!("SELECT {counts},coalesce(sum(p.battery),0),
+            FROM matches m JOIN lottery_search p ON p.seq=m.seq{filter}{summary_only}"
+                )
+            } else {
+                format!(
+                    "SELECT {counts},coalesce(sum(p.battery),0),
             count(*) FILTER(WHERE p.battery IS NOT NULL AND p.legacy=1)
-            FROM lottery_search p{filter}{summary_only}")
-    };
-    self.summary=Some(tx.query_row(&source,params_from_iter(&args),|r|Ok(Summary{
-            query:query.clone(),cursor:None,range,version,at:time,until,total:r.get(0)?,wins:r.get(1)?,
-            losses:r.get(2)?,joined:r.get(3)?,uncertain:r.get(4)?,unknown:r.get(5)?,battery:r.get(6)?,legacy:r.get(7)?
-        }))?);
+            FROM lottery_search p{filter}{summary_only}"
+                )
+            };
+            self.summary = Some(tx.query_row(&source, params_from_iter(&args), |r| {
+                Ok(Summary {
+                    query: query.clone(),
+                    cursor: None,
+                    range,
+                    version,
+                    at: time,
+                    until,
+                    total: r.get(0)?,
+                    wins: r.get(1)?,
+                    losses: r.get(2)?,
+                    joined: r.get(3)?,
+                    uncertain: r.get(4)?,
+                    unknown: r.get(5)?,
+                    battery: r.get(6)?,
+                    legacy: r.get(7)?,
+                })
+            })?);
+        }
+        let s = self.summary.as_mut().unwrap();
+        let mut result = History {
+            total: s.total,
+            wins: s.wins,
+            losses: s.losses,
+            joined: s.joined,
+            uncertain: s.uncertain,
+            unknown: s.unknown,
+            queried_at: time as u64,
+            next_day: range.map(|(_, end)| end as u64),
+            battery: s.battery,
+            legacy_battery_count: s.legacy,
+            ..History::default()
+        };
+        if result.total == 0 {
+            return Ok(result);
+        }
+        // 读取器允许调用方只取一条，配置页的最小页长只约束用户设置。
+        let limit = query
+            .limit
+            .clamp(1, crate::model::MAX_HISTORY_PAGE_SIZE as usize);
+        result.page = query.page.min((result.total - 1) / limit);
+        // 相邻页优先使用游标；没有可用游标时从较近的一端读取。
+        let seek = s
+            .cursor
+            .filter(|c| c.limit == limit && c.page.abs_diff(result.page) == 1);
+        let mut backwards = seek.is_some_and(|c| c.page > result.page);
+        let membership = if fts {
+            FTS_MATCHES
+        } else if gram {
+            GRAM_MATCHES
+        } else {
+            ""
+        };
+        let filtered_format = format!("SELECT r.payload,{DRAW_TIME} AS draw_time,p.updated,p.seq
+        FROM lottery_search p CROSS JOIN lottery_records r ON r.seq=p.seq{filter}{membership}");
+        let sql = if let Some(cursor) = seek {
+            // 三个互斥索引区间各取至多一页，等值前缀不参与段内排序，避免扫描全部同秒记录。
+            let ((draw, updated, seq), seq_op, time_op, order) = if backwards {
+                (cursor.first, "<", ">", " ORDER BY draw_time,p.updated,p.seq DESC")
+            } else {
+                (cursor.last, ">", "<", HISTORY_ORDER)
+            };
+            let first = args.len() + 1;
+            let second = first + 1;
+            let third = second + 1;
+            let fourth = third + 1;
+            args.extend([draw, updated, seq, limit as i64].map(Value::Integer));
+            let ties = if backwards { "p.updated,p.seq DESC" } else { "p.updated DESC,p.seq" };
+            let merge = if backwards { "draw_time,updated,seq DESC" } else { "draw_time DESC,updated DESC,seq" };
+            format!(
+                "SELECT * FROM ({filtered_format} AND {DRAW_TIME}=?{first} AND p.updated=?{second} AND p.seq{seq_op}?{third} ORDER BY {ties} LIMIT ?{fourth})
+                 UNION ALL SELECT * FROM ({filtered_format} AND {DRAW_TIME}=?{first} AND p.updated{time_op}?{second} ORDER BY {ties} LIMIT ?{fourth})
+                 UNION ALL SELECT * FROM ({filtered_format} AND {DRAW_TIME}{time_op}?{first}{order} LIMIT ?{fourth})
+                 ORDER BY {merge} LIMIT ?{fourth}"
+            )
+        } else {
+            let start = result.page * limit;
+            // 反向扫描时只取末页实际长度，否则会带入上一页的记录。
+            let len = limit.min(result.total - start);
+            let tail = result.total - start - len;
+            backwards = tail < start;
+            #[cfg(test)]
+            {
+                backwards &= !self.forward_only;
+            }
+            let (offset, order) = if backwards {
+                (tail, " ORDER BY draw_time ASC,p.updated ASC,p.seq DESC")
+            } else {
+                (start, HISTORY_ORDER)
+            };
+            #[cfg(test)]
+            {
+                self.offset_rows += offset;
+            }
+            let first = args.len() + 1;
+            let second = first + 1;
+            args.extend([Value::Integer(len as i64), Value::Integer(offset as i64)]);
+            format!("{filtered_format}{order} LIMIT ?{first} OFFSET ?{second}")
+        };
+        let mut next = None;
+        result.rows = select_records(&tx, &sql, params_from_iter(&args), |row| {
+            let key = (row.get(1)?, row.get(2)?, row.get(3)?);
+            let cursor = next.get_or_insert(PageCursor {
+                page: result.page,
+                limit,
+                first: key,
+                last: key,
+            });
+            if backwards {
+                cursor.first = key;
+            } else {
+                cursor.last = key;
+            }
+            Ok(())
+        })?;
+        if backwards {
+            result.rows.reverse();
+        }
+        s.cursor = next;
+        Ok(result)
     }
-    let s=self.summary.as_mut().unwrap();
-    let mut result=History{total:s.total,wins:s.wins,losses:s.losses,joined:s.joined,uncertain:s.uncertain,
-        unknown:s.unknown,queried_at:time as u64,next_day:range.map(|(_,end)|end as u64),battery:s.battery,legacy_battery_count:s.legacy,..History::default()};
-    if result.total==0 {return Ok(result);}
-    // 读取器允许调用方只取一条，配置页的最小页长只约束用户设置。
-    let limit=query.limit.clamp(1,crate::model::MAX_HISTORY_PAGE_SIZE as usize);
-    result.page=query.page.min((result.total-1)/limit);
-    // 相邻页优先使用游标；没有可用游标时从较近的一端读取。
-    let seek = s.cursor.filter(|c| c.limit == limit && c.page.abs_diff(result.page) == 1);
-    let mut backwards = seek.is_some_and(|c| c.page > result.page);
-    let membership=if fts {FTS_MATCHES} else if gram {GRAM_MATCHES} else {""};
-    let index = query.order_index();
-    let filtered_format = format!("SELECT r.payload,p.updated,p.seq
-        FROM lottery_search p INDEXED BY {index} CROSS JOIN lottery_records r ON r.seq=p.seq{filter}{membership}");
-    let sql = if let Some(cursor) = seek {
-        // 混合升降序不能直接对元组做大小比较。拆开同秒和跨秒两段，分别按索引定位。
-        let ((updated, seq), seq_op, time_op, order) = if backwards {
-            (cursor.first, "<", ">", " ORDER BY updated,seq DESC")
-        } else {
-            (cursor.last, ">", "<", " ORDER BY updated DESC,seq")
-        };
-        let first=args.len()+1;
-        let second=first+1;let third=second+1;let fourth=third+1;
-        args.extend([updated, seq, updated, limit as i64].map(Value::Integer));
-        format!("WITH filtered AS NOT MATERIALIZED ({filtered_format})
-            SELECT * FROM filtered WHERE updated=?{first} AND seq{seq_op}?{second}
-            UNION ALL SELECT * FROM filtered WHERE updated{time_op}?{third}{order} LIMIT ?{fourth}")
-    } else {
-        let start = result.page * limit;
-        // 反向扫描时只取末页实际长度，否则会带入上一页的记录。
-        let len = limit.min(result.total - start);
-        let tail = result.total - start - len;
-        backwards = tail < start;
-        #[cfg(test)] { backwards &= !self.forward_only; }
-        let (offset, order) = if backwards {
-            (tail, " ORDER BY p.updated ASC,p.seq DESC")
-        } else {
-            (start, HISTORY_ORDER)
-        };
-        #[cfg(test)] { self.offset_rows += offset; }
-        let first=args.len()+1;let second=first+1;
-        args.extend([Value::Integer(len as i64), Value::Integer(offset as i64)]);
-        format!("{filtered_format}{order} LIMIT ?{first} OFFSET ?{second}")
-    };
-    let mut next = None;
-    result.rows = select_records(&tx, &sql, params_from_iter(&args), |row| {
-        let key = (row.get(1)?, row.get(2)?);
-        let cursor = next.get_or_insert(PageCursor {page: result.page, limit, first: key, last: key});
-        if backwards { cursor.first = key; } else { cursor.last = key; }
-        Ok(())
-    })?;
-    if backwards { result.rows.reverse(); }
-    s.cursor = next;
-    Ok(result)
-}
 }
 
 /// 使用一条只读查询固定导出快照，逐行处理全部匹配项。仅在完整写入后发布 CSV。
@@ -1063,7 +1151,9 @@ pub fn export_history(dir: &Path, query: &Query, time: u64) -> Result<(PathBuf, 
     let db = read_only(dir)?;
     let folder = dir.join("exports");
     fs::create_dir_all(&folder)?;
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
     let path = folder.join(format!("records-{stamp}.csv"));
     let count = export_history_to(&db, query, time, &path)?;
     Ok((path, count))
@@ -1081,33 +1171,69 @@ fn export_history_to(db: &Connection, query: &Query, time: u64, path: &Path) -> 
 }
 
 // 忽略分页参数导出全部匹配行，以固定排序逐行写入带 BOM 的 CSV，文本转义复用日志导出规则。
-fn stream_history_csv(db: &Connection, query: &Query, time: u64, mut out: impl Write) -> Result<usize> {
+fn stream_history_csv(
+    db: &Connection,
+    query: &Query,
+    time: u64,
+    mut out: impl Write,
+) -> Result<usize> {
     use crate::csv_export::csv_cell;
-    let HistoryFilter { sql, args, fts, gram, .. } = HistoryFilter::new(query, timestamp(time))?;
-    let membership=if fts {FTS_MATCHES} else if gram {GRAM_MATCHES} else {""};
-    let index = query.order_index();
-    let mut stmt = db.prepare(&format!("SELECT r.payload,p.battery
-        FROM lottery_search p INDEXED BY {index} CROSS JOIN lottery_records r ON r.seq=p.seq{sql}{membership}{HISTORY_ORDER}"))?;
+    let HistoryFilter {
+        sql,
+        args,
+        fts,
+        gram,
+        ..
+    } = HistoryFilter::new(query, timestamp(time))?;
+    let membership = if fts {
+        FTS_MATCHES
+    } else if gram {
+        GRAM_MATCHES
+    } else {
+        ""
+    };
+    let mut stmt = db.prepare(&format!("SELECT r.payload,p.battery,{DRAW_TIME} AS draw_time
+        FROM lottery_search p CROSS JOIN lottery_records r ON r.seq=p.seq{sql}{membership}{HISTORY_ORDER}"))?;
     let mut rows = stmt.query(params_from_iter(&args))?;
     let zone = jiff::tz::TimeZone::try_system().context("无法读取系统时区")?;
     let local = |seconds: u64| {
-        if seconds == 0 { return String::new(); }
+        if seconds == 0 {
+            return String::new();
+        }
         jiff::Timestamp::from_second(timestamp(seconds))
-            .map(|t| zone.to_datetime(t).strftime("%Y-%m-%d %H:%M:%S").to_string())
+            .map(|t| {
+                zone.to_datetime(t)
+                    .strftime("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            })
             .unwrap_or_else(|_| seconds.to_string())
     };
     out.write_all("\u{feff}更新时间,开奖时间,直播间,抽奖编号,主播,类型,奖品,状态,说明,本人所得电池,旧文案估算\r\n".as_bytes())?;
     let mut count = 0;
     while let Some(row) = rows.next()? {
-        let item: Record = serde_json::from_str(row.get_ref(0)?.as_str()?).context("参与记录无法解析")?;
+        let item: Record =
+            serde_json::from_str(row.get_ref(0)?.as_str()?).context("参与记录无法解析")?;
         let display = crate::lottery_display::record_row(&item, time);
         let amount: Option<u64> = row.get(1)?;
         let legacy = amount.is_some() && item.info.personal_amount.is_none();
-        let battery = amount.map(|n| format!("{}.{:02}", n / 100, n % 100)).unwrap_or_default();
-        write!(out, "{},{},{},{},{},{},{},{},{},{},{}\r\n",
-            local(item.updated), local(item.end), item.room, item.id,
-            csv_cell(&item.info.host), csv_cell(&display.kind_label), csv_cell(item.display_title()),
-            csv_cell(display.status_label), csv_cell(&item.detail), battery, if legacy { "是" } else { "" })?;
+        let battery = amount
+            .map(|n| format!("{}.{:02}", n / 100, n % 100))
+            .unwrap_or_default();
+        write!(
+            out,
+            "{},{},{},{},{},{},{},{},{},{},{}\r\n",
+            local(item.updated),
+            local(item.end),
+            item.room,
+            item.id,
+            csv_cell(&item.info.host),
+            csv_cell(&display.kind_label),
+            csv_cell(item.display_title()),
+            csv_cell(display.status_label),
+            csv_cell(&item.detail),
+            battery,
+            if legacy { "是" } else { "" }
+        )?;
         count += 1;
     }
     out.flush()?;
@@ -1119,19 +1245,28 @@ mod tests {
     // 数据库回归使用独立临时目录或内存库；显式忽略的基准测试才按指定行数生成大库。
     use super::*;
     use crate::ledger::Ledger;
-    use crate::model::{RoomSnapshot,View};
-    use std::sync::{Arc,Mutex};
+    use crate::model::{RoomSnapshot, View};
+    use std::sync::{Arc, Mutex};
 
     pub(super) struct Sandbox(pub(super) PathBuf);
     impl Sandbox {
-        pub(super) fn new()->Self {
-            static SEQ:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
-            let id=SEQ.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-            let dir=std::env::temp_dir().join(format!("bili-sqlite-测试-{}-{}-{id}",std::process::id(),now()));
-            fs::create_dir(&dir).unwrap();Self(dir)
+        pub(super) fn new() -> Self {
+            static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "bili-sqlite-测试-{}-{}-{id}",
+                std::process::id(),
+                now()
+            ));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
         }
     }
-    impl Drop for Sandbox {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
     fn row(id:u64,status:&str)->Record {
         Record{uid:u64::MAX,room:7,id,kind:"red".into(),title:"红包".into(),status:status.into(),updated:id,end:1,detail:String::new(),info:Default::default()}
     }
@@ -1195,18 +1330,56 @@ mod tests {
             || row.info.host.contains(search) || row.info.awards.contains(search) || row.detail.contains(search)
             || (row.kind=="red" && row.info.derived_red_title(&row.title).is_some_and(|title|title.contains(search)))
     }
-    fn check_history_parity(dir:&Path,rows:&[Record],time:u64,searches:&[&str])->Result<()> {
-        let mut reader=HistoryReader::default();
+    fn check_history_parity(
+        dir: &Path,
+        rows: &[Record],
+        time: u64,
+        searches: &[&str],
+    ) -> Result<()> {
+        let mut reader = HistoryReader::default();
         for search in searches {
-            let q=Query{search:(*search).into(),limit:1000,..Default::default()};
-            let got=reader.page(dir,&q,time)?;
-            let mut expected=rows.iter().filter(|row|reference_matches(row,search)).collect::<Vec<_>>();
-            expected.sort_by_key(|row|std::cmp::Reverse(timestamp(row.updated)));
-            assert_eq!(got.total,expected.len(),"total for {search:?}");
-            assert_eq!(got.wins,expected.iter().filter(|row|row.status=="win").count(),"wins for {search:?}");
-            assert_eq!(got.battery,expected.iter().filter_map(|row|personal_battery(row)).sum::<u64>(),"battery for {search:?}");
-            assert_eq!(got.legacy_battery_count,expected.iter().filter(|row|personal_battery(row).is_some()&&row.info.personal_amount.is_none()).count(),"legacy for {search:?}");
-            assert_eq!(got.rows.iter().map(|row|row.id).collect::<Vec<_>>(),expected.iter().map(|row|row.id).collect::<Vec<_>>(),"rows for {search:?}");
+            let q = Query {
+                search: (*search).into(),
+                limit: 1000,
+                ..Default::default()
+            };
+            let got = reader.page(dir, &q, time)?;
+            let mut expected = rows
+                .iter()
+                .filter(|row| reference_matches(row, search))
+                .collect::<Vec<_>>();
+            expected.sort_by_key(|row| std::cmp::Reverse((
+                timestamp(if row.end == 0 { row.updated } else { row.end }), timestamp(row.updated)
+            )));
+            assert_eq!(got.total, expected.len(), "total for {search:?}");
+            assert_eq!(
+                got.wins,
+                expected.iter().filter(|row| row.status == "win").count(),
+                "wins for {search:?}"
+            );
+            assert_eq!(
+                got.battery,
+                expected
+                    .iter()
+                    .filter_map(|row| personal_battery(row))
+                    .sum::<u64>(),
+                "battery for {search:?}"
+            );
+            assert_eq!(
+                got.legacy_battery_count,
+                expected
+                    .iter()
+                    .filter(
+                        |row| personal_battery(row).is_some() && row.info.personal_amount.is_none()
+                    )
+                    .count(),
+                "legacy for {search:?}"
+            );
+            assert_eq!(
+                got.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+                expected.iter().map(|row| row.id).collect::<Vec<_>>(),
+                "rows for {search:?}"
+            );
         }
         Ok(())
     }
@@ -1544,7 +1717,8 @@ mod tests {
         q.days = 7;
         let week = reader.page(&dir.0, &q, at)?;
         assert_eq!((week.total, week.wins, week.losses, week.joined, week.uncertain, week.unknown), (6, 1, 2, 1, 1, 1));
-        assert_eq!((week.rows[0].id, week.next_day, week.battery), (7, Some(end), 225));
+        // 日期仍按更新时间筛选，但本周入选的第 3 条开奖最晚。
+        assert_eq!((week.rows[0].id, week.next_day, week.battery), (3, Some(end), 225));
         q.page = 99;
         let last = reader.page(&dir.0, &q, end - 1)?;
         assert_eq!((last.page, last.rows[0].id, reader.aggregations), (5, 2, 2));
@@ -1600,7 +1774,7 @@ mod tests {
             assert!(result.rows.iter().all(|r| r.room == room));
             ids.extend(result.rows.iter().map(|r| r.id));
         }
-        assert_eq!(ids, [2, 3, 4, 5, 1]);
+        assert_eq!(ids, [3, 2, 4, 5, 1]);
         assert_eq!(reader.aggregations, 1);
         let (path, count) = export_history(&dir.0, &q, at)?;
         let csv = fs::read_to_string(path)?;
@@ -1722,6 +1896,28 @@ mod tests {
     }
 
     #[test]
+    fn historical_draws_do_not_jump_ahead_after_reconciliation() -> Result<()> {
+        let dir = Sandbox::new();
+        let mut db = open(&dir.0)?;
+        let mut rows = [16, 25, 24, 0, 25].map(|id| Record { end: id, ..row(id, "ended") });
+        rows[3].updated = 23;
+        rows[4].id = 26;
+        save(&mut db, &rows)?;
+        rows[0].updated = 99;
+        save(&mut db, &rows[..1])?;
+        let mut reader = HistoryReader::default();
+        for ended in [false, true] {
+            for page in [0, 1, 2, 1, 0] {
+                let q = Query { ended, limit: 2, page, ..Default::default() };
+                let actual = reader.page(&dir.0, &q, 100)?;
+                let expected: &[u64] = match page { 0 => &[25, 26], 1 => &[24, 0], _ => &[16] };
+                assert_eq!(actual.rows.iter().map(|r| r.id).collect::<Vec<_>>(), expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn adjacent_history_pages_seek_in_both_directions_and_match_offsets() -> Result<()> {
         let dir = Sandbox::new();
         let mut db = open(&dir.0)?;
@@ -1799,22 +1995,35 @@ mod tests {
         let dir = Sandbox::new();
         let mut db = open(&dir.0)?;
         let mut rows = (1..=11).map(|id| row(id, "ended")).collect::<Vec<_>>();
-        rows.push(Record {end: 0, updated: 50, ..row(12, "found")});
-        rows.push(Record {end: 0, updated: 51, ..row(13, "skipped")});
+        rows.push(Record {
+            end: 0,
+            updated: 50,
+            ..row(12, "found")
+        });
+        rows.push(Record {
+            end: 0,
+            updated: 51,
+            ..row(13, "skipped")
+        });
         save(&mut db, &rows)?;
         let mut reader = HistoryReader::default();
-        let mut q = Query {ended: true, limit: 2, ..Default::default()};
-        let at = HINT_RETENTION_SECONDS + 50;
-        let check = |reader: &mut HistoryReader, q: &Query, time, total, expected_offset| -> Result<()> {
-            let before = reader.offset_rows;
-            let actual = reader.page(&dir.0, q, time)?;
-            let expected = history(&dir.0, q, time)?;
-            assert_eq!((actual.total, actual.page), (total, expected.page));
-            assert_eq!(actual.rows, expected.rows);
-            assert_eq!(reader.offset_rows - before, expected_offset);
-            Ok(())
+        let mut q = Query {
+            ended: true,
+            limit: 2,
+            ..Default::default()
         };
-        check(&mut reader, &q, at-1, 11, 0)?;
+        let at = HINT_RETENTION_SECONDS + 50;
+        let check =
+            |reader: &mut HistoryReader, q: &Query, time, total, expected_offset| -> Result<()> {
+                let before = reader.offset_rows;
+                let actual = reader.page(&dir.0, q, time)?;
+                let expected = history(&dir.0, q, time)?;
+                assert_eq!((actual.total, actual.page), (total, expected.page));
+                assert_eq!(actual.rows, expected.rows);
+                assert_eq!(reader.offset_rows - before, expected_offset);
+                Ok(())
+            };
+        check(&mut reader, &q, at - 1, 11, 0)?;
         q.page = 1;
         check(&mut reader, &q, at, 12, 2)?;
         q.page = 2;
@@ -2143,7 +2352,7 @@ mod tests {
         query.search="舰长红包".into();
         assert_eq!(ids(&query)?,[10]);
         query.search="人气红包".into();
-        assert_eq!(ids(&query)?,[10,9,7,6,5,2,1]);
+        assert_eq!(ids(&query)?,[9,10,7,6,5,2,1]);
         query.search="%_".into();
         ROW_QUERIES.set(0);
         let empty=history(&dir.0,&query,200)?;

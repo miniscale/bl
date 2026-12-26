@@ -10,8 +10,9 @@ thread_local! {
     pub(super) static INFO: RefCell<Vec<(u64, Bounds<Pixels>)>> = const { RefCell::new(Vec::new()) };
     pub(super) static DETAIL_LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     pub(super) static DETAIL_ACTIONS: RefCell<Vec<(String, Bounds<Pixels>)>> = const { RefCell::new(Vec::new()) };
+    pub(super) static CURRENT_TAB: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
     pub(super) static DETAIL_COLUMNS: RefCell<Vec<Bounds<Pixels>>> = const { RefCell::new(Vec::new()) };
-    pub(super) static INFO_KEY_EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    pub(super) static INFO_KEY_EVENTS: RefCell<Vec<(u64, String)>> = const { RefCell::new(Vec::new()) };
     pub(super) static NOTICE: std::cell::Cell<Option<Bounds<Pixels>>> = const { std::cell::Cell::new(None) };
     pub(super) static CLOSE: std::cell::Cell<Option<Bounds<Pixels>>> = const { std::cell::Cell::new(None) };
     pub(super) static SCROLL: std::cell::Cell<Option<ScrollHandle>> = const { std::cell::Cell::new(None) };
@@ -279,16 +280,43 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
     use super::{preview, LotteryApp, Page};
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::{
-        point, px, size, App, AppContext, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
-        MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta, ScrollEvent, Window,
-        WindowBounds, WindowOptions,
+        point, px, size, App, AppContext, Focusable, KeyDownEvent, KeyUpEvent, Keystroke,
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta,
+        ScrollEvent, Window, WindowBounds, WindowOptions,
     };
     use std::{cell::Cell, rc::Rc, time::Duration};
     fn draw(window: &mut Window, cx: &mut App) {
         for _ in 0..2 {
+            INFO.with_borrow_mut(Vec::clear);
             window.refresh();
             window.draw(cx).clear(cx);
         }
+    }
+    fn room_info(source: u64) -> Bounds<Pixels> {
+        INFO.with_borrow(|items| {
+            items.iter().rev().find(|(room, _)| *room == source).map(|(_, bounds)| *bounds)
+        }).expect("room info must be painted in the current frame")
+    }
+    fn press(key: &'static str, window: &mut Window, cx: &mut App) {
+        let keystroke = Keystroke::parse(key).unwrap();
+        window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: keystroke.clone(), is_held: false, prefer_character_input: false,
+        }), cx);
+        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        draw(window, cx);
+    }
+    fn hover(source: u64, over_time: bool, window: &mut Window, cx: &mut App) {
+        let bounds = room_info(source);
+        assert_visible(bounds, window);
+        let position = if over_time {
+            point(bounds.right() + window.rem_size(), bounds.center().y)
+        } else {
+            bounds.center()
+        };
+        window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent {
+            position, ..Default::default()
+        }), cx);
+        draw(window, cx);
     }
     fn click(bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let position = bounds.center();
@@ -369,11 +397,16 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1200.), px(480.))))), ..Default::default() };
                 let (handle, app) = cx.update(|cx| gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| {
                     let (mut config, shared, _) = preview::sample();
-                    config.rooms = vec![10001]; config.auto_start_monitor = false;
+                    config.rooms = vec![10001, 10002]; config.auto_start_monitor = false;
                     config.live_notice_rooms = vec![10001];
-                    shared.lock().unwrap().rooms = vec![crate::model::RoomSnapshot { source: 10001, id: 20001, anchor: 0,
-                        name: "离线验证主播".into(), title: "短标题".into(), live_time: Some("2024-01-01 08:00:00".into()),
-                        live: Some(1), connected: true }];
+                    shared.lock().unwrap().rooms = vec![
+                        crate::model::RoomSnapshot { source: 10001, id: 20001, anchor: 0,
+                            name: "离线验证主播".into(), title: "短标题".into(), live_time: Some("2024-01-01 08:00:00".into()),
+                            live: Some(1), connected: true },
+                        crate::model::RoomSnapshot { source: 10002, id: 20002, anchor: 0,
+                            name: "第二位离线主播".into(), title: "另一条短标题".into(), live_time: Some("2024-01-01 08:01:00".into()),
+                            live: Some(1), connected: true },
+                    ];
                     let mut ui = LotteryApp::new(config, shared, None, true, None, window, cx);
                     ui.ui_preferences
                         .room_labels.insert(10001, crate::ui_layout::RoomLabel {
@@ -396,7 +429,7 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                     app.update(cx, |ui, cx| { ui.navigate(Page::Dashboard, window, cx); ui.refresh(window, cx); });
                     draw(window, cx);
                     // No mouse event or previously closed dialog may be required to activate a row.
-                    focus_room_info(window, cx);
+                    focus_room_info(10001, window, cx);
                     for (key, is_held, opens) in [("ctrl-enter", false, false), ("space", true, false), ("space", false, true), ("escape", false, false)] {
                         window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
                             keystroke: Keystroke::parse(key).unwrap(), is_held, prefer_character_input: false,
@@ -404,7 +437,45 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                         draw(window, cx);
                         assert_eq!(window.has_active_dialog(cx), opens, "initial focus: {key} held={is_held}");
                     }
-                    let info = INFO.with_borrow(|items| items.last().filter(|(room, _)| *room == 10001).map(|(_, bounds)| *bounds)).expect("latest room info must be painted");
+                    // 复现录屏：从工作区直接悬停打开，然后跨行、关闭、反向跨行。
+                    app.read(cx).workspace_focus.clone().focus(window, cx);
+                    draw(window, cx);
+                    for (key, source, id, over_time) in [
+                        ("space", 10002, "20002", false),
+                        ("enter", 10001, "20001", false),
+                        ("space", 10002, "20002", true),
+                    ] {
+                        hover(source, over_time, window, cx);
+                        DETAIL_LINES.with_borrow_mut(Vec::clear);
+                        press(key, window, cx);
+                        assert!(window.has_active_dialog(cx), "{key}: hovered {source} should open");
+                        DETAIL_LINES.with_borrow(|lines| {
+                            let numbers: Vec<_> = lines.iter().filter_map(|s| s.strip_prefix("房间号=")).collect();
+                            assert!(!numbers.is_empty() && numbers.iter().all(|&number| number == id),
+                                "{key}: expected hovered room {id}, got {numbers:?}");
+                        });
+                        let body = window.focused(cx).expect("详情正文获取焦点");
+                        assert!(!body.tab_stop, "打开详情时不应自动选中操作按钮");
+                        window.focus_next(cx);
+                        let control = window.focused(cx).expect("Tab 仍能到达详情操作");
+                        draw(window, cx);
+                        assert!(control.tab_stop && control.is_focused(window), "重绘不能抢回正文焦点");
+                        press("escape", window, cx);
+                        assert!(!window.has_active_dialog(cx), "a single Escape closes the only detail");
+                    }
+                    // 鼠标停留不妨碍 Tab 改选；移入直播间也不能抢走搜索框的输入。
+                    focus_room_info(10001, window, cx);
+                    DETAIL_LINES.with_borrow_mut(Vec::clear);
+                    press("enter", window, cx);
+                    assert!(DETAIL_LINES.with_borrow(|lines| lines.iter().any(|s| s == "房间号=20001")));
+                    press("escape", window, cx);
+                    press("ctrl-f", window, cx);
+                    let search = app.read(cx).room_search.read(cx).focus_handle(cx);
+                    assert!(search.is_focused(window));
+                    hover(10001, false, window, cx);
+                    press("space", window, cx);
+                    assert!(search.is_focused(window) && !window.has_active_dialog(cx));
+                    let info = room_info(10001);
                     let start = point(info.left() + px(2.), info.center().y);
                     let end = point(start.x + px(53.), start.y);
                     for event in [
@@ -432,6 +503,15 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                     let columns = DETAIL_COLUMNS.with_borrow(Clone::clone);
                     assert_eq!(columns.len(), 2, "room details render a left detail column and a right history column: {columns:?}");
                     assert!(columns[0].right() < columns[1].left(), "history belongs to the right of room details: {columns:?}");
+                    assert_eq!(CURRENT_TAB.get(), "直播历史");
+                    for tab in ["抽奖历史", "中奖记录", "统计", "直播历史"] {
+                        let bounds = DETAIL_ACTIONS.with_borrow(|items| items.iter().rev()
+                            .find(|(name, _)| name == tab).map(|(_, rect)| *rect)).expect(tab);
+                        assert_visible(bounds, window);
+                        click(bounds, window, cx);
+                        assert!(window.has_active_dialog(cx));
+                        assert_eq!(CURRENT_TAB.get(), tab);
+                    }
                     for required in ["房间号=20001", "开播时间=2024-01-01 08:00:00", "置顶=未置顶", "直播状态=直播中", "连接状态=监听中", "分组=常看分组", "备注=本地备注信息用于展示", "开播提醒=已开启"] {
                         assert!(lines.iter().any(|line| line == required), "detail should paint {required:?}; lines={lines:?}");
                     }
@@ -474,7 +554,7 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                     click(close, window, cx);
                     assert!(!window.has_active_dialog(cx), "close button closes detail");
                     app.update(cx, |ui, cx| ui.refresh(window, cx)); draw(window, cx);
-                    let info = INFO.with_borrow(|items| items.last().filter(|(room, _)| *room == 10001).map(|(_, bounds)| *bounds)).unwrap();
+                    let info = room_info(10001);
                     click(info, window, cx);
                     assert!(window.has_active_dialog(cx), "second info click opens detail before Escape check");
                     window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent { keystroke: Keystroke::parse("escape").unwrap(), is_held: false, prefer_character_input: false }), cx);
@@ -487,9 +567,8 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                     click(notice, window, cx);
                     assert!(!window.has_active_dialog(cx), "inline reminder remains independent after restoring its setting");
                     app.update(cx, |ui, cx| ui.refresh(window, cx)); draw(window, cx);
-                    // 详情行不再导出显式 FocusHandle：按真实 tab 遍历定位 room-info 行，
-                    // 用无关键 f9 探测 INFO_KEY_EVENTS 增长确认 handler 焦点，再验证激活。
-                    fn focus_room_info(window: &mut Window, cx: &mut App) -> FocusHandle {
+                    // 用真实 Tab 顺序和无关键 F9 探测指定行的键盘焦点。
+                    fn focus_room_info(source: u64, window: &mut Window, cx: &mut App) -> FocusHandle {
                         let mut handle = None;
                         for step in 0..80 {
                             if step > 0 { window.focus_next(cx); }
@@ -500,7 +579,7 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                                 keystroke: Keystroke::parse("f9").unwrap(), is_held: false, prefer_character_input: false,
                             }), cx);
                             draw(window, cx);
-                            if INFO_KEY_EVENTS.with_borrow(|events| events.len() > events_before) {
+                            if INFO_KEY_EVENTS.with_borrow(|events| events[events_before..].iter().any(|(room, _)| *room == source)) {
                                 assert!(focused.is_focused(window), "room info focus must survive redraw at step {step}");
                                 handle = Some(focused);
                                 break;
@@ -514,7 +593,7 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                     for key in ["enter", "space"] {
                         app.update(cx, |ui, cx| ui.refresh(window, cx));
                         draw(window, cx);
-                        focus_room_info(window, cx);
+                        focus_room_info(10001, window, cx);
                         let events_before = INFO_KEY_EVENTS.with_borrow(Vec::len);
                         window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
                             keystroke: Keystroke::parse(key).unwrap(), is_held: false, prefer_character_input: false,
@@ -533,7 +612,7 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                     // advertise an inert button. Cancel with Escape so the preview never persists.
                     app.update(cx, |ui, cx| ui.refresh(window, cx));
                     draw(window, cx);
-                    let info = INFO.with_borrow(|items| items.last().filter(|(room, _)| *room == 10001).map(|(_, bounds)| *bounds)).unwrap();
+                    let info = room_info(10001);
                     DETAIL_ACTIONS.with_borrow_mut(Vec::clear);
                     click(info, window, cx);
                     click_setting("编辑分组和备注", window, cx);

@@ -5,7 +5,7 @@ use crate::{
     record::{MONITOR_ONLY, SUBMITTED_STATUSES},
 };
 use anyhow::Result;
-use jiff::{civil::Date, tz::TimeZone, Timestamp, ToSpan};
+use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use rusqlite::Connection;
 use std::{
     collections::BTreeMap,
@@ -22,7 +22,7 @@ pub(super) struct Range {
 }
 
 impl Range {
-    pub fn presets(today: Date) -> Result<[Self; 5]> {
+    pub fn presets(today: Date) -> Result<[Self; 6]> {
         let previous = today.first_of_month().yesterday()?;
         let through_today = |start| Self { start, end: today };
         Ok([
@@ -34,6 +34,7 @@ impl Range {
                 start: previous.first_of_month(),
                 end: previous,
             },
+            through_today(today),
         ])
     }
 
@@ -65,6 +66,8 @@ pub(super) struct Counts {
     pub joined: u64,
     pub wins: u64,
     pub losses: u64,
+    pub unknown: u64,
+    pub reds: u64,
     pub battery: u64,
 }
 
@@ -75,6 +78,7 @@ impl Counts {
         self.joined += u64::from(matches!(status, "joined" | "win" | "lose"));
         self.wins += u64::from(status == "win");
         self.losses += u64::from(status == "lose");
+        self.unknown += u64::from(status == "result_unknown");
         self.battery = self
             .battery
             .checked_add(battery)
@@ -116,6 +120,14 @@ pub(super) struct Report {
     pub reasons: BTreeMap<&'static str, u64>,
     pub samples: BTreeMap<&'static str, Vec<String>>,
     pub days: BTreeMap<Date, Counts>,
+    pub rooms: BTreeMap<(Option<u64>, String), Counts>,
+    pub ranked: Vec<(Option<u64>, String)>,
+    pub starts_by_hour: [u64; 24],
+    pub starts_by_room: BTreeMap<String, u64>,
+    pub red_by_hour: [u64; 24],
+    pub review: BTreeMap<(u64, u64), usize>,
+    pub red_starts: u64,
+    pub hosts: BTreeMap<(Option<u64>, String), String>,
 }
 
 pub(super) fn account(uid: Option<u64>) -> String {
@@ -192,7 +204,11 @@ fn result_label(status: &str) -> &'static str {
 }
 
 pub(super) fn load(dir: &Path, range: Range) -> Result<Report> {
-    aggregate(&database::read_only(dir)?, range, &TimeZone::try_system()?)
+    let mut db = database::read_only(dir)?;
+    let tx = db.transaction()?;
+    let report = aggregate(&tx, range, &TimeZone::try_system()?)?;
+    tx.commit()?;
+    Ok(report)
 }
 
 fn aggregate(db: &Connection, range: Range, zone: &TimeZone) -> Result<Report> {
@@ -209,6 +225,14 @@ fn aggregate(db: &Connection, range: Range, zone: &TimeZone) -> Result<Report> {
         reasons: BTreeMap::new(),
         samples: BTreeMap::new(),
         days: BTreeMap::new(),
+        rooms: BTreeMap::new(),
+        ranked: Vec::new(),
+        starts_by_hour: [0; 24],
+        starts_by_room: BTreeMap::new(),
+        red_by_hour: [0; 24],
+        review: BTreeMap::new(),
+        red_starts: 0,
+        hosts: BTreeMap::new(),
     };
     let mut day = range.start;
     while day <= range.end {
@@ -227,14 +251,17 @@ fn aggregate(db: &Connection, range: Range, zone: &TimeZone) -> Result<Report> {
     let confirmed = if projected {
         "legacy=0"
     } else {
-        "json_extract(payload,'$.info.personal_amount') IS NOT NULL"
+        "json_extract(payload,'$.info.personal_amount.battery')=battery"
     };
     let mut stmt = db.prepare(&format!(
         "SELECT updated, uid, kind, status,
         CASE WHEN status='skipped' AND json_valid(payload) THEN
             coalesce(substr(CAST(json_extract(payload,'$.detail') AS TEXT),1,128),'') ELSE '' END,
         CASE WHEN status='win' AND kind='red' AND battery IS NOT NULL THEN
-            CASE WHEN {confirmed} THEN battery ELSE 0 END ELSE 0 END, room, lot
+            CASE WHEN {confirmed} THEN battery ELSE 0 END ELSE 0 END, room, lot,
+        CASE WHEN json_valid(payload) AND kind='red' THEN
+            CASE WHEN json_type(payload,'$.info.red_start_at')='integer' THEN CAST(json_extract(payload,'$.info.red_start_at') AS INTEGER) END END,
+        CASE WHEN json_valid(payload) THEN coalesce(CAST(json_extract(payload,'$.info.host') AS TEXT),'') ELSE '' END
         FROM lottery_records WHERE updated>=?1 AND updated<?2 ORDER BY updated DESC,seq",
     ))?;
     let mut rows = stmt.query([start, end])?;
@@ -261,6 +288,31 @@ fn aggregate(db: &Connection, range: Range, zone: &TimeZone) -> Result<Report> {
             .entry(uid)
             .or_default()
             .add(status, battery)?;
+        if let Some(room) = r
+            .get::<_, Option<String>>(6)?
+            .and_then(|n| n.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+        {
+            let key = (uid, room.to_string());
+            let c = report.rooms.entry(key.clone()).or_default();
+            c.add(status, battery)?;
+            c.reds += u64::from(kind == "红包");
+            let host = r.get_ref(9)?.as_str()?;
+            if !host.is_empty() {
+                report
+                    .hosts
+                    .entry(key)
+                    .or_insert_with(|| crate::lottery_info::bounded(host, 40));
+            }
+        }
+        if let Some(started) = r
+            .get::<_, Option<i64>>(8)?
+            .filter(|at| *at > 0 && *at >= start && *at < end)
+        {
+            report.red_by_hour
+                [zone.to_datetime(Timestamp::from_second(started)?).hour() as usize] += 1;
+            report.red_starts += 1;
+        }
         *report.results.entry(result_label(status)).or_default() += 1;
         if status == "skipped" {
             let category = reason(r.get_ref(4)?.as_str()?);
@@ -283,12 +335,72 @@ fn aggregate(db: &Connection, range: Range, zone: &TimeZone) -> Result<Report> {
             }
         }
     }
+    let has_streams: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='stream_events')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_streams {
+        let mut stmt = db.prepare("SELECT observed_at,anchor,room FROM stream_events WHERE live=1 AND observed_at>=?1 AND observed_at<?2")?;
+        let mut rows = stmt.query([start, end])?;
+        while let Some(row) = rows.next()? {
+            let at: i64 = row.get(0)?;
+            let room: String = row.get(2)?;
+            report.starts_by_hour[zone.to_datetime(Timestamp::from_second(at)?).hour() as usize] +=
+                1;
+            *report.starts_by_room.entry(room).or_default() += 1;
+        }
+        report.review = review(db, zone, Timestamp::now())?;
+    }
+    report.ranked = report.rooms.keys().cloned().collect();
+    report.ranked.sort_by_cached_key(|key| {
+        let c = &report.rooms[key];
+        std::cmp::Reverse((c.battery, c.wins, c.joined))
+    });
     Ok(report)
+}
+
+// 直播事件没有登录账号，按主播与规范房号观察；任一账号有活动均排除。
+fn review(db: &Connection, zone: &TimeZone, now: Timestamp) -> Result<BTreeMap<(u64, u64), usize>> {
+    let today = zone.to_datetime(now).date();
+    let first = today.checked_sub(30.days())?;
+    let start = zone.to_timestamp(first.at(0, 0, 0, 0))?.as_second();
+    let mut stmt = db.prepare("WITH active AS (SELECT DISTINCT room FROM lottery_records WHERE updated>=?1 AND updated<=?2)
+        SELECT s.room,s.anchor,s.observed_at FROM stream_events s LEFT JOIN active a ON a.room=s.room
+        WHERE a.room IS NULL AND s.live=1 AND s.observed_at BETWEEN ?1 AND ?2")?;
+    let mut rows = stmt.query([start, now.as_second()])?;
+    let mut seen = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let room = row.get_ref(0)?.as_str()?.parse::<u64>();
+        let anchor = row.get_ref(1)?.as_str()?.parse::<u64>();
+        if let (Ok(room), Ok(anchor)) = (room, anchor) {
+            let day = zone
+                .to_datetime(Timestamp::from_second(row.get(2)?)?)
+                .date();
+            let days = seen
+                .entry((room, anchor))
+                .or_insert_with(std::collections::BTreeSet::new);
+            days.insert(day);
+        }
+    }
+    let mut result = BTreeMap::new();
+    for (key, days) in seen {
+        if days.len() >= 7
+            && days.first().unwrap() < &first.checked_add(7.days())?
+            && days.last().unwrap() > &today.checked_sub(7.days())?
+        {
+            result.insert(key, days.len());
+        }
+    }
+    Ok(result)
 }
 
 impl Report {
     fn csv(&self, mut out: impl Write) -> Result<()> {
-        writeln!(out, "\u{feff}本地更新起日,本地更新止日,本地快照时间,维度,分类,记录数,提交或结果证据,确认参与,中奖,未中奖,参与成功率（确认参与/提交或结果证据）,中奖率（中奖/已知开奖结果）,已知所得电池（不含估算）\r")?;
+        writeln!(
+            out,
+            "\u{feff}本地更新起日,本地更新止日,本地快照时间,维度,分类,记录数,提交或结果证据,确认参与,中奖,未中奖,参与成功率（确认参与/提交或结果证据）,中奖率（中奖/已知开奖结果）,已知所得电池（不含估算）\r"
+        )?;
         let prefix = format!("{},{},{}", self.range.start, self.range.end, self.at);
         let mut summary = |group: &str, name: &str, c: &Counts| {
             writeln!(
@@ -312,6 +424,9 @@ impl Report {
         }
         for (&uid, c) in &self.accounts {
             summary("账号", &account(uid), c)?;
+        }
+        for ((uid, room), c) in &self.rooms {
+            summary("账号房间", &format!("{} · 房间 {room}", account(*uid)), c)?;
         }
         for (date, c) in &self.days {
             summary("每日", &date.to_string(), c)?;
@@ -361,7 +476,7 @@ impl Report {
 
 #[cfg(test)]
 mod tests {
-    use super::{aggregate, Range};
+    use super::{Range, aggregate};
     use anyhow::Result;
     use jiff::{civil::date, tz::TimeZone};
     use rusqlite::Connection;
@@ -403,7 +518,7 @@ mod tests {
             ALTER TABLE lottery_records ADD COLUMN room TEXT DEFAULT '789';
             ALTER TABLE lottery_records ADD COLUMN lot TEXT DEFAULT '321';
             ALTER TABLE lottery_records ADD COLUMN battery INTEGER;
-            UPDATE lottery_records SET payload='{"info":{"personal_amount":{"battery":225}}}', battery=225 WHERE status='win';
+            UPDATE lottery_records SET payload='{"info":{"personal_amount":{"battery":225},"red_start_at":3600,"host":"主播甲"}}', battery=225 WHERE status='win';
             PRAGMA query_only=ON;"#)?;
         let range = Range::parse("1970-01-01", "1970-01-02").unwrap();
         let report = aggregate(&db, range, &TimeZone::UTC)?;
@@ -420,6 +535,10 @@ mod tests {
         assert_eq!(report.kinds["红包"].joined, 2);
         assert_eq!(report.accounts[&Some(7)].wins, 1);
         assert_eq!(report.total.battery, 225);
+        assert_eq!(report.rooms[&(Some(7), "789".into())].battery, 225);
+        assert_eq!(report.red_starts, 1);
+        assert_eq!(report.red_by_hour[1], 1);
+        assert_eq!(report.hosts[&(Some(7), "789".into())], "主播甲");
         assert_eq!(report.days[&range.start].battery, 225);
         assert!(report.samples["详情或复核未确认"][0].contains("房间 789 · 红包 #321"));
         assert_eq!(report.accounts[&Some(8)].losses, 1);
@@ -438,6 +557,52 @@ mod tests {
         );
         assert!(!csv.contains("secret") && !csv.contains("UID 123"));
         assert!(csv.lines().all(|s| s.split(',').count() == 13));
+        Ok(())
+    }
+
+    #[test]
+    fn room_start_distribution_uses_local_observations_and_keeps_accounts_separate() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(r#"CREATE TABLE lottery_records(updated INTEGER,uid TEXT,kind TEXT,status TEXT,payload TEXT,seq INTEGER PRIMARY KEY,room TEXT,lot TEXT,battery INTEGER,legacy INTEGER);
+            INSERT INTO lottery_records VALUES (3600,'7','red','win','{"info":{"personal_amount":{"battery":225},"red_start_at":7200,"host":"主播甲"}}',1,'789','1',225,0),
+              (3601,'8','red','lose','{}',2,'789','2',NULL,0);
+            CREATE TABLE stream_events(seq INTEGER PRIMARY KEY,anchor TEXT,room TEXT,live INTEGER,observed_at INTEGER);
+            INSERT INTO stream_events VALUES(1,'123','789',1,10800),(2,'123','789',1,11100);"#)?;
+        let range = Range::parse("1970-01-01", "1970-01-01").unwrap();
+        let report = aggregate(&db, range, &TimeZone::UTC)?;
+        assert_eq!(report.rooms.len(), 2);
+        assert_eq!(report.starts_by_room["789"], 2);
+        assert_eq!(report.red_starts, 1);
+        assert_eq!(report.red_by_hour[2], 1);
+        assert_eq!(report.starts_by_hour[3], 2);
+        assert!(report.review.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn review_requires_both_edges_enough_distinct_days_and_no_record_for_any_account() -> Result<()>
+    {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE stream_events(room TEXT,anchor TEXT,live INTEGER,observed_at INTEGER);
+            CREATE TABLE lottery_records(room TEXT, updated INTEGER);
+            INSERT INTO lottery_records VALUES('2',86400);",
+        )?;
+        for day in [1, 2, 3, 4, 5, 6, 6, 30] {
+            for (room, anchor) in [(1, 11), (2, 22), (3, if day == 30 { 34 } else { 33 })] {
+                db.execute(
+                    "INSERT INTO stream_events VALUES(?1,?2,1,?3)",
+                    [room, anchor, day * 86400],
+                )?;
+            }
+        }
+        let result = super::review(
+            &db,
+            &TimeZone::UTC,
+            jiff::Timestamp::from_second(31 * 86400)?,
+        )?;
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[&(1, 11)], 7);
         Ok(())
     }
 

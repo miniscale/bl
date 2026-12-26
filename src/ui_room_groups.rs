@@ -316,6 +316,9 @@ impl LotteryApp {
                 .scroll_to_item_strict(0, ScrollStrategy::Top);
         }
         self.ui_preferences = next;
+        if let Some(runner) = &self.runner {
+            runner.update_red_groups(&self.ui_preferences.room_labels);
+        }
         self.room_rows_cache = None;
         if group_match_changed && self.page != Page::Dashboard {
             // 本地标记不会改变监控快照版本，勋章页也要让下一次刷新重算侧栏。

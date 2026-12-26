@@ -1,9 +1,18 @@
 //! 使用隔离预览数据实际绘制与点击确认弹窗；不发送业务请求。
-use super::{DANMAKU_TEST_COUNT, DANMAKU_TEST_FOOTER, DANMAKU_TEST_ROWS, DANMAKU_TEST_SCROLL, MedalPanel};
-use crate::{account::Account, medal::{self, Medal, Progress, Tasks}, model::Shared, ui_layout};
-use gpui_kit::{App, AppContext, Bounds, ListOffset, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, PlatformInput, Window, WindowBounds, WindowOptions, point, px, size};
+use super::{
+    MedalPanel, DANMAKU_TEST_COUNT, DANMAKU_TEST_FOOTER, DANMAKU_TEST_ROWS, DANMAKU_TEST_SCROLL,
+};
+use crate::{
+    account::Account,
+    medal::{self, Medal, Progress, Tasks},
+    model::Shared,
+    ui_layout,
+};
 use gpui_kit::component::{Theme, ThemeMode, WindowExt as _};
+use gpui_kit::{
+    point, px, size, App, AppContext, Bounds, ListOffset, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Window, WindowBounds, WindowOptions,
+};
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 fn draw(window: &mut Window, cx: &mut App) {
@@ -16,14 +25,34 @@ fn draw(window: &mut Window, cx: &mut App) {
 
 fn click(bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
     let position = bounds.center();
-    assert!(position.x >= px(0.) && position.y >= px(0.)
-        && position.x < window.viewport_size().width && position.y < window.viewport_size().height,
-        "点击目标超出真实视口: {bounds:?} / {:?}", window.viewport_size());
+    assert!(
+        position.x >= px(0.)
+            && position.y >= px(0.)
+            && position.x < window.viewport_size().width
+            && position.y < window.viewport_size().height,
+        "点击目标超出真实视口: {bounds:?} / {:?}",
+        window.viewport_size()
+    );
     for event in [
-        PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
-        PlatformInput::MouseDown(MouseDownEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
-        PlatformInput::MouseUp(MouseUpEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
-    ] { window.dispatch_event(event, cx); }
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            ..Default::default()
+        }),
+        PlatformInput::MouseDown(MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        }),
+        PlatformInput::MouseUp(MouseUpEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        }),
+    ] {
+        window.dispatch_event(event, cx);
+    }
     // 弹窗入场布局在中间帧可能移动目标；按一次完整按下/抬起后再重绘，避免把夹具的中间帧误判为点击失效。
     draw(window, cx);
 }
@@ -33,11 +62,22 @@ fn assert_distinct_progress_nodes(window: &Window) {
     let raw = window.debug_a11y_tree_json().expect("实绘后应有无障碍树");
     let tree: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let nodes = tree["nodes"].as_object().expect("无障碍树应含节点");
-    let ids: std::collections::BTreeSet<_> = nodes.values().map(|node| node["accesskit_id"].as_str().unwrap()).collect();
+    let ids: std::collections::BTreeSet<_> = nodes
+        .values()
+        .map(|node| node["accesskit_id"].as_str().unwrap())
+        .collect();
     assert_eq!(ids.len(), nodes.len(), "实绘节点身份应唯一");
-    let repeated = nodes.values().filter(|node| node["aria"]["role"] == "Label"
-        && node["aria"]["value"] == "未开播 · 弹幕任务 1/3 · 未完成").count();
-    assert!(repeated >= 2, "相同进度文案必须保留在不同主播行的无障碍节点中：{raw}");
+    let repeated = nodes
+        .values()
+        .filter(|node| {
+            node["aria"]["role"] == "Label"
+                && node["aria"]["value"] == "未开播 · 弹幕任务 1/3 · 未完成"
+        })
+        .count();
+    assert!(
+        repeated >= 2,
+        "相同进度文案必须保留在不同主播行的无障碍节点中：{raw}"
+    );
 }
 
 #[test]

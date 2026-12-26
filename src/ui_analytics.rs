@@ -7,7 +7,7 @@ use jiff::civil::Date;
 
 #[path = "ui_analytics_query.rs"]
 mod query;
-use query::{account, Counts, Range, Report};
+use query::{Counts, Range, Report, account};
 
 #[derive(Default)]
 pub(super) struct Analytics {
@@ -18,6 +18,8 @@ pub(super) struct Analytics {
     month: Option<Date>,
     reason: Option<&'static str>,
     page: usize,
+    rank_page: usize,
+    review_page: usize,
 }
 
 impl Analytics {
@@ -101,6 +103,8 @@ impl LotteryApp {
                         {
                             state.month = Some(report.range.end.first_of_month());
                             state.page = 0;
+                            state.rank_page = 0;
+                            state.review_page = 0;
                             state.report = Some(report);
                         }
                         _ => {}
@@ -149,7 +153,7 @@ impl LotteryApp {
                 .on_click(cx.listener(|ui, _, _, cx| ui.run_analytics(false, cx))),
         );
         let mut presets = row().flex_wrap().gap_2().child(text("快捷查询"));
-        for (index, name) in ["近 7 天", "近 30 天", "最近 90 天", "今年", "上月"]
+        for (index, name) in ["近 7 天", "近 30 天", "最近 90 天", "今年", "上月", "今天"]
             .into_iter()
             .enumerate()
         {
@@ -187,7 +191,7 @@ impl LotteryApp {
             );
         }
         let mut body = column().text_sm().text_color(p.ink)
-            .child(text("本机参与结果分析").font_weight(FontWeight::SEMIBOLD))
+            .child(text("本机参与结果与主播房间分析").font_weight(FontWeight::SEMIBOLD))
             .child(text("按所有账号的记录最后更新日期统计，使用本地时间，含首尾，最多 366 天。每个账号的同一活动只计当前状态。")
                 .text_xs().text_color(p.muted))
             .child(presets).child(actions);
@@ -238,6 +242,146 @@ impl LotteryApp {
             totals = totals.child(summary(name, counts, p));
         }
         body = body.child(totals);
+        let ranked = &report.ranked;
+        let mut ranking = column().p_3().rounded_lg().bg(p.soft)
+            .child(text("主播 / 房间排行 · 各账号分列，按确认电池、中奖次数、参与次数排序").font_weight(FontWeight::SEMIBOLD))
+            .child(text("以房间号归集，展示最近记录的主播名。开播观测按房间共用，奖池和估算不计入本人所得。结果未知不算未中奖。 ").text_xs().text_color(p.muted))
+            .child(room_pager(false, ranked.len(), state.rank_page, cx));
+        for (index, key) in ranked.iter().enumerate().skip(state.rank_page * 5).take(5) {
+            let (uid, room) = key;
+            let counts = &report.rooms[key];
+            let host = report
+                .hosts
+                .get(key)
+                .map(String::as_str)
+                .filter(|s| !s.is_empty());
+            let title = host.map_or_else(
+                || format!("房间 {room}"),
+                |name| format!("{name} · 房间 {room}"),
+            );
+            ranking = ranking
+                .child(summary(
+                    &format!("#{} · {} · {title}", index + 1, account(*uid)),
+                    counts,
+                    p,
+                ))
+                .child(
+                    text(format!(
+                        "红包 {} · 结果未知 {} · 观测开播 {} 次",
+                        counts.reds,
+                        counts.unknown,
+                        report.starts_by_room.get(room).copied().unwrap_or_default()
+                    ))
+                    .text_xs()
+                    .text_color(p.muted),
+                );
+        }
+        if ranked.is_empty() {
+            ranking = ranking.child(text("所选日期范围没有可排行的房间记录。"));
+        }
+        body = body.child(ranking);
+        let mut timing = column()
+            .p_3()
+            .rounded_lg()
+            .bg(p.soft)
+            .child(text("活动时间分布 · 使用本地时区").font_weight(FontWeight::SEMIBOLD));
+        timing = timing.child(
+            text(format!(
+                "按账号计 {} 条有明确起始时间且在查询范围内的红包记录 / {} 条本地开播观测",
+                report.red_starts,
+                report.starts_by_hour.iter().sum::<u64>()
+            ))
+            .text_xs()
+            .text_color(p.muted),
+        );
+        for (name, hours) in [
+            ("红包开始", &report.red_by_hour),
+            ("开播观测", &report.starts_by_hour),
+        ] {
+            let mut chart = row().flex_wrap().child(text(name));
+            for (bin, group) in hours.chunks_exact(4).enumerate() {
+                chart = chart.child(text(format!(
+                    "{:02}–{:02}时 {}",
+                    bin * 4,
+                    bin * 4 + 3,
+                    group.iter().sum::<u64>()
+                )));
+            }
+            if hours.iter().sum::<u64>() < 10 {
+                chart = chart.child(text("样本不足，不推断规律").text_color(p.muted));
+            }
+            timing = timing.child(chart);
+        }
+        body = body.child(timing);
+        if !self.config.rooms.is_empty() {
+            body = body.child(
+                text("直播列表复核 · 快照前 30 天至今未见活动（不随查询区间变化）")
+                    .font_weight(FontWeight::SEMIBOLD),
+            );
+            body = body.child(text("要求首尾两周均有开播观测且共至少 7 个观测日，任一账号有活动即排除。历史清理和监控间断影响结果，不自动移除。")
+                .text_xs().text_color(p.muted));
+            if self.config.history_retention_days != 0 && self.config.history_retention_days <= 30 {
+                body = body.child(text("历史保留期不足，暂不判断。"));
+            } else {
+                let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                let configured: std::collections::HashSet<_> =
+                    self.config.rooms.iter().copied().collect();
+                let stale: Vec<_> = shared
+                    .rooms
+                    .iter()
+                    .filter(|r| configured.contains(&r.source) && r.anchor > 0 && r.id > 0)
+                    .filter_map(|r| {
+                        report
+                            .review
+                            .get(&(r.id, r.anchor))
+                            .map(|days| (r.source, r.id, r.anchor, *days))
+                    })
+                    .collect();
+                drop(shared);
+                let page = state.review_page.min(stale.len().saturating_sub(1) / 5);
+                if stale.is_empty() {
+                    body = body.child(text("无待复核房间，未核实身份或样本不足的房间不判断。"));
+                }
+                body = body.child(room_pager(true, stale.len(), page, cx));
+                for &(source, room, anchor, days) in stale.iter().skip(page * 5).take(5) {
+                    body = body.child(
+                        row()
+                            .flex_wrap()
+                            .child(text(format!("房间 {room} · 观测开播 {days} 天")))
+                            .child(
+                                Button::new(format!("analytics-review-{source}"))
+                                    .small()
+                                    .label("定位直播列表")
+                                    .on_click(cx.listener(move |ui, _, window, cx| {
+                                        if ui.exiting
+                                            || ui.restore_busy
+                                            || !ui.config.rooms.contains(&source)
+                                            || !ui
+                                                .shared
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .rooms
+                                                .iter()
+                                                .any(|r| {
+                                                    (r.source, r.id, r.anchor)
+                                                        == (source, room, anchor)
+                                                })
+                                        {
+                                            return;
+                                        }
+                                        ui.ui_preferences.room_group = None;
+                                        ui.ui_preferences.room_filter = Default::default();
+                                        ui.room_search.update(cx, |s, cx| {
+                                            s.set_value(format!("#{source}"), window, cx)
+                                        });
+                                        ui.navigate(Page::Dashboard, window, cx);
+                                        ui.room_filter_changed(cx);
+                                    })),
+                            ),
+                    );
+                }
+            }
+        }
         for (heading, map) in [
             ("参与结果", &report.results),
             ("跳过原因（归类）", &report.reasons),
@@ -331,6 +475,34 @@ impl LotteryApp {
         }
         body
     }
+}
+
+fn room_pager(review: bool, n: usize, page: usize, cx: &mut Context<LotteryApp>) -> Div {
+    let pages = n.div_ceil(5);
+    if pages <= 1 {
+        return div();
+    }
+    let mut pager = row().child(text(format!("{} / {pages}", page + 1)));
+    for (name, target) in [
+        ("上一页", page.saturating_sub(1)),
+        ("下一页", (page + 1).min(pages - 1)),
+    ] {
+        pager = pager.child(
+            Button::new(format!("room-pager-{review}-{name}"))
+                .small()
+                .label(name)
+                .disabled(page == target)
+                .on_click(cx.listener(move |ui, _, _, cx| {
+                    if review {
+                        ui.analytics.review_page = target;
+                    } else {
+                        ui.analytics.rank_page = target;
+                    }
+                    cx.notify();
+                })),
+        );
+    }
+    pager
 }
 
 fn column() -> Div {

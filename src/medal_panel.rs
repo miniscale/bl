@@ -56,13 +56,17 @@ pub struct MedalPanel {
     restore_busy: bool,
     filter: Filter,
     monitor_filter: MonitorFilter,
+    activity_filter: ActivityFilter,
     monitored: MonitoredRooms,
+    activity: Rc<crate::room_activity::ActivityIndex>,
+    activity_revision: u64,
     task_scope: TaskScope,
     selection: medal_selection::WallSelection,
     view_mode: ViewMode,
     show_task_details: bool,
     hide_completed_task_progress: bool,
     feed_hovered: Cell<Option<u64>>,
+    pub(crate) detail_focus: crate::ui::DetailFocus,
     search: Entity<InputState>,
     search_cache: RefCell<SearchCache>,
     message: Entity<InputState>,
@@ -89,7 +93,11 @@ pub struct ViewModeChanged(pub ViewMode);
 impl EventEmitter<ViewModeChanged> for MedalPanel {}
 impl EventEmitter<MedalFilters> for MedalPanel {}
 /// 请求父窗口打开主播详情；房间号只取当前勋章墙项的规范值，未知时为 0。
-pub struct OpenRoomDetail { pub uid: u64, pub anchor: u64, pub room: u64 }
+pub struct OpenRoomDetail {
+    pub uid: u64,
+    pub anchor: u64,
+    pub room: u64,
+}
 impl EventEmitter<OpenRoomDetail> for MedalPanel {}
 
 #[cfg(test)]
@@ -135,12 +143,59 @@ enum MonitorFilter {
     Missing,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ActivityFilter {
+    #[default]
+    All,
+    Active,
+    Red,
+    Anchor,
+    UnjoinedRed,
+    Soon,
+    JoinedToday,
+    WonToday,
+    Incomplete,
+}
+
+impl ActivityFilter {
+    fn matches(
+        self,
+        medal: &Medal,
+        activity: Option<&crate::room_activity::RoomActivity>,
+        day: u64,
+        now: u64,
+    ) -> bool {
+        match self {
+            Self::All => true,
+            Self::Active => activity.is_some_and(|a| a.red > 0 || a.anchor > 0),
+            Self::Red => activity.is_some_and(|a| a.red > 0),
+            Self::Anchor => activity.is_some_and(|a| a.anchor > 0),
+            Self::UnjoinedRed => activity.is_some_and(|a| a.unjoined_red > 0),
+            Self::Soon => activity.is_some_and(|a| a.next_end > now && a.next_end - now <= 60),
+            Self::JoinedToday => activity.is_some_and(|a| a.joined_today > 0),
+            Self::WonToday => activity.is_some_and(|a| a.wins_today > 0),
+            Self::Incomplete => {
+                medal.task_day == day
+                    && medal.detail_verified
+                    && [&medal.tasks.like, &medal.tasks.watch, &medal.tasks.danmaku]
+                        .into_iter()
+                        .flatten()
+                        .any(|p| !p.done)
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct MonitoredRooms {
     sources: Vec<u64>,
     identities: Vec<(u64, u64, u64)>,
     anchors: HashSet<u64>,
     unresolved: HashMap<u64, usize>,
+    canonical: HashMap<u64, u64>,
+    owners: HashMap<u64, u64>,
+    aliases: HashMap<u64, u64>,
+    duplicate_links: HashSet<u64>,
 }
 
 impl MonitoredRooms {
@@ -159,11 +214,19 @@ impl MonitoredRooms {
     fn rebuild(&mut self, medals: &[Medal]) {
         let configured: HashSet<_> = self.sources.iter().copied().filter(|&id| id != 0).collect();
         self.anchors.clear();
+        self.canonical.clear();
+        self.owners.clear();
+        self.aliases.clear();
         self.unresolved.clear();
         self.unresolved.extend(configured.iter().map(|&id| (id, 0)));
-        for &(source, id, _) in &self.identities {
+        for &(source, id, anchor) in &self.identities {
             if configured.contains(&source) && id != 0 {
                 self.unresolved.insert(id, 0);
+                Self::unique_mapping(&mut self.aliases, source, id);
+                if anchor != 0 {
+                    Self::unique_mapping(&mut self.canonical, anchor, id);
+                    Self::unique_mapping(&mut self.owners, id, anchor);
+                }
             }
         }
         // 已确认主播的短号和规范号都不能再按数字匹配另一位主播。
@@ -179,15 +242,38 @@ impl MonitoredRooms {
 
     // 仅在配置身份或墙行变化时统计。缓存房号可能被重用，无法唯一定位时不打标。
     fn count_links(&mut self, medals: &[Medal]) {
-        if self.unresolved.is_empty() { return; }
-        for count in self.unresolved.values_mut() { *count = 0; }
+        self.duplicate_links.clear();
+        let mut seen = HashSet::new();
+        for count in self.unresolved.values_mut() {
+            *count = 0;
+        }
         for medal in medals {
-            if let Some(count) = self.unresolved.get_mut(&medal.link_room()) { *count += 1; }
+            let room = medal.link_room();
+            let normalized = self.aliases.get(&room).copied().unwrap_or(room);
+            if normalized != 0 && !seen.insert(normalized) { self.duplicate_links.insert(normalized); }
+            if let Some(count) = self.unresolved.get_mut(&medal.link_room()) {
+                *count += 1;
+            }
         }
     }
 
     fn contains(&self, medal: &Medal) -> bool {
         self.anchors.contains(&medal.anchor) || self.unresolved.get(&medal.link_room()) == Some(&1)
+    }
+
+    fn unique_mapping(map: &mut HashMap<u64, u64>, key: u64, value: u64) {
+        map.entry(key).and_modify(|old| if *old != value { *old = 0; }).or_insert(value);
+    }
+
+    fn activity_room(&self, medal: &Medal) -> Option<u64> {
+        let link = medal.link_room();
+        let room = self.canonical.get(&medal.anchor).copied()
+            .unwrap_or_else(|| self.aliases.get(&link).copied().unwrap_or(link));
+        if room == 0 || medal.anchor == 0 { return None; }
+        match self.owners.get(&room) {
+            Some(&owner) => (owner == medal.anchor).then_some(room),
+            None => (!self.duplicate_links.contains(&room)).then_some(room),
+        }
     }
 }
 
@@ -206,7 +292,7 @@ fn linked_row(medals: &[Medal], anchor: u64, room: u64) -> Option<&Medal> {
 struct SearchCache {
     fields: Vec<[String; 4]>,
     query: String,
-    key: Option<(Filter, u64, u64, MonitorFilter)>,
+    key: Option<(Filter, u64, u64, MonitorFilter, ActivityFilter, u64)>,
     visible: Rc<Vec<usize>>,
     #[cfg(test)]
     indexed_rows: usize,
@@ -214,36 +300,135 @@ struct SearchCache {
 
 impl SearchCache {
     #[cfg(test)]
-    fn visible(&mut self, view: &MedalState, filter: Filter, day: u64, query: &str) -> Rc<Vec<usize>> {
-        self.filtered(view, filter, day, query, MonitorFilter::All, &MonitoredRooms::default())
+    fn visible(
+        &mut self,
+        view: &MedalState,
+        filter: Filter,
+        day: u64,
+        query: &str,
+    ) -> Rc<Vec<usize>> {
+        self.filtered(
+            view,
+            filter,
+            day,
+            query,
+            MonitorFilter::All,
+            &MonitoredRooms::default(),
+        )
     }
 
-    fn filtered(&mut self, view: &MedalState, filter: Filter, day: u64, query: &str,
-        monitor: MonitorFilter, rooms: &MonitoredRooms) -> Rc<Vec<usize>> {
-        // 结果缓存绑定日期、分类和相应版本；字段索引的失效由 sync_snapshot 检测名称、房间及身份变化。
+    #[cfg(test)]
+    fn filtered(
+        &mut self,
+        view: &MedalState,
+        filter: Filter,
+        day: u64,
+        query: &str,
+        monitor: MonitorFilter,
+        rooms: &MonitoredRooms,
+    ) -> Rc<Vec<usize>> {
+        self.filtered_activity(
+            view,
+            filter,
+            day,
+            query,
+            monitor,
+            rooms,
+            ActivityFilter::All,
+            0,
+            &crate::room_activity::ActivityIndex::default(),
+        )
+    }
+
+    fn filtered_activity(
+        &mut self,
+        view: &MedalState,
+        filter: Filter,
+        day: u64,
+        query: &str,
+        monitor: MonitorFilter,
+        rooms: &MonitoredRooms,
+        activity_filter: ActivityFilter,
+        activity_revision: u64,
+        activity: &crate::room_activity::ActivityIndex,
+    ) -> Rc<Vec<usize>> {
         let query = query.trim();
-        // 单选、批量和框选均同步更新 revision，其他分类不依赖勾选。
-        let revision = if filter == Filter::Selected { view.revision } else { view.rows_revision };
-        let key = (filter, day, revision, monitor);
-        if self.key == Some(key) && self.query == query { return self.visible.clone(); }
-        let needle = query.to_lowercase();
-        let exact = needle.strip_prefix("uid:").and_then(|id| id.parse::<u64>().ok());
-        if exact.is_none() && !query.is_empty() && self.fields.is_empty() {
-            self.fields = view.medals.iter().map(|row| {
-                let room = row.link_room();
-                [row.name.to_lowercase(), row.medal_name.to_lowercase(),
-                    if room == 0 { String::new() } else { room.to_string() }, row.anchor.to_string()]
-            }).collect();
-            #[cfg(test)]
-            { self.indexed_rows += self.fields.len(); }
+        let now = crate::model::now();
+        let revision = if filter == Filter::Selected {
+            view.revision
+        } else {
+            view.rows_revision
+        };
+        let activity_revision = if matches!(
+            activity_filter,
+            ActivityFilter::All | ActivityFilter::Incomplete
+        ) {
+            0
+        } else {
+            activity_revision
+        };
+        let key = (
+            filter,
+            day,
+            revision,
+            monitor,
+            activity_filter,
+            activity_revision,
+        );
+        if self.key == Some(key) && self.query == query {
+            return self.visible.clone();
         }
-        self.visible = Rc::new(view.medals.iter().enumerate().filter_map(|(index, row)| {
-            (filter.matches(row, &view.selected, day)
-                && (monitor == MonitorFilter::All || rooms.contains(row) == (monitor == MonitorFilter::Added))
-                && exact.map_or_else(|| needle.is_empty() || self.fields[index].iter().any(|field| field.contains(&needle)),
-                    |id| row.anchor == id))
-                .then_some(index)
-        }).collect());
+        let needle = query.to_lowercase();
+        let exact = needle
+            .strip_prefix("uid:")
+            .and_then(|id| id.parse::<u64>().ok());
+        if exact.is_none() && !query.is_empty() && self.fields.is_empty() {
+            self.fields = view
+                .medals
+                .iter()
+                .map(|row| {
+                    let room = row.link_room();
+                    [
+                        row.name.to_lowercase(),
+                        row.medal_name.to_lowercase(),
+                        if room == 0 {
+                            String::new()
+                        } else {
+                            room.to_string()
+                        },
+                        row.anchor.to_string(),
+                    ]
+                })
+                .collect();
+            #[cfg(test)]
+            {
+                self.indexed_rows += self.fields.len();
+            }
+        }
+        self.visible = Rc::new(
+            view.medals
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| {
+                    let matches_activity = activity_filter == ActivityFilter::All || activity_filter.matches(row,
+                        rooms.activity_room(row).and_then(|room| activity.get(room)), day, now);
+                    (filter.matches(row, &view.selected, day)
+                        && matches_activity
+                        && (monitor == MonitorFilter::All
+                            || rooms.contains(row) == (monitor == MonitorFilter::Added))
+                        && exact.map_or_else(
+                            || {
+                                needle.is_empty()
+                                    || self.fields[index]
+                                        .iter()
+                                        .any(|field| field.contains(&needle))
+                            },
+                            |id| row.anchor == id,
+                        ))
+                    .then_some(index)
+                })
+                .collect(),
+        );
         self.key = Some(key);
         query.clone_into(&mut self.query);
         self.visible.clone()
@@ -251,21 +436,44 @@ impl SearchCache {
 }
 
 #[derive(Clone, Copy)]
-enum TaskProgressKind { Like, Watch, Danmaku }
+enum TaskProgressKind {
+    Like,
+    Watch,
+    Danmaku,
+}
 
-fn hide_completed_task_progress(kind: TaskProgressKind, progress: Option<&medal::Progress>, enabled: bool) -> bool {
+fn hide_completed_task_progress(
+    kind: TaskProgressKind,
+    progress: Option<&medal::Progress>,
+    enabled: bool,
+) -> bool {
     enabled && !matches!(kind, TaskProgressKind::Watch) && progress.is_some_and(|task| task.done)
 }
 
 // 状态文本变化只走 Progress；只有来源变化才要求重建头像索引，普通任务进度无需重载头像。
 #[derive(Debug, PartialEq, Eq)]
-enum SnapshotUpdate { Unchanged, Progress, Wall { avatars_changed: bool } }
+enum SnapshotUpdate {
+    Unchanged,
+    Progress,
+    Wall { avatars_changed: bool },
+}
 
-fn sync_snapshot(shared: &SharedMedals, view: &mut MedalState, valid: bool, search: &mut SearchCache) -> SnapshotUpdate {
+fn sync_snapshot(
+    shared: &SharedMedals,
+    view: &mut MedalState,
+    valid: bool,
+    search: &mut SearchCache,
+) -> SnapshotUpdate {
     sync_snapshot_at(shared, view, valid, search, std::time::Instant::now())
 }
 
-fn sync_snapshot_at(shared: &SharedMedals, view: &mut MedalState, valid: bool, search: &mut SearchCache, at: std::time::Instant) -> SnapshotUpdate {
+fn sync_snapshot_at(
+    shared: &SharedMedals,
+    view: &mut MedalState,
+    valid: bool,
+    search: &mut SearchCache,
+    at: std::time::Instant,
+) -> SnapshotUpdate {
     let state = shared.lock().unwrap();
     let timer = state.batch_timer.sample(at);
     let reset = !valid || state.uid != view.uid;
@@ -275,11 +483,15 @@ fn sync_snapshot_at(shared: &SharedMedals, view: &mut MedalState, valid: bool, s
         drop(state);
         *search = SearchCache::default();
         *view = next;
-        return SnapshotUpdate::Wall { avatars_changed: true };
+        return SnapshotUpdate::Wall {
+            avatars_changed: true,
+        };
     }
     if state.rows_revision == view.rows_revision {
         if state.revision == view.revision {
-            if view.batch_timer == timer { return SnapshotUpdate::Unchanged; }
+            if view.batch_timer == timer {
+                return SnapshotUpdate::Unchanged;
+            }
             view.batch_timer = timer;
             return SnapshotUpdate::Progress;
         }
@@ -313,17 +525,23 @@ fn sync_snapshot_at(shared: &SharedMedals, view: &mut MedalState, valid: bool, s
             let old = &view.medals[index];
             avatars_changed |= row.anchor != old.anchor || row.avatar_url != old.avatar_url;
             if !fields_changed && !search.fields.is_empty() {
-                fields_changed = row.anchor != old.anchor || row.link_room() != old.link_room()
-                    || row.name != old.name || row.medal_name != old.medal_name;
+                fields_changed = row.anchor != old.anchor
+                    || row.link_room() != old.link_room()
+                    || row.name != old.name
+                    || row.medal_name != old.medal_name;
             }
         }
         view.medals[index] = row.clone();
     }
     view.medals.truncate(state.medals.len());
-    if fields_changed { *search = SearchCache::default(); }
+    if fields_changed {
+        *search = SearchCache::default();
+    }
     view.uid = state.uid;
     view.account.clone_from(&state.account);
-    if view.selected != state.selected { view.selected.clone_from(&state.selected); }
+    if view.selected != state.selected {
+        view.selected.clone_from(&state.selected);
+    }
     view.saved_selection.clone_from(&state.saved_selection);
     view.last_message.clone_from(&state.last_message);
     view.auto_danmaku_enabled = state.auto_danmaku_enabled;
@@ -353,29 +571,59 @@ impl CacheChange {
             Self::Danmaku { .. } => "已保存本账号的任务弹幕和离线时长",
             Self::DisableDanmaku => "已关闭本账号的自动弹幕",
             Self::Options { .. } => "已保存当前账号的勋章墙设置，下次进入或刷新时生效",
-            Self::ClearObservations => "已清除本账号的本地观测。勾选主播后点「查询任务」可重新获取进度。",
+            Self::ClearObservations => {
+                "已清除本账号的本地观测。勾选主播后点「查询任务」可重新获取进度。"
+            }
             Self::RoomLinks => "直播间房间号已保存",
             Self::StreamTimes => "最近开播与下播本机观测时间已保存（不含完整历史）",
         }
     }
 
     // 先改副本再写入数据库。只有写入成功才返回可发布的状态，失败时下次保存仍从原始观测和偏好开始。
-    fn save(self, mut next: MedalState, write: impl FnOnce(&MedalState) -> Result<()>) -> Result<MedalState> {
+    fn save(
+        self,
+        mut next: MedalState,
+        write: impl FnOnce(&MedalState) -> Result<()>,
+    ) -> Result<MedalState> {
         match self {
             Self::RoomLinks | Self::StreamTimes => {} // 实时查询已更新共享状态，直接持久化最新快照。
             Self::Selection => {
                 // 保存空名单仍留下明确记录，并关闭依赖名单的自动任务。
                 next.saved_selection = Some(Arc::new(next.selected.clone()));
                 next.auto_like = next.auto_like_enabled();
-                if next.selected.is_empty() { next.auto_danmaku_enabled = false; }
+                if next.selected.is_empty() {
+                    next.auto_danmaku_enabled = false;
+                }
             }
-            Self::Options { auto_like, sync_details } => {
-                ensure!(!auto_like || next.saved_selection.as_ref().is_some_and(|ids| !ids.is_empty()), "请先勾选主播并保存选择");
+            Self::Options {
+                auto_like,
+                sync_details,
+            } => {
+                ensure!(
+                    !auto_like
+                        || next
+                            .saved_selection
+                            .as_ref()
+                            .is_some_and(|ids| !ids.is_empty()),
+                    "请先勾选主播并保存选择"
+                );
                 (next.auto_like, next.sync_details) = (auto_like, sync_details);
             }
-            Self::Danmaku { enabled, offline_seconds } => {
-                ensure!(!enabled || next.saved_selection.as_ref().is_some_and(|ids| !ids.is_empty()), "请先勾选主播并保存选择");
-                if enabled { medal::validate_message(&next.last_message)?; }
+            Self::Danmaku {
+                enabled,
+                offline_seconds,
+            } => {
+                ensure!(
+                    !enabled
+                        || next
+                            .saved_selection
+                            .as_ref()
+                            .is_some_and(|ids| !ids.is_empty()),
+                    "请先勾选主播并保存选择"
+                );
+                if enabled {
+                    medal::validate_message(&next.last_message)?;
+                }
                 ensure!(offline_seconds >= 60, "离线时长至少为 1 分钟");
                 next.auto_danmaku_enabled = enabled;
                 next.auto_danmaku_offline_seconds = offline_seconds;
@@ -398,7 +646,11 @@ struct SavedNotApplied {
 }
 impl std::fmt::Display for SavedNotApplied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "已保存到本机，但{}，本次更改未套用到当前界面", self.reason)
+        write!(
+            f,
+            "已保存到本机，但{}，本次更改未套用到当前界面",
+            self.reason
+        )
     }
 }
 impl std::error::Error for SavedNotApplied {}
@@ -406,14 +658,24 @@ impl std::error::Error for SavedNotApplied {}
 // 写盘成功后只把本操作的持久化字段合并到同账号、同一持久化基线的当前状态。
 // merge_monitor 只合并实时状态、采样时间及必要的标题撤销，不推进 durable_revision。
 // 发布时按动作合并字段，使这些新实时观测既不会让保存失效，也不会被旧快照覆盖。
-fn publish_saved(state: &SharedMedals, change: CacheChange, result: Result<MedalState>) -> Result<&'static str> {
+fn publish_saved(
+    state: &SharedMedals,
+    change: CacheChange,
+    result: Result<MedalState>,
+) -> Result<&'static str> {
     let next = result?;
     let mut current = state.lock().unwrap();
     if current.uid != next.uid {
-        return Err(SavedNotApplied { reason: "账号已切换" }.into());
+        return Err(SavedNotApplied {
+            reason: "账号已切换",
+        }
+        .into());
     }
     if current.durable_revision != next.durable_revision {
-        return Err(SavedNotApplied { reason: "勋章墙已重新加载或发生了其他持久化变更" }.into());
+        return Err(SavedNotApplied {
+            reason: "勋章墙已重新加载或发生了其他持久化变更",
+        }
+        .into());
     }
     match change {
         CacheChange::Selection => {
@@ -430,6 +692,10 @@ fn publish_saved(state: &SharedMedals, change: CacheChange, result: Result<Medal
             if next.auto_danmaku_enabled && !current.auto_danmaku_enabled {
                 // 开关只保存偏好，不把本次点击当成启动或跨天事件。
                 current.auto_danmaku_checked_day = medal::beijing_day(crate::model::now());
+                current.auto_danmaku_next = None;
+            } else if current.auto_danmaku_next.is_some()
+                && current.auto_danmaku_offline_seconds != next.auto_danmaku_offline_seconds {
+                current.auto_danmaku_checked_day = 0;
             }
             current.auto_danmaku_enabled = next.auto_danmaku_enabled;
             current.auto_danmaku_offline_seconds = next.auto_danmaku_offline_seconds;
@@ -446,27 +712,66 @@ const ROOM_HOVER_DELAY: Duration = Duration::from_millis(100);
 
 fn stream_time_label(title: &str, time: Option<u64>) -> String {
     let formatted = crate::model::local_timestamp(time);
-    format!("{title}（最近一次本机观测，不含完整历史）：{}", if formatted.is_empty() { "尚未记录" } else { &formatted })
+    format!(
+        "{title}（最近一次本机观测，不含完整历史）：{}",
+        if formatted.is_empty() {
+            "尚未记录"
+        } else {
+            &formatted
+        }
+    )
 }
 
 fn monitored_title(view: &crate::model::View, room: u64, anchor: u64) -> Option<String> {
-    if !view.running || room == 0 { return None; }
+    if !view.running || room == 0 {
+        return None;
+    }
     // 同房号可能来自多个配置项；不能跳过冲突快照再拿另一条旧标题。
-    if view.rooms.iter().any(|r| r.id == room && ((r.anchor != 0 && r.anchor != anchor)
-        || matches!(r.live, Some(status) if status != 1))) { return None; }
-    view.rooms.iter()
+    if view.rooms.iter().any(|r| {
+        r.id == room
+            && ((r.anchor != 0 && r.anchor != anchor)
+                || matches!(r.live, Some(status) if status != 1))
+    }) {
+        return None;
+    }
+    view.rooms
+        .iter()
         .find(|r| r.id == room && r.live == Some(1) && !r.title.trim().is_empty())
         .map(|r| r.title.trim().chars().take(160).collect())
 }
 
 impl MedalPanel {
+    /// 批量预览以锚点身份重新校验；只返回当前勾选的展示副本，不暴露可变共享状态。
+    pub(crate) fn selected_medals(&self) -> Vec<Medal> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.uid == 0 || state.uid != self.view.uid {
+            return Vec::new();
+        }
+        state
+            .medals
+            .iter()
+            .filter(|medal| self.view.selected.contains(&medal.anchor))
+            .cloned()
+            .collect()
+    }
+
     #[cfg(test)]
-    pub(crate) fn render_fixture(&mut self, mode: ViewMode, select: bool, cx: &mut Context<Self>) -> ListState {
+    pub(crate) fn render_fixture(
+        &mut self,
+        mode: ViewMode,
+        select: bool,
+        cx: &mut Context<Self>,
+    ) -> ListState {
         assert!(self.preview);
         if !select {
             let mut state = self.state.lock().unwrap();
             let sample = state.medals[0].clone();
-            state.medals = (1..=500).map(|anchor| Medal { anchor, ..sample.clone() }).collect();
+            state.medals = (1..=500)
+                .map(|anchor| Medal {
+                    anchor,
+                    ..sample.clone()
+                })
+                .collect();
             state.selected.clear();
             state.rows_changed();
             self.search_cache = Default::default();
@@ -483,7 +788,11 @@ impl MedalPanel {
     }
 
     #[cfg(test)]
-    pub(crate) fn render_details_fixture(&mut self, mode: ViewMode, cx: &mut Context<Self>) -> ListState {
+    pub(crate) fn render_details_fixture(
+        &mut self,
+        mode: ViewMode,
+        cx: &mut Context<Self>,
+    ) -> ListState {
         let scroll = self.render_fixture(mode, false, cx);
         let mut state = self.state.lock().unwrap();
         for medal in &mut state.medals {
@@ -519,13 +828,17 @@ impl MedalPanel {
         });
         let message =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入任务弹幕，最多20字"));
-        let danmaku_offline =
-            cx.new(|cx| InputState::new(window, cx).placeholder("离线阈值（分钟）").default_value("60"));
-        let subscription = cx.subscribe_in(&search, window, |panel, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                panel.filter_changed(cx);
-            }
+        let danmaku_offline = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("离线阈值（分钟）")
+                .default_value("60")
         });
+        let subscription =
+            cx.subscribe_in(&search, window, |panel, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    panel.filter_changed(cx);
+                }
+            });
         Self {
             state: Arc::new(Mutex::new(view)),
             view: MedalState::default(),
@@ -545,13 +858,17 @@ impl MedalPanel {
             restore_busy: false,
             filter: filters.filter,
             monitor_filter: MonitorFilter::All,
+            activity_filter: ActivityFilter::All,
             monitored: MonitoredRooms::default(),
+            activity: Rc::new(crate::room_activity::ActivityIndex::default()),
+            activity_revision: 0,
             task_scope: filters.task_scope,
             selection: medal_selection::WallSelection::new(&filters.highlights),
             view_mode: preferences.medals,
             show_task_details: filters.show_task_details,
             hide_completed_task_progress: filters.hide_completed_task_progress,
             feed_hovered: Cell::new(None),
+            detail_focus: Default::default(),
             search,
             search_cache: Default::default(),
             message,
@@ -588,13 +905,22 @@ impl MedalPanel {
     pub fn set_room_opener(&mut self, opener: crate::room_open::RoomOpener) {
         self.room_opener = opener;
     }
-    pub(crate) fn sync_monitored_rooms(&mut self, rooms: &[u64], shared: &crate::model::Shared,
-        revision: &mut Option<u64>, cx: &mut Context<Self>) {
+    pub(crate) fn sync_monitored_rooms(
+        &mut self,
+        rooms: &[u64],
+        shared: &crate::model::Shared,
+        revision: &mut Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         // 锁内只比较和复制数字身份；不克隆标题、昵称和开播时间，也不在锁内遍历勋章墙。
         let state = shared.lock().unwrap_or_else(|e| e.into_inner());
-        if *revision == Some(state.rooms_revision) { return; }
+        if *revision == Some(state.rooms_revision) {
+            return;
+        }
         *revision = Some(state.rooms_revision);
-        if !self.monitored.sync_identities(rooms, &state.rooms) { return; }
+        if !self.monitored.sync_identities(rooms, &state.rooms) {
+            return;
+        }
         drop(state);
         self.monitored.rebuild(&self.view.medals);
         self.search_cache.get_mut().key = None;
@@ -606,6 +932,25 @@ impl MedalPanel {
         cx.notify();
     }
 
+    pub(crate) fn scope_wall(&self) -> crate::medal::SharedMedals {
+        self.state.clone()
+    }
+
+    pub(crate) fn set_activity(&mut self, index: Rc<crate::room_activity::ActivityIndex>, cx: &mut Context<Self>) {
+        if !Rc::ptr_eq(&self.activity, &index) {
+            self.activity = index;
+            self.activity_revision = self.activity_revision.wrapping_add(1);
+            if !matches!(self.activity_filter, ActivityFilter::All | ActivityFilter::Incomplete) {
+                let old = self.search_cache.get_mut().visible.clone();
+                if old != self.visible_indices(cx, medal::beijing_day(crate::model::now())) {
+                    self.selection.cancel_drag();
+                    self.feed_hovered.set(None);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn link_revision(&self) -> (u64, u64) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (state.uid, state.rows_revision)
@@ -613,16 +958,44 @@ impl MedalPanel {
 
     pub(crate) fn linked_medal(&self, uid: u64, anchor: u64, room: u64) -> Option<Medal> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if uid == 0 || state.uid != uid { return None; }
+        if uid == 0 || state.uid != uid {
+            return None;
+        }
         linked_row(&state.medals, anchor, room).cloned()
     }
 
-    pub(crate) fn locate_medal(&mut self, uid: u64, anchor: u64, room: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(medal) = self.linked_medal(uid, anchor, room) else { return false; };
-        if self.closing || medal.anchor == 0 { return false; }
+    /// 详情只读当前账号勋章墙已加载的同一头像，不触发下载或重试。
+    pub(crate) fn cached_host_image(&self, uid: u64, medal: &Medal) -> Option<ImageSource> {
+        if uid == 0 || self.view.uid != uid || medal.anchor == 0 {
+            return None;
+        }
+        let source = AvatarSource::new(medal.anchor, &medal.avatar_url);
+        self.avatar_paths
+            .get(&source)
+            .cloned()
+            .map(ImageSource::from)
+    }
+
+    pub(crate) fn locate_medal(
+        &mut self,
+        uid: u64,
+        anchor: u64,
+        room: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(medal) = self.linked_medal(uid, anchor, room) else {
+            return false;
+        };
+        if self.closing || medal.anchor == 0 {
+            return false;
+        }
         self.filter = Filter::All;
         self.monitor_filter = MonitorFilter::All;
-        self.search.update(cx, |input, cx| input.set_value(format!("uid:{}", medal.anchor), window, cx));
+        self.activity_filter = ActivityFilter::All;
+        self.search.update(cx, |input, cx| {
+            input.set_value(format!("uid:{}", medal.anchor), window, cx)
+        });
         self.filter_changed(cx);
         true
     }
@@ -630,26 +1003,41 @@ impl MedalPanel {
     /// 消费详情事件时重新核对当前账号与主播，不复用可能过期的可见墙快照。
     pub(crate) fn room_detail_medal(&self, uid: u64, anchor: u64, room: u64) -> Option<Medal> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.uid != uid { return None; }
-        state.medals.iter().find(|medal| {
-            medal.anchor == anchor && (room == 0 || medal.link_room() == room)
-        }).cloned()
+        if state.uid != uid {
+            return None;
+        }
+        state
+            .medals
+            .iter()
+            .find(|medal| medal.anchor == anchor && (room == 0 || medal.link_room() == room))
+            .cloned()
     }
     /// 用户详情查询只补跳转缓存，不把查询结果当作本轮任务或开关播观测。
     pub(crate) fn cache_detail_room(&mut self, uid: u64, anchor: u64, room: u64) -> Option<u64> {
-        if self.restore_busy || self.closing || self.preview || room == 0 { return None; }
+        if self.restore_busy || self.closing || self.preview || room == 0 {
+            return None;
+        }
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.uid != uid { return None; }
-        let medal = state.medals.iter_mut().find(|medal| medal.anchor == anchor)?;
+        if state.uid != uid {
+            return None;
+        }
+        let medal = state
+            .medals
+            .iter_mut()
+            .find(|medal| medal.anchor == anchor)?;
         // 在线墙若已确认新号码，优先使用它，避免迟到查询把新号码倒退。
-        if medal.link_room() > 0 { return Some(medal.link_room()); }
+        if medal.link_room() > 0 {
+            return Some(medal.link_room());
+        }
         medal.cached_room = Some(room);
         state.rows_changed();
         self.rooms_dirty = true;
         Some(room)
     }
     pub fn quick_like(&mut self, cx: &mut Context<Self>) {
-        if self.preview || self.operations_blocked() { return; }
+        if self.preview || self.operations_blocked() {
+            return;
+        }
         self.start(Action::LikeSaved, None, cx);
     }
     /// 恢复等待的是旧批次和旧写入收尾，不能把恢复门闩本身算入 busy()。
@@ -669,12 +1057,17 @@ impl MedalPanel {
     }
     /// 仅复制后台通知所需的轻量快照；不依赖可见页的 `view`，隐藏期间也保持最新。
     pub(crate) fn task_progress(&self) -> Option<crate::notification::TaskProgress> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).task_progress()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .task_progress()
     }
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         if let Some(runner) = &self.runner {
             let mut state = self.state.lock().unwrap();
-            if !runner.can_control(&state) { return; }
+            if !runner.can_control(&state) {
+                return;
+            }
             runner.stop();
             self.view.status = "正在停止勋章任务，等待已发送请求的响应…".into();
             self.view.paused = false;
@@ -706,13 +1099,19 @@ impl MedalPanel {
         self.reset_account_state(window, cx)?;
         self.filter = Filter::All;
         self.selection = Default::default();
-        self.search.update(cx, |input, cx| input.set_value("", window, cx));
+        self.search
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.filter_changed(cx);
         Ok(())
     }
     /// 恢复时直接套用本次读到的偏好，不先发布旧面板的筛选或默认值。
-    pub(crate) fn reset_with_preferences(&mut self, preferences: &ui_layout::Preferences,
-        room_opener: crate::room_open::RoomOpener, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+    pub(crate) fn reset_with_preferences(
+        &mut self,
+        preferences: &ui_layout::Preferences,
+        room_opener: crate::room_open::RoomOpener,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         self.reset_account_state(window, cx)?;
         let filters = &preferences.medal_filters;
         self.filter = filters.filter;
@@ -722,7 +1121,9 @@ impl MedalPanel {
         self.hide_completed_task_progress = filters.hide_completed_task_progress;
         self.view_mode = preferences.medals;
         self.room_opener = room_opener;
-        self.search.update(cx, |input, cx| input.set_value(filters.search.clone(), window, cx));
+        self.search.update(cx, |input, cx| {
+            input.set_value(filters.search.clone(), window, cx)
+        });
         cx.notify();
         Ok(())
     }
@@ -738,11 +1139,14 @@ impl MedalPanel {
         self.message_uid = 0;
         self.message_pending = false;
         self.monitor_filter = MonitorFilter::All;
+        self.activity_filter = ActivityFilter::All;
+        self.activity = Rc::default();
         self.scroll = Default::default();
         *self.state.lock().unwrap() = self.view.clone();
         self.message
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.danmaku_offline.update(cx, |input, cx| input.set_value("60", window, cx));
+        self.danmaku_offline
+            .update(cx, |input, cx| input.set_value("60", window, cx));
         Ok(())
     }
     /// 隐藏时取消头像下载并清理图片资源，保留后台任务、勾选、搜索及弹幕输入草稿。
@@ -787,12 +1191,16 @@ impl MedalPanel {
             self.suspend_ui(window, cx);
             return;
         }
-        if visible && !self.closing && self.saving.is_none() { self.poll_room_lookup(cx); }
+        if visible && !self.closing && self.saving.is_none() {
+            self.poll_room_lookup(cx);
+        }
         // 查询可以与批次并行，写盘等到批次结束，避免旧快照覆盖新墙。
         if self.rooms_dirty && !self.busy() {
             self.rooms_dirty = false;
             let snapshot = self.state.lock().unwrap().clone();
-            if snapshot.refreshed_at > 0 { self.write_snapshot(CacheChange::RoomLinks, snapshot, cx); }
+            if snapshot.refreshed_at > 0 {
+                self.write_snapshot(CacheChange::RoomLinks, snapshot, cx);
+            }
         }
         // 隐藏页面也消费工作台已发布的状态，保存观测不依赖用户停留在墙上。
         if !self.preview && !self.closing {
@@ -811,7 +1219,9 @@ impl MedalPanel {
         if self.times_dirty && crate::model::now() >= self.times_retry_at && !self.busy() {
             self.times_dirty = false;
             let snapshot = self.state.lock().unwrap().clone();
-            if snapshot.refreshed_at > 0 { self.write_snapshot(CacheChange::StreamTimes, snapshot, cx); }
+            if snapshot.refreshed_at > 0 {
+                self.write_snapshot(CacheChange::StreamTimes, snapshot, cx);
+            }
         }
         if !visible {
             self.suspend_ui(window, cx);
@@ -819,30 +1229,52 @@ impl MedalPanel {
         }
         self.suspended = false;
         // 视口宽度和字号都影响列数与行高。即使没有业务数据变化，缩放或调整窗口后也需要重新布局。
-        let layout = (self.scroll.state.viewport_bounds().size.width, window.rem_size());
+        let layout = (
+            self.scroll.state.viewport_bounds().size.width,
+            window.rem_size(),
+        );
         if self.layout != Some(layout) {
             self.layout = Some(layout);
             cx.notify();
         }
-        let update = sync_snapshot(&self.state, &mut self.view, self.snapshot_valid, self.search_cache.get_mut());
+        let update = sync_snapshot(
+            &self.state,
+            &mut self.view,
+            self.snapshot_valid,
+            self.search_cache.get_mut(),
+        );
         if matches!(update, SnapshotUpdate::Wall { .. }) {
             self.monitored.count_links(&self.view.medals);
         }
         if update != SnapshotUpdate::Unchanged {
             // 账号切换时重置输入。首次缓存读取失败后允许补载一次，保留等待期间的草稿。
-            if self.view.uid != self.message_uid || (self.message_pending && !self.view.cache_read_failed
-                && self.message.read(cx).value().is_empty()) {
+            if self.view.uid != self.message_uid
+                || (self.message_pending
+                    && !self.view.cache_read_failed
+                    && self.message.read(cx).value().is_empty())
+            {
                 self.message.update(cx, |input, cx| {
                     input.set_value(self.view.last_message.clone(), window, cx)
                 });
                 self.danmaku_offline.update(cx, |input, cx| {
-                    input.set_value((self.view.auto_danmaku_offline_seconds / 60).max(1).to_string(), window, cx)
+                    input.set_value(
+                        (self.view.auto_danmaku_offline_seconds / 60)
+                            .max(1)
+                            .to_string(),
+                        window,
+                        cx,
+                    )
                 });
                 self.message_uid = self.view.uid;
             }
             self.message_pending = self.view.cache_read_failed;
             self.snapshot_valid = true;
-            if matches!(update, SnapshotUpdate::Wall { avatars_changed: true }) {
+            if matches!(
+                update,
+                SnapshotUpdate::Wall {
+                    avatars_changed: true
+                }
+            ) {
                 self.reconcile_avatars(window, cx);
             }
             cx.notify();
@@ -855,14 +1287,23 @@ impl MedalPanel {
                     ready.notified().await;
                     // 墙和头像共用通知。短暂等待让连续到达的结果能在一次更新中取出，空闲时这个监听任务挂起。
                     executor.timer(std::time::Duration::from_millis(16)).await;
-                    let _ = cx.update(|window, cx| weak.update(cx, |panel, cx| {
-                        if !panel.suspended && !panel.closing && !panel.restore_busy { panel.tick(window, cx, true); }
-                    }));
-                    if weak.upgrade().is_none() { break; }
+                    let _ = cx.update(|window, cx| {
+                        weak.update(cx, |panel, cx| {
+                            if !panel.suspended && !panel.closing && !panel.restore_busy {
+                                panel.tick(window, cx, true);
+                            }
+                        })
+                    });
+                    if weak.upgrade().is_none() {
+                        break;
+                    }
                 }));
             }
-            if !self.preview && !self.avatar_sources.is_empty()
-                && self.avatars.is_none() && !self.avatar_start_failed {
+            if !self.preview
+                && !self.avatar_sources.is_empty()
+                && self.avatars.is_none()
+                && !self.avatar_start_failed
+            {
                 match AvatarCache::start(self.view.wall_ready.clone()) {
                     Ok(cache) => {
                         self.avatars = Some(cache);
@@ -900,7 +1341,12 @@ impl MedalPanel {
             .view
             .medals
             .iter()
-            .map(|medal| (medal.anchor, AvatarSource::new(medal.anchor, &medal.avatar_url)))
+            .map(|medal| {
+                (
+                    medal.anchor,
+                    AvatarSource::new(medal.anchor, &medal.avatar_url),
+                )
+            })
             .collect();
         if let Some(cache) = &mut self.avatars {
             cache.retain_sources(&self.avatar_sources);
@@ -941,7 +1387,9 @@ impl MedalPanel {
                     .log(format!("勋章头像加载失败，将使用文字头像：{error}")),
             }
         }
-        if changed { cx.notify(); }
+        if changed {
+            cx.notify();
+        }
     }
     fn feedback(&mut self, result: Result<()>, success: &str, cx: &mut Context<Self>) {
         let status = match result {
@@ -954,35 +1402,59 @@ impl MedalPanel {
         };
         let mut state = self.state.lock().unwrap();
         state.status = status.clone();
-        if !state.running { state.batch_timer = Default::default(); }
+        if !state.running {
+            state.batch_timer = Default::default();
+        }
         state.revision += 1;
         self.view.status = status;
         self.view.batch_timer = state.batch_timer;
         cx.notify();
     }
     fn tick_automatic(&mut self, cx: &mut Context<Self>) {
-        if self.preview || self.operations_blocked() { return; }
+        if self.preview || self.operations_blocked() {
+            return;
+        }
         let now = crate::model::now();
         let day = medal::beijing_day(now);
         let Some(api) = self.account.current() else {
-            if !self.last_refresh_attempt.is_some_and(|last| now.checked_sub(last).is_some_and(|age| age < 30)) {
+            if !self
+                .last_refresh_attempt
+                .is_some_and(|last| now.checked_sub(last).is_some_and(|age| age < 30))
+            {
                 self.last_refresh_attempt = Some(now);
                 match self.account.saved_api() {
-                    Ok(Some(api)) if !api.expired() => { self.start(Action::Refresh, None, cx); }
-                    Err(error) => { self.logs.lock().unwrap().log(format!("勋章墙 · 无法加载自动任务账号：{error:#}")); }
+                    Ok(Some(api)) if !api.expired() => {
+                        self.start(Action::Refresh, None, cx);
+                    }
+                    Err(error) => {
+                        self.logs
+                            .lock()
+                            .unwrap()
+                            .log(format!("勋章墙 · 无法加载自动任务账号：{error:#}"));
+                    }
                     _ => {}
                 }
             }
             return;
         };
-        if api.expired() || api.cooldown_seconds() > 0 { return; }
+        if api.expired() || api.cooldown_seconds() > 0 {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
-        let same_account = state.uid != 0 && api.local_medal_uid().is_none_or(|uid| uid == state.uid);
+        let same_account =
+            state.uid != 0 && api.local_medal_uid().is_none_or(|uid| uid == state.uid);
         let todays_wall = state.refreshed_at != 0 && medal::beijing_day(state.refreshed_at) == day;
-        let danmaku_due = state.auto_danmaku_enabled && state.auto_danmaku_checked_day != day;
-        if !same_account || state.refreshed_at == 0 || state.cache_read_failed || (danmaku_due && !todays_wall) {
+        let danmaku_due = state.danmaku_due(day, now);
+        if !same_account
+            || state.refreshed_at == 0
+            || state.cache_read_failed
+            || (danmaku_due && !todays_wall)
+        {
             drop(state);
-            if !self.last_refresh_attempt.is_some_and(|last| now.checked_sub(last).is_some_and(|age| age < 30)) {
+            if !self
+                .last_refresh_attempt
+                .is_some_and(|last| now.checked_sub(last).is_some_and(|age| age < 30))
+            {
                 self.start(Action::Refresh, None, cx);
             }
             return;
@@ -991,12 +1463,11 @@ impl MedalPanel {
             if let Some((message, anchors)) = state.auto_danmaku_plan(day, now) {
                 let targets = TaskTargets::new(&state, day, anchors);
                 drop(state);
-                if self.start(Action::AutoDanmaku(message), Some(targets), cx) {
-                    self.state.lock().unwrap().auto_danmaku_checked_day = day;
+                if !self.start(Action::AutoDanmaku(message), Some(targets), cx) {
+                    self.state.lock().unwrap().auto_danmaku_next = Some(now.saturating_add(30));
                 }
                 return;
             }
-            state.auto_danmaku_checked_day = day;
         }
         let anchors = state.take_auto_likes(day);
         if !anchors.is_empty() {
@@ -1008,12 +1479,22 @@ impl MedalPanel {
         }
     }
 
-    fn start(&mut self, action: Action, targets: Option<TaskTargets>, cx: &mut Context<Self>) -> bool {
+    fn start(
+        &mut self,
+        action: Action,
+        targets: Option<TaskTargets>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         // 包括旧保存成功但未套用时的自动刷新，以及过期控件的迟到点击。
-        if self.restore_busy || self.busy() { return false; }
+        if self.restore_busy || self.busy() {
+            return false;
+        }
         let result = (|| -> Result<()> {
             ensure!(!self.closing, "程序正在退出，不能启动新的勋章任务");
-            ensure!(!self.preview && (targets.is_none() || !self.suspended || action.is_automatic()), "当前页面不能执行勋章任务");
+            ensure!(
+                !self.preview && (targets.is_none() || !self.suspended || action.is_automatic()),
+                "当前页面不能执行勋章任务"
+            );
             let refresh = action.is_refresh();
             if refresh || matches!(action, Action::LikeSaved | Action::Like) {
                 self.last_refresh_attempt = Some(crate::model::now());
@@ -1052,10 +1533,14 @@ impl MedalPanel {
         started
     }
     fn toggle_pause(&mut self, cx: &mut Context<Self>) {
-        if self.closing || self.restore_busy { return; }
+        if self.closing || self.restore_busy {
+            return;
+        }
         if let Some(runner) = &self.runner {
             let mut state = self.state.lock().unwrap();
-            if !runner.can_control(&state) { return; }
+            if !runner.can_control(&state) {
+                return;
+            }
             let paused = !state.paused;
             runner.pause(paused);
             // 只同步暂停标记。后台若还有其他变更，保留版本差异交给 tick 一次性接收。
@@ -1068,7 +1553,9 @@ impl MedalPanel {
             });
             state.revision += 1;
             self.view.paused = paused;
-            if in_sync { self.view.revision = state.revision; }
+            if in_sync {
+                self.view.revision = state.revision;
+            }
             cx.notify();
         }
     }
@@ -1078,7 +1565,9 @@ impl MedalPanel {
             return;
         }
         let mut state = self.state.lock().unwrap();
-        if state.uid != self.view.uid || state.revision != self.view.revision { return; }
+        if state.uid != self.view.uid || state.revision != self.view.revision {
+            return;
+        }
         if selected {
             state.selected.insert(anchor);
         } else {
@@ -1091,8 +1580,17 @@ impl MedalPanel {
     }
     // 返回整面墙中符合条件的下标，顺序与墙一致。列表只绘制其中一部分，批量勾选和跨屏框选则需要完整结果。
     fn visible_indices(&self, cx: &App, day: u64) -> Rc<Vec<usize>> {
-        self.search_cache.borrow_mut().filtered(&self.view, self.filter, day,
-            &self.search.read(cx).value(), self.monitor_filter, &self.monitored)
+        self.search_cache.borrow_mut().filtered_activity(
+            &self.view,
+            self.filter,
+            day,
+            &self.search.read(cx).value(),
+            self.monitor_filter,
+            &self.monitored,
+            self.activity_filter,
+            self.activity_revision,
+            &self.activity,
+        )
     }
     /// “全选当前/取消当前”覆盖全部筛选和搜索结果，包括尚未滚动到的行。先固定结果，避免“已选择”边取消边缩短。
     fn select_visible(&mut self, selected: bool, cx: &mut Context<Self>) {
@@ -1101,7 +1599,9 @@ impl MedalPanel {
         }
         let rows = self.visible_indices(cx, medal::beijing_day(crate::model::now()));
         let mut state = self.state.lock().unwrap();
-        if state.uid != self.view.uid || state.revision != self.view.revision { return; }
+        if state.uid != self.view.uid || state.revision != self.view.revision {
+            return;
+        }
         for &index in rows.iter() {
             let row = &self.view.medals[index];
             if selected {
@@ -1119,26 +1619,54 @@ impl MedalPanel {
         self.save_change(CacheChange::Selection, cx);
     }
     fn set_options(&mut self, auto_like: bool, sync_details: bool, cx: &mut Context<Self>) {
-        if !self.preview { self.save_change(CacheChange::Options { auto_like, sync_details }, cx); }
+        if !self.preview {
+            self.save_change(
+                CacheChange::Options {
+                    auto_like,
+                    sync_details,
+                },
+                cx,
+            );
+        }
     }
     fn save_danmaku_options(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.preview { return; }
-        let Some(offline_seconds) = self.danmaku_offline.read(cx).value().trim().parse::<u64>().ok()
-            .filter(|&minutes| minutes > 0).and_then(|minutes| minutes.checked_mul(60)) else {
+        if self.preview {
+            return;
+        }
+        let Some(offline_seconds) = self
+            .danmaku_offline
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&minutes| minutes > 0)
+            .and_then(|minutes| minutes.checked_mul(60))
+        else {
             return self.feedback(Err(anyhow::anyhow!("离线阈值必须是正整数分钟")), "", cx);
         };
-        self.save_change(CacheChange::Danmaku { enabled, offline_seconds }, cx);
+        self.save_change(
+            CacheChange::Danmaku {
+                enabled,
+                offline_seconds,
+            },
+            cx,
+        );
     }
     /// 清除本地储存值、获得记录和备注，使任务进度待查。此操作不会向服务端提交变更。
     fn clear_observations(&mut self, cx: &mut Context<Self>) {
         self.save_change(CacheChange::ClearObservations, cx);
     }
     fn save_change(&mut self, change: CacheChange, cx: &mut Context<Self>) {
-        if self.operations_blocked() { return; }
+        if self.operations_blocked() {
+            return;
+        }
         // 只提交用户当前看见的在线快照。后台刚更新而界面还没同步时，提示稍后再试。
         let snapshot = {
             let state = self.state.lock().unwrap();
-            (state.refreshed_at > 0 && state.uid == self.view.uid && state.revision == self.view.revision)
+            (state.refreshed_at > 0
+                && state.uid == self.view.uid
+                && state.revision == self.view.revision)
                 .then(|| state.clone())
         };
         let Some(mut snapshot) = snapshot else {
@@ -1150,7 +1678,8 @@ impl MedalPanel {
         }
         self.selection.cancel_drag();
         if self.preview {
-            let result = publish_saved(&self.state, change, change.save(snapshot, |_| Ok(()))).map(|_| ());
+            let result =
+                publish_saved(&self.state, change, change.save(snapshot, |_| Ok(()))).map(|_| ());
             self.feedback(result, change.success(), cx);
             self.view = self.state.lock().unwrap().clone();
             return;
@@ -1158,18 +1687,29 @@ impl MedalPanel {
         self.write_snapshot(change, snapshot, cx);
     }
     // 后台执行序列化和数据库写入，界面在 tick 中非阻塞地接收结果，写盘期间不持有共享状态锁。
-    fn write_snapshot(&mut self, change: CacheChange, snapshot: MedalState, cx: &mut Context<Self>) {
-        if self.restore_busy { return; }
+    fn write_snapshot(
+        &mut self,
+        change: CacheChange,
+        snapshot: MedalState,
+        cx: &mut Context<Self>,
+    ) {
+        if self.restore_busy {
+            return;
+        }
         let (tx, reply) = std::sync::mpsc::channel();
         self.saving = Some(CacheSave { change, reply });
-        cx.background_executor().spawn(async move {
-            let _ = tx.send(change.save(snapshot, medal::save_cache));
-        }).detach();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = tx.send(change.save(snapshot, medal::save_cache));
+            })
+            .detach();
         cx.notify();
     }
     // 即使窗口隐藏也要收取结果，账号切换、任务启动和退出都等到提交结束。
     fn poll_save(&mut self, cx: &mut Context<Self>) {
-        let Some(pending) = &self.saving else { return; };
+        let Some(pending) = &self.saving else {
+            return;
+        };
         let result = match pending.reply.try_recv() {
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
@@ -1194,7 +1734,8 @@ impl MedalPanel {
             Ok(success) => self.feedback(Ok(()), success, cx),
             Err(error) if error.is::<SavedNotApplied>() => {
                 let message = error.to_string();
-                let started = !self.preview && !self.closing && self.start(Action::Refresh, None, cx);
+                let started =
+                    !self.preview && !self.closing && self.start(Action::Refresh, None, cx);
                 let notice = if started {
                     format!("{message}；已开始刷新勋章墙，请稍候核对")
                 } else {
@@ -1210,8 +1751,12 @@ impl MedalPanel {
 
     /// 个人空间与直播间共用「直播间打开方式」；账号切换后忽略旧墙遗留的点击。
     fn open_medal_space(&mut self, anchor: u64, cx: &mut Context<Self>) {
-        if self.preview || self.closing || anchor == 0 { return; }
-        if self.state.lock().unwrap().uid != self.view.uid { return; }
+        if self.preview || self.closing || anchor == 0 {
+            return;
+        }
+        if self.state.lock().unwrap().uid != self.view.uid {
+            return;
+        }
         match self.room_opener.open_space(anchor) {
             Ok(outcome) => self.feedback(Ok(()), &outcome.message(), cx),
             Err(error) => self.feedback(Err(error), "", cx),
@@ -1233,11 +1778,23 @@ impl MedalPanel {
     }
 
     fn open_medal_room(&mut self, uid: u64, anchor: u64, cx: &mut Context<Self>) {
-        if self.preview || self.closing || self.restore_busy || self.suspended || uid == 0 || anchor == 0 { return; }
+        if self.preview
+            || self.closing
+            || self.restore_busy
+            || self.suspended
+            || uid == 0
+            || anchor == 0
+        {
+            return;
+        }
         let room = {
             let state = self.state.lock().unwrap();
-            if state.uid != uid { return; }
-            let Some(row) = state.medals.iter().find(|row| row.anchor == anchor) else { return; };
+            if state.uid != uid {
+                return;
+            }
+            let Some(row) = state.medals.iter().find(|row| row.anchor == anchor) else {
+                return;
+            };
             row.link_room()
         };
         if room > 0 {
@@ -1248,29 +1805,41 @@ impl MedalPanel {
             }
             return;
         }
-        if self.room_lookup.as_ref().is_some_and(|lookup| lookup.anchor == anchor) { return; }
+        if self
+            .room_lookup
+            .as_ref()
+            .is_some_and(|lookup| lookup.anchor == anchor)
+        {
+            return;
+        }
         let api = match self.account.api() {
             Ok(api) => api,
             Err(error) => return self.feedback(Err(error), "", cx),
         };
         let (tx, reply) = std::sync::mpsc::channel();
         self.room_lookup = Some(RoomLookup { uid, anchor, reply });
-        cx.background_executor().spawn(async move {
-            let result = (|| -> Result<u64> {
-                let api = api.for_medals(Default::default())?;
-                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-                let result = runtime.block_on(medal::lookup_link_room(&api, anchor));
-                runtime.shutdown_timeout(Duration::from_secs(1));
-                result
-            })();
-            let _ = tx.send(result);
-        }).detach();
+        cx.background_executor()
+            .spawn(async move {
+                let result = (|| -> Result<u64> {
+                    let api = api.for_medals(Default::default())?;
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    let result = runtime.block_on(medal::lookup_link_room(&api, anchor));
+                    runtime.shutdown_timeout(Duration::from_secs(1));
+                    result
+                })();
+                let _ = tx.send(result);
+            })
+            .detach();
         cx.notify();
     }
 
     fn poll_room_lookup(&mut self, cx: &mut Context<Self>) {
         // 回来时先按账号和主播重新定位；若在线墙已给出更新号码，则优先使用新号码而非迟到的查询结果。
-        let Some(lookup) = &self.room_lookup else { return; };
+        let Some(lookup) = &self.room_lookup else {
+            return;
+        };
         let result = match lookup.reply.try_recv() {
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
@@ -1280,12 +1849,21 @@ impl MedalPanel {
         self.room_lookup = None;
         cx.notify();
         let mut state = self.state.lock().unwrap();
-        if state.uid != uid { return; }
-        let Some(row) = state.medals.iter_mut().find(|row| row.anchor == anchor) else { return; };
-        let room = if row.link_room() > 0 { row.link_room() } else {
+        if state.uid != uid {
+            return;
+        }
+        let Some(row) = state.medals.iter_mut().find(|row| row.anchor == anchor) else {
+            return;
+        };
+        let room = if row.link_room() > 0 {
+            row.link_room()
+        } else {
             let room = match result {
                 Ok(room) => room,
-                Err(error) => { drop(state); return self.feedback(Err(error), "", cx); }
+                Err(error) => {
+                    drop(state);
+                    return self.feedback(Err(error), "", cx);
+                }
             };
             row.cached_room = Some(room);
             state.rows_changed();
@@ -1304,16 +1882,22 @@ impl MedalPanel {
 /// 跨日或时钟回拨后不沿用该间隔。手动按钮直接启动，跳过这里的进页判断。
 fn auto_refresh_due(state: &MedalState, attempted: Option<u64>, now: u64) -> bool {
     let day = medal::beijing_day(now);
-    (state.needs_refresh(now) || state.auto_like_due(day)) && !attempted.is_some_and(|last| {
-        medal::beijing_day(last) == day
-            && now.checked_sub(last).is_some_and(|age| age < 30)
-    })
+    (state.needs_refresh(now) || state.auto_like_due(day))
+        && !attempted.is_some_and(|last| {
+            medal::beijing_day(last) == day && now.checked_sub(last).is_some_and(|age| age < 30)
+        })
 }
 
 // 仅查询和点赞服从手动任务范围；弹幕预览始终基于全部已勾选主播。
-fn task_buttons_disabled(scope: TaskScope, blocked: bool, selected: usize, visible_selected: usize) -> (bool, bool) {
+fn task_buttons_disabled(
+    scope: TaskScope,
+    blocked: bool,
+    selected: usize,
+    visible_selected: usize,
+) -> (bool, bool) {
     let danmaku_disabled = blocked || selected == 0;
-    let scoped_disabled = danmaku_disabled || (scope == TaskScope::Filtered && visible_selected == 0);
+    let scoped_disabled =
+        danmaku_disabled || (scope == TaskScope::Filtered && visible_selected == 0);
     (scoped_disabled, danmaku_disabled)
 }
 
@@ -1321,7 +1905,11 @@ fn empty_message(view: &MedalState) -> &'static str {
     if !view.medals.is_empty() {
         "没有符合筛选条件的主播"
     } else if view.running {
-        if view.paused { "勋章墙加载已暂停" } else { "正在获取勋章墙…" }
+        if view.paused {
+            "勋章墙加载已暂停"
+        } else {
+            "正在获取勋章墙…"
+        }
     } else if view.refreshed_at > 0 {
         "当前账号暂无勋章"
     } else if view.cached_at.is_some() {
@@ -1355,7 +1943,10 @@ fn label(value: impl Into<SharedString>) -> Stateful<Div> {
     // 元素身份由调用文件、行号和文本共同构成；移动调用点或插入注释会改变行号，需保留这一既定身份规则。
     let value = value.into();
     let caller = std::panic::Location::caller();
-    label_with_id(format!("medal-label:{}:{}:{}", caller.file(), caller.line(), value), value)
+    label_with_id(
+        format!("medal-label:{}:{}:{}", caller.file(), caller.line(), value),
+        value,
+    )
 }
 fn label_with_id(id: impl Into<ElementId>, value: impl Into<SharedString>) -> Stateful<Div> {
     let value = value.into();
@@ -1381,7 +1972,9 @@ fn chip(value: impl Into<SharedString>, color: Hsla, c: Colors) -> Div {
 fn measured_group(_key: &'static str, group: Div) -> Div {
     #[cfg(test)]
     let group = group.on_children_prepainted(move |items, _, _| {
-        DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| { bounds.insert(_key, items); });
+        DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| {
+            bounds.insert(_key, items);
+        });
     });
     group
 }
@@ -1407,7 +2000,12 @@ fn progress_ratio(current: u64, target: u64) -> f32 {
 
 /// 低于等于100时默认用便于理解的100刻度；超过100或指针悬停时才显示接口上限。
 /// 接口上限为0表示未知，文本忠实显示0且进度比例保持有限值。
-fn feed_display(feed: u64, api_limit: u64, current_day: bool, show_api_limit: bool) -> (String, f32) {
+fn feed_display(
+    feed: u64,
+    api_limit: u64,
+    current_day: bool,
+    show_api_limit: bool,
+) -> (String, f32) {
     let limit = if show_api_limit || feed > FEED_DEFAULT_LIMIT {
         api_limit
     } else {
@@ -1441,8 +2039,12 @@ fn meter(name: &'static str, value: String, ratio: f32, color: Hsla, c: Colors) 
                 .justify_between()
                 .text_xs()
                 // 同一卡片可能同时显示多条数值和名称都相近的任务进度；标签身份必须包含指标名。
-                .child(div().flex_shrink_0().text_color(c.muted).child(
-                    label_with_id(format!("medal-meter-name:{name}"), name)))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(c.muted)
+                        .child(label_with_id(format!("medal-meter-name:{name}"), name)),
+                )
                 .child(
                     div()
                         .min_w_0()
@@ -1489,7 +2091,10 @@ impl MedalPanel {
             .cloned()
             .map(ImageSource::from)
             .or_else(|| {
-                self.avatar_sources.get(&anchor).and_then(|key| self.avatar_paths.get(key)).cloned()
+                self.avatar_sources
+                    .get(&anchor)
+                    .and_then(|key| self.avatar_paths.get(key))
+                    .cloned()
                     .map(ImageSource::from)
             });
         let avatar = if let Some(source) = source {
@@ -1525,7 +2130,9 @@ impl MedalPanel {
                 Self::medal_link(
                     target,
                     // 个人空间与直播间共用同一打开方式和失败回退，不在链接处硬编码浏览器。
-                    move |cx| { let _ = owner.update(cx, |panel, cx| panel.open_medal_space(anchor, cx)); },
+                    move |cx| {
+                        let _ = owner.update(cx, |panel, cx| panel.open_medal_space(anchor, cx));
+                    },
                     format!("打开 {name} 的个人空间"),
                     c,
                 )
@@ -1599,41 +2206,52 @@ impl MedalPanel {
                     // 复选框点击只更改勾选状态，不能冒泡成整张卡片的详情点击。
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(Checkbox::new(("medal-select", anchor))
-                    .large()
-                    .checked(selected)
-                    .flex_shrink_0()
-                    .p_1p5()
-                    .rounded_md()
-                    .accessibility_label(format!("选择主播 · {}", crate::model::host_name(&medal.name)))
-                    .tooltip(if selected {
-                        "取消选择，后续批量任务将跳过这位主播。"
-                    } else {
-                        "将这位主播加入任务范围。勾选后不会立即执行任务。"
-                    })
-                    .disabled(locked)
-                    .when(!locked, |item| {
-                        item.cursor_pointer().hover(|style| style.bg(c.tint))
-                    })
-                    .on_change(cx.listener(move |panel, checked: &bool, _, cx| {
-                        panel.set_selected(anchor, *checked, cx)
-                    }))),
+                    .child(
+                        Checkbox::new(("medal-select", anchor))
+                            .large()
+                            .checked(selected)
+                            .flex_shrink_0()
+                            .p_1p5()
+                            .rounded_md()
+                            .accessibility_label(format!(
+                                "选择主播 · {}",
+                                crate::model::host_name(&medal.name)
+                            ))
+                            .tooltip(if selected {
+                                "取消选择，后续批量任务将跳过这位主播。"
+                            } else {
+                                "将这位主播加入任务范围。勾选后不会立即执行任务。"
+                            })
+                            .disabled(locked)
+                            .when(!locked, |item| {
+                                item.cursor_pointer().hover(|style| style.bg(c.tint))
+                            })
+                            .on_change(cx.listener(move |panel, checked: &bool, _, cx| {
+                                panel.set_selected(anchor, *checked, cx)
+                            })),
+                    ),
             )
-            .when(!self.preview && !self.closing && uid > 0 && anchor > 0, |identity| {
-                identity.child(
-                    div().flex_shrink_0()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(Button::new(("medal-detail", anchor))
-                            .small()
-                            .ghost()
-                            .label("详情")
-                            .accessibility_label(detail_label)
-                            .on_click(cx.listener(move |panel, _, _, cx| {
-                                cx.stop_propagation();
-                                panel.emit_medal_detail(uid, anchor, room, cx);
-                            }))),
-                )
-            })
+            .when(
+                !self.preview && !self.closing && uid > 0 && anchor > 0,
+                |identity| {
+                    identity.child(
+                        div()
+                            .flex_shrink_0()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                Button::new(("medal-detail", anchor))
+                                    .small()
+                                    .ghost()
+                                    .label("详情")
+                                    .accessibility_label(detail_label)
+                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                                        cx.stop_propagation();
+                                        panel.emit_medal_detail(uid, anchor, room, cx);
+                                    })),
+                            ),
+                    )
+                },
+            )
     }
 
     fn medal_progress(&self, medal: &Medal, day: u64, c: Colors, cx: &mut Context<Self>) -> Div {
@@ -1646,11 +2264,18 @@ impl MedalPanel {
         };
         let anchor = medal.anchor;
         let show_api_limit = self.feed_hovered.get() == Some(anchor);
-        let (feed_value, feed_ratio) = feed_display(feed, medal.day_limit, medal.wall_day == day, show_api_limit);
+        let (feed_value, feed_ratio) =
+            feed_display(feed, medal.day_limit, medal.wall_day == day, show_api_limit);
         #[cfg(test)]
-        FEED_TEST_VALUES.with_borrow_mut(|values| { values.insert(anchor, (feed_value.clone(), feed_ratio)); });
+        FEED_TEST_VALUES.with_borrow_mut(|values| {
+            values.insert(anchor, (feed_value.clone(), feed_ratio));
+        });
         let feed_meter = meter(
-            if medal.got_feed_today(day) { "今日已获取" } else { "今日获取" },
+            if medal.got_feed_today(day) {
+                "今日已获取"
+            } else {
+                "今日获取"
+            },
             feed_value,
             feed_ratio,
             c.green,
@@ -1659,23 +2284,26 @@ impl MedalPanel {
         #[cfg(test)]
         let feed_meter = feed_meter.on_children_prepainted(move |items, _, _| {
             if let Some(bounds) = items.first() {
-                FEED_TEST_BOUNDS.with_borrow_mut(|bounds_by_anchor| { bounds_by_anchor.insert(anchor, *bounds); });
+                FEED_TEST_BOUNDS.with_borrow_mut(|bounds_by_anchor| {
+                    bounds_by_anchor.insert(anchor, *bounds);
+                });
             }
         });
-        let feed_meter = feed_meter.id(("medal-feed-meter", anchor))
-        .on_hover(cx.listener(move |panel, hovered: &bool, _, cx| {
-            let next = if *hovered {
-                Some(anchor)
-            } else if panel.feed_hovered.get() == Some(anchor) {
-                None
-            } else {
-                panel.feed_hovered.get()
-            };
-            if next != panel.feed_hovered.get() {
-                panel.feed_hovered.set(next);
-                cx.notify();
-            }
-        }));
+        let feed_meter = feed_meter
+            .id(("medal-feed-meter", anchor))
+            .on_hover(cx.listener(move |panel, hovered: &bool, _, cx| {
+                let next = if *hovered {
+                    Some(anchor)
+                } else if panel.feed_hovered.get() == Some(anchor) {
+                    None
+                } else {
+                    panel.feed_hovered.get()
+                };
+                if next != panel.feed_hovered.get() {
+                    panel.feed_hovered.set(next);
+                    cx.notify();
+                }
+            }));
         col()
             .gap_1()
             .min_w_0()
@@ -1697,7 +2325,12 @@ impl MedalPanel {
             })
     }
 
-    fn medal_link(target: Stateful<Div>, open: impl Fn(&mut App) + Clone + 'static, action: String, c: Colors) -> Stateful<Div> {
+    fn medal_link(
+        target: Stateful<Div>,
+        open: impl Fn(&mut App) + Clone + 'static,
+        action: String,
+        c: Colors,
+    ) -> Stateful<Div> {
         let keyboard_open = open.clone();
         target
             .role(Role::Link)
@@ -1708,14 +2341,20 @@ impl MedalPanel {
             .hover(|style| style.text_color(c.accent).underline())
             .focus_visible(|style| style.text_color(c.accent).underline())
             .on_mouse_down(MouseButton::Left, |event, window, cx| {
-                if !gpui_kit::base::TextSelection::is_selectable_at(event.position, window, cx) { cx.stop_propagation(); }
+                if !gpui_kit::base::TextSelection::is_selectable_at(event.position, window, cx) {
+                    cx.stop_propagation();
+                }
             })
             .on_key_down(move |event, window, cx| {
-                if crate::ui::detail_key(event, window, cx) { keyboard_open(cx); }
+                if crate::ui::detail_key(event, window, cx) {
+                    keyboard_open(cx);
+                }
             })
             .on_click(move |event, window, cx| {
                 cx.stop_propagation();
-                if crate::ui::detail_click(event, window, cx) { open(cx); }
+                if crate::ui::detail_click(event, window, cx) {
+                    open(cx);
+                }
             })
     }
 
@@ -1735,7 +2374,10 @@ impl MedalPanel {
         if !title.is_empty() {
             format!("{title}\n{action}")
         } else if medal.live == Some(1) && room > 0 && !preview {
-            let title = logs.try_lock().ok().and_then(|view| monitored_title(&view, room, medal.anchor));
+            let title = logs
+                .try_lock()
+                .ok()
+                .and_then(|view| monitored_title(&view, room, medal.anchor));
             format!("{}\n{action}", title.as_deref().unwrap_or("暂无标题"))
         } else {
             action
@@ -1753,19 +2395,32 @@ impl MedalPanel {
             Some(0) => "未开播",
             _ => "状态待确认",
         };
-        let live_color = if medal.live == Some(1) { c.green } else { c.muted };
+        let live_color = if medal.live == Some(1) {
+            c.green
+        } else {
+            c.muted
+        };
+        let activity = self.monitored.activity_room(medal).and_then(|room| self.activity.get(room));
+        let now = crate::model::now();
         let status = chip(live, live_color, c)
             .id(("medal-room", anchor))
             .when(anchor > 0 && !self.preview && !self.closing, |target| {
                 let owner = panel.clone();
                 Self::medal_link(
                     target,
-                    move |cx| { let _ = owner.update(cx, |p, cx| p.open_medal_room(uid, anchor, cx)); },
-                    format!("{live}，打开 {} 的直播间", crate::model::host_name(&medal.name)),
+                    move |cx| {
+                        let _ = owner.update(cx, |p, cx| p.open_medal_room(uid, anchor, cx));
+                    },
+                    format!(
+                        "{live}，打开 {} 的直播间",
+                        crate::model::host_name(&medal.name)
+                    ),
                     c,
                 )
             })
-            .when(medal.live == Some(1), |target| target.tooltip_show_delay(ROOM_HOVER_DELAY))
+            .when(medal.live == Some(1), |target| {
+                target.tooltip_show_delay(ROOM_HOVER_DELAY)
+            })
             .tooltip(move |window, cx| {
                 // 悬停期间墙可能刚刷新。绘制提示时按主播和房间重新取值，避免继续显示旧房间的标题。
                 let panel = panel.clone();
@@ -1780,7 +2435,9 @@ impl MedalPanel {
                             .map(|item| Self::medal_room_hint(item, panel.preview, &panel.logs))
                     });
                     div()
-                        .max_w((cx.theme().font_size * 26.).min(window.viewport_size().width * 0.85))
+                        .max_w(
+                            (cx.theme().font_size * 26.).min(window.viewport_size().width * 0.85),
+                        )
                         .child(label(hint.unwrap_or_default()))
                 })
                 .build(window, cx)
@@ -1789,7 +2446,17 @@ impl MedalPanel {
             .flex_wrap()
             .gap_1()
             .child(status)
-            .when(self.monitored.contains(medal), |row| row.child(chip("已监控", c.blue, c)))
+            .when(self.monitored.contains(medal), |row| {
+                row.child(chip("已监控", c.blue, c))
+            })
+            .when_some(activity.filter(|a| a.red > 0 || a.anchor > 0), |row, activity| {
+                let summary = activity.summary(now);
+                row.child(chip(activity.label(now), c.danger, c).id(("wall-activity", anchor))
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(summary.clone()).build(window, cx)))
+            })
+            .when_some(activity.filter(|a| a.joined_today > 0), |row, a| {
+                row.child(chip(format!("今日参与 {} · 中奖 {}", a.joined_today, a.wins_today), c.blue, c))
+            })
             .child(chip(
                 medal.light_label(),
                 if medal.lit == Some(true) {
@@ -1799,16 +2466,40 @@ impl MedalPanel {
                 },
                 c,
             ))
-            .when(room == 0 && self.room_lookup.as_ref().is_some_and(|lookup| lookup.anchor == anchor), |row| row.child(
-                div().ml_auto().whitespace_nowrap().text_xs().text_color(c.amber)
-                    .child(label("正在查询房间号…")),
-            ));
+            .when(
+                room == 0
+                    && self
+                        .room_lookup
+                        .as_ref()
+                        .is_some_and(|lookup| lookup.anchor == anchor),
+                |row| {
+                    row.child(
+                        div()
+                            .ml_auto()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .text_color(c.amber)
+                            .child(label("正在查询房间号…")),
+                    )
+                },
+            );
         let last_live = medal.stream_times.last_live;
         col().gap_1().child(status_row).child(
-            div().id(("medal-stream-times", anchor)).min_w_0().text_xs().text_color(c.muted)
-                .child(label(stream_time_label("最后下播", medal.stream_times.last_offline)))
+            div()
+                .id(("medal-stream-times", anchor))
+                .min_w_0()
+                .text_xs()
+                .text_color(c.muted)
+                .child(label(stream_time_label(
+                    "最后下播",
+                    medal.stream_times.last_offline,
+                )))
                 .tooltip(move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(stream_time_label("最近开播", last_live)).build(window, cx)
+                    gpui_kit::component::tooltip::Tooltip::new(stream_time_label(
+                        "最近开播",
+                        last_live,
+                    ))
+                    .build(window, cx)
                 }),
         )
     }
@@ -1827,7 +2518,12 @@ impl MedalPanel {
         let rows: Vec<_> = [
             ("点赞进度", &tasks.like, c.amber, TaskProgressKind::Like),
             ("观看进度", &tasks.watch, c.blue, TaskProgressKind::Watch),
-            ("弹幕进度", &tasks.danmaku, c.purple, TaskProgressKind::Danmaku),
+            (
+                "弹幕进度",
+                &tasks.danmaku,
+                c.purple,
+                TaskProgressKind::Danmaku,
+            ),
         ]
         .into_iter()
         .filter_map(|(name, task, color, kind)| {
@@ -1842,9 +2538,17 @@ impl MedalPanel {
         // 同日确有任务对象，但所有已完成的点赞/弹幕行都被筛掉时，不创建空任务容器。
         // 跨日占位及原本全空任务的提示已在上方提前返回，仍保持其既有语义。
         let has_hidden_progress = tasks.like.as_ref().is_some_and(|task| {
-            hide_completed_task_progress(TaskProgressKind::Like, Some(task), self.hide_completed_task_progress)
+            hide_completed_task_progress(
+                TaskProgressKind::Like,
+                Some(task),
+                self.hide_completed_task_progress,
+            )
         }) || tasks.danmaku.as_ref().is_some_and(|task| {
-            hide_completed_task_progress(TaskProgressKind::Danmaku, Some(task), self.hide_completed_task_progress)
+            hide_completed_task_progress(
+                TaskProgressKind::Danmaku,
+                Some(task),
+                self.hide_completed_task_progress,
+            )
         });
         if rows.is_empty() && has_hidden_progress {
             None
@@ -1853,15 +2557,29 @@ impl MedalPanel {
         }
     }
 
-    fn medal_detail_surface(&self, item: Stateful<Div>, medal: &Medal, c: Colors, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn medal_detail_surface(
+        &self,
+        item: Stateful<Div>,
+        medal: &Medal,
+        c: Colors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let uid = self.view.uid;
         let anchor = medal.anchor;
         let room = medal.link_room();
-        if self.preview || self.closing || uid == 0 || anchor == 0 { return item; }
+        if self.preview || self.closing || uid == 0 || anchor == 0 {
+            return item;
+        }
         // GPUI 只在行本身聚焦时把 Enter/Space 转为点击；不能截获复选框和外链的按键。
-        item.role(Role::Button).focusable().tab_stop(true).cursor_pointer()
-            .aria_label(format!("查看 {} 的主播详情", crate::model::host_name(&medal.name)))
-            .focus_visible(move |style| style.border_color(c.accent).bg(c.tint))
+        self.detail_focus.row(item, window, cx)
+            .role(Role::Button)
+            .cursor_pointer()
+            .aria_label(format!(
+                "查看 {} 的主播详情",
+                crate::model::host_name(&medal.name)
+            ))
+            .focus_visible(move |style| style.border_color(c.muted))
             .on_click(cx.listener(move |panel, event, window, cx| {
                 if crate::ui::detail_click(event, window, cx) {
                     panel.emit_medal_detail(uid, anchor, room, cx);
@@ -1879,12 +2597,22 @@ impl MedalPanel {
         let selected = self.view.selected.contains(&medal.anchor);
         let card = col();
         #[cfg(test)]
-        let card = if medal.anchor == 1 { card.on_children_prepainted(|items, _, _| {
-            DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| { bounds.insert("card", items); });
-        }) } else if medal.anchor == 3 { card.on_children_prepainted(|items, _, _| {
-            DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| { bounds.insert("card-all-hidden", items); });
-        }) } else { card };
-        self.medal_detail_surface(card.id(("medal", medal.anchor)), medal, c, cx)
+        let card = if medal.anchor == 1 {
+            card.on_children_prepainted(|items, _, _| {
+                DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| {
+                    bounds.insert("card", items);
+                });
+            })
+        } else if medal.anchor == 3 {
+            card.on_children_prepainted(|items, _, _| {
+                DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| {
+                    bounds.insert("card-all-hidden", items);
+                });
+            })
+        } else {
+            card
+        };
+        card.id(("medal", medal.anchor))
             .w_full()
             .min_w_0()
             .flex_shrink_0()
@@ -1894,17 +2622,27 @@ impl MedalPanel {
             .rounded_xl()
             .border_1()
             .border_color(if selected { c.accent } else { c.line })
-            .when(!selected && self.selection.highlights.is_empty(), |d| d.hover(move |s| s.bg(c.soft)))
+            .when(!selected && self.selection.highlights.is_empty(), |d| {
+                d.hover(move |s| s.bg(c.soft))
+            })
             .child(self.medal_identity(medal, c, cx))
             .child(self.medal_status(medal, c, cx))
             .child(self.medal_progress(medal, day, c, cx))
-            .when_some(self.show_task_details.then(|| self.medal_tasks(medal, day, c)).flatten(), |card, tasks| {
-                card.child(tasks.id(("medal-tasks", medal.anchor))
-                    .mt_auto()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(c.line))
-            })
+            .when_some(
+                self.show_task_details
+                    .then(|| self.medal_tasks(medal, day, c))
+                    .flatten(),
+                |card, tasks| {
+                    card.child(
+                        tasks
+                            .id(("medal-tasks", medal.anchor))
+                            .mt_auto()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(c.line),
+                    )
+                },
+            )
             .when(self.show_task_details && !medal.note.is_empty(), |card| {
                 card.child(
                     div()
@@ -1936,45 +2674,86 @@ impl MedalPanel {
             .child(self.medal_status(medal, c, cx));
         let progress = self.medal_progress(medal, day, c, cx);
         // 宽度已按字号缩放还原为布局单位，窄窗改为纵向结构，沿用卡片的同一套状态和任务展示。
-        let tasks = self.show_task_details.then(|| self.medal_tasks(medal, day, c)).flatten();
+        let tasks = self
+            .show_task_details
+            .then(|| self.medal_tasks(medal, day, c))
+            .flatten();
         let has_task_column = self.show_task_details && tasks.is_some();
         let content = if width >= 840. {
-            let content = row()
-                .items_start()
-                .gap_5()
-                .child(summary.flex_1())
-                .child(progress.w(relative(if has_task_column { 0.31 } else { 0.5 })).flex_shrink_0());
-            content.when_some(tasks, |row, tasks| row.child(
-                tasks.id(("medal-tasks", medal.anchor)).w(relative(0.29)).flex_shrink_0(),
-            ))
+            let content = row().items_start().gap_5().child(summary.flex_1()).child(
+                progress
+                    .w(relative(if has_task_column { 0.31 } else { 0.5 }))
+                    .flex_shrink_0(),
+            );
+            content.when_some(tasks, |row, tasks| {
+                row.child(
+                    tasks
+                        .id(("medal-tasks", medal.anchor))
+                        .w(relative(0.29))
+                        .flex_shrink_0(),
+                )
+            })
         } else {
             let grid = div()
                 .grid()
-                .grid_cols(if has_task_column && width >= 490. { 2 } else { 1 })
+                .grid_cols(if has_task_column && width >= 490. {
+                    2
+                } else {
+                    1
+                })
                 .gap_3()
                 .child(progress);
             #[cfg(test)]
-            let grid = if medal.anchor == 3 { grid.on_children_prepainted(|items, _, _| {
-                DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| { bounds.insert("list-grid-all-hidden", items); });
-            }) } else { grid };
-            col().gap_3().child(summary).child(grid.when_some(tasks, |grid, tasks| {
-                grid.child(tasks.id(("medal-tasks", medal.anchor)))
-            }))
+            let grid = if medal.anchor == 3 {
+                grid.on_children_prepainted(|items, _, _| {
+                    DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| {
+                        bounds.insert("list-grid-all-hidden", items);
+                    });
+                })
+            } else {
+                grid
+            };
+            col()
+                .gap_3()
+                .child(summary)
+                .child(grid.when_some(tasks, |grid, tasks| {
+                    grid.child(tasks.id(("medal-tasks", medal.anchor)))
+                }))
         };
         #[cfg(test)]
-        let content = if medal.anchor == 1 { content.on_children_prepainted(|items, _, _| {
-            DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| { bounds.insert("list-content", items); });
-        }) } else if medal.anchor == 3 { content.on_children_prepainted(|items, _, _| {
-            DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| { bounds.insert("list-content-all-hidden", items); });
-        }) } else { content };
+        let content = if medal.anchor == 1 {
+            content.on_children_prepainted(|items, _, _| {
+                DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| {
+                    bounds.insert("list-content", items);
+                });
+            })
+        } else if medal.anchor == 3 {
+            content.on_children_prepainted(|items, _, _| {
+                DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| {
+                    bounds.insert("list-content-all-hidden", items);
+                });
+            })
+        } else {
+            content
+        };
         let row = col();
         #[cfg(test)]
-        let row = if medal.anchor == 1 { row.on_children_prepainted(|items, _, _| {
-            DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| { bounds.insert("list", items); });
-        }) } else if medal.anchor == 3 { row.on_children_prepainted(|items, _, _| {
-            DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| { bounds.insert("list-row-all-hidden", items); });
-        }) } else { row };
-        self.medal_detail_surface(row.id(("medal", medal.anchor)), medal, c, cx)
+        let row = if medal.anchor == 1 {
+            row.on_children_prepainted(|items, _, _| {
+                DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| {
+                    bounds.insert("list", items);
+                });
+            })
+        } else if medal.anchor == 3 {
+            row.on_children_prepainted(|items, _, _| {
+                DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| {
+                    bounds.insert("list-row-all-hidden", items);
+                });
+            })
+        } else {
+            row
+        };
+        row.id(("medal", medal.anchor))
             .w_full()
             .min_w_0()
             .flex_shrink_0()
@@ -1984,7 +2763,9 @@ impl MedalPanel {
             .rounded_xl()
             .border_1()
             .border_color(if selected { c.accent } else { c.line })
-            .when(!selected && self.selection.highlights.is_empty(), |d| d.hover(move |s| s.bg(c.soft)))
+            .when(!selected && self.selection.highlights.is_empty(), |d| {
+                d.hover(move |s| s.bg(c.soft))
+            })
             .child(content)
             .when(self.show_task_details && !medal.note.is_empty(), |row| {
                 let color = if medal.note.contains("失败") {
@@ -1992,7 +2773,12 @@ impl MedalPanel {
                 } else {
                     c.muted
                 };
-                row.child(div().text_xs().text_color(color).child(label(medal.note.clone())))
+                row.child(
+                    div()
+                        .text_xs()
+                        .text_color(color)
+                        .child(label(medal.note.clone())),
+                )
             })
     }
 
@@ -2013,7 +2799,9 @@ impl MedalPanel {
 
     fn publish_filters(&self, cx: &mut Context<Self>) {
         // 将显示偏好交给父窗口保存；它们不属于账号勋章缓存，也不会提交当前勾选或改写正在运行的名单。
-        if self.restore_busy { return; }
+        if self.restore_busy {
+            return;
+        }
         cx.emit(MedalFilters {
             filter: self.filter,
             task_scope: self.task_scope,
@@ -2050,15 +2838,25 @@ impl MedalPanel {
             self.publish_filters(cx);
         }
     }
-    fn wall_summary(&self, selected: usize, saved: usize, live: usize, no_feed: usize, c: Colors) -> Div {
+    fn wall_summary(
+        &self,
+        selected: usize,
+        saved: usize,
+        live: usize,
+        no_feed: usize,
+        c: Colors,
+    ) -> Div {
         let mut bar = row().flex_wrap().gap_2().items_center();
-        bar = bar.child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).child(label(
-            if self.view.account.is_empty() {
-                "当前账号勋章墙".into()
-            } else {
-                self.view.account.clone()
-            },
-        )));
+        bar = bar.child(
+            div()
+                .min_w_0()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(label(if self.view.account.is_empty() {
+                    "当前账号勋章墙".into()
+                } else {
+                    self.view.account.clone()
+                })),
+        );
         bar = bar.child(chip(format!("勋章 {}", self.view.medals.len()), c.muted, c));
         bar = bar.child(chip(format!("已选 {selected}"), c.accent, c));
         bar = bar.child(chip(format!("已保存 {saved}"), c.muted, c));
@@ -2067,14 +2865,23 @@ impl MedalPanel {
         measured_group("header-summary", bar)
     }
 
-    fn wall_actions(&self, disabled: bool, tasks_disabled: bool, c: Colors, cx: &mut Context<Self>) -> Div {
+    fn wall_actions(
+        &self,
+        disabled: bool,
+        tasks_disabled: bool,
+        c: Colors,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut bar = row().flex_wrap().items_center().gap_2();
         bar = bar.child(label("常用操作").text_xs().text_color(c.muted));
         let refresh = Button::new("medal-refresh")
             .small()
-            .icon(IconName::RefreshCw).label("刷新")
+            .icon(IconName::RefreshCw)
+            .label("刷新")
             .accessibility_label("刷新勋章墙")
-            .tooltip("更新勋章和直播状态，保留仍在墙上的主播勾选。\n要看每日进度，请点「查询任务」。")
+            .tooltip(
+                "更新勋章和直播状态，保留仍在墙上的主播勾选。\n要看每日进度，请点「查询任务」。",
+            )
             .disabled(disabled)
             .on_click(cx.listener(|panel, _, _, cx| {
                 panel.start(Action::Refresh, None, cx);
@@ -2086,9 +2893,7 @@ impl MedalPanel {
             .label("查询任务")
             .tooltip("读取任务范围内已选主播的点赞、观看和弹幕进度。\n只查询，不会点赞或发弹幕。")
             .disabled(tasks_disabled)
-            .on_click(cx.listener(|panel, _, _, cx| {
-                panel.start_selected(Action::Progress, cx)
-            }));
+            .on_click(cx.listener(|panel, _, _, cx| panel.start_selected(Action::Progress, cx)));
         bar = bar.child(progress);
         let like = Button::new("medal-like")
             .small()
@@ -2096,27 +2901,24 @@ impl MedalPanel {
             .label("点赞所选直播")
             .tooltip("仅为任务范围内已勾选且正在直播的主播点赞，跳过已完成的任务。")
             .disabled(tasks_disabled)
-            .on_click(cx.listener(|panel, _, _, cx| {
-                panel.start_selected(Action::Like, cx)
-            }));
+            .on_click(cx.listener(|panel, _, _, cx| panel.start_selected(Action::Like, cx)));
         bar = bar.child(like);
-        if !self.closing && !self.restore_busy
-            && self.runner.as_ref().is_some_and(|runner| runner.can_control(&self.state.lock().unwrap())) {
+        if !self.closing
+            && !self.restore_busy
+            && self
+                .runner
+                .as_ref()
+                .is_some_and(|runner| runner.can_control(&self.state.lock().unwrap()))
+        {
             let pause = Button::new("medal-pause")
                 .small()
-                .label(if self.view.paused {
-                    "继续"
-                } else {
-                    "暂停"
-                })
+                .label(if self.view.paused { "继续" } else { "暂停" })
                 .tooltip(if self.view.paused {
                     "接着执行本批任务，继续上次剩余的等待时间。"
                 } else {
                     "暂停本批勋章任务并保留进度。抽奖监控继续运行。"
                 })
-                .on_click(cx.listener(|panel, _, _, cx| {
-                    panel.toggle_pause(cx)
-                }));
+                .on_click(cx.listener(|panel, _, _, cx| panel.toggle_pause(cx)));
             let stop = Button::new("medal-stop")
                 .small()
                 .label("停止")
@@ -2127,15 +2929,28 @@ impl MedalPanel {
         measured_group("header-actions", bar)
     }
 
-    fn wall_task_row(&self, visible_selected: usize, hidden_selected: usize, disabled: bool, danmaku_disabled: bool, c: Colors, cx: &mut Context<Self>) -> Div {
+    fn wall_task_row(
+        &self,
+        visible_selected: usize,
+        hidden_selected: usize,
+        disabled: bool,
+        danmaku_disabled: bool,
+        c: Colors,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut bar = row().flex_wrap().items_center().gap_2();
         let scope = self.scope_controls(visible_selected, hidden_selected, c, cx);
         bar = bar.child(measured_group("header-scope", scope));
         let mut danmaku = row().flex_1().min_w(px(360.)).flex_wrap().gap_2();
         danmaku = danmaku.child(label("任务弹幕").text_xs().text_color(c.muted));
-        danmaku = danmaku.child(div().flex_1().min_w(px(180.)).child(
-            Input::new(&self.message).small().aria_label("任务弹幕内容").disabled(disabled),
-        ));
+        danmaku = danmaku.child(
+            div().flex_1().min_w(px(180.)).child(
+                Input::new(&self.message)
+                    .small()
+                    .aria_label("任务弹幕内容")
+                    .disabled(disabled),
+            ),
+        );
         let send = Button::new("medal-send")
             .small()
             .icon(IconName::Send)
@@ -2151,8 +2966,14 @@ impl MedalPanel {
     }
 
     fn wall_auto(&self, locked: bool, saved: usize, c: Colors, cx: &mut Context<Self>) -> Div {
-        let mut bar = row().flex_wrap().gap_2().items_center().text_sm()
-            .border_t_1().border_color(c.line).pt_1();
+        let mut bar = row()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .text_sm()
+            .border_t_1()
+            .border_color(c.line)
+            .pt_1();
         bar = bar.child(label("自动任务").text_xs().text_color(c.muted));
         let auto_like = Checkbox::new("medal-auto-like")
             .small()
@@ -2168,21 +2989,34 @@ impl MedalPanel {
             .checked(self.view.sync_details)
             .tooltip("刷新时查询全部已勾选且上次储存亲密度大于 0 的主播，不受手动任务范围限制。")
             .disabled(locked || self.preview)
-            .on_change(cx.listener(|panel, value: &bool, _, cx| panel.set_options(panel.view.auto_like, *value, cx)));
+            .on_change(cx.listener(|panel, value: &bool, _, cx| {
+                panel.set_options(panel.view.auto_like, *value, cx)
+            }));
         bar = bar.child(sync);
         let danmaku = Checkbox::new("medal-auto-danmaku")
             .small()
             .label("自动弹幕")
             .checked(self.view.auto_danmaku_enabled)
-            .tooltip("开启即保存上方弹幕和时长。下次启动及北京时间跨天时检查已保存名单，按任务缺口自动发送，无需逐次确认。关闭不保存草稿。")
+            .tooltip("开启即保存弹幕和时长。下次启动、北京时间跨天或观测到新下播后，离线满指定时长再核对任务并自动发送，无需逐次确认。关闭不保存草稿。")
             .disabled(locked || self.preview || (saved == 0 && !self.view.auto_danmaku_enabled))
             .on_change(cx.listener(|panel, value: &bool, _, cx| {
                 if *value { panel.save_danmaku_options(true, cx); }
                 else { panel.save_change(CacheChange::DisableDanmaku, cx); }
             }));
-        let settings = row().items_center().flex_wrap().gap_1().child(danmaku).child(label("离线满"))
-            .child(div().w(px(68.)).child(Input::new(&self.danmaku_offline).small()
-                .aria_label("自动弹幕离线时长（分钟）").disabled(locked || self.preview)))
+        let settings = row()
+            .items_center()
+            .flex_wrap()
+            .gap_1()
+            .child(danmaku)
+            .child(label("离线满"))
+            .child(
+                div().w(px(68.)).child(
+                    Input::new(&self.danmaku_offline)
+                        .small()
+                        .aria_label("自动弹幕离线时长（分钟）")
+                        .disabled(locked || self.preview),
+                ),
+            )
             .child(label("分钟"));
         let save = Button::new("medal-save-danmaku")
             .small()
@@ -2201,11 +3035,19 @@ impl MedalPanel {
         if stats.write_kind.is_empty() {
             return None;
         }
-        let unit = if stats.write_kind == "弹幕" { "条" } else { "次" };
+        let unit = if stats.write_kind == "弹幕" {
+            "条"
+        } else {
+            "次"
+        };
         let unknown = stats.sent.saturating_sub(stats.accepted + stats.rejected);
         let mut bar = row().flex_wrap().gap_2().items_center();
         bar = bar.child(label("本轮执行").text_xs().text_color(c.muted));
-        bar = bar.child(chip(format!("{}尝试 {}{unit}", stats.write_kind, stats.sent), c.blue, c));
+        bar = bar.child(chip(
+            format!("{}尝试 {}{unit}", stats.write_kind, stats.sent),
+            c.blue,
+            c,
+        ));
         if stats.accepted > 0 {
             bar = bar.child(chip(format!("接受 {}{unit}", stats.accepted), c.green, c));
         }
@@ -2216,16 +3058,32 @@ impl MedalPanel {
             bar = bar.child(chip(format!("结果未知 {unknown}{unit}"), c.amber, c));
         }
         if stats.confirmed > 0 {
-            bar = bar.child(chip(format!("提交后确认完成 {} 位", stats.confirmed), c.accent, c));
+            bar = bar.child(chip(
+                format!("提交后确认完成 {} 位", stats.confirmed),
+                c.accent,
+                c,
+            ));
         }
         if stats.already_done > 0 {
-            bar = bar.child(chip(format!("原已完成 {} 位", stats.already_done), c.muted, c));
+            bar = bar.child(chip(
+                format!("原已完成 {} 位", stats.already_done),
+                c.muted,
+                c,
+            ));
         }
         if stats.missing_task > 0 {
-            bar = bar.child(chip(format!("无对应任务 {} 位", stats.missing_task), c.muted, c));
+            bar = bar.child(chip(
+                format!("无对应任务 {} 位", stats.missing_task),
+                c.muted,
+                c,
+            ));
         }
         if stats.missing_room > 0 {
-            bar = bar.child(chip(format!("缺房间号 {} 位", stats.missing_room), c.muted, c));
+            bar = bar.child(chip(
+                format!("缺房间号 {} 位", stats.missing_room),
+                c.muted,
+                c,
+            ));
         }
         Some(measured_group("header-stats", bar))
     }
@@ -2241,14 +3099,25 @@ impl MedalPanel {
                 c.blue
             })
             .child(label({
-                let text = if self.view.paused { format!("已暂停 · {status}") } else { status.to_owned() };
+                let text = if self.view.paused {
+                    format!("已暂停 · {status}")
+                } else {
+                    status.to_owned()
+                };
                 #[cfg(test)]
                 TIMER_TEST_STATUS.with_borrow_mut(|slot| *slot = Some(text.clone()));
                 text
             }))
     }
 
-    fn wall_filter_card(&self, visible: &[usize], mode: ViewMode, locked: bool, c: Colors, cx: &mut Context<Self>) -> Div {
+    fn wall_filter_card(
+        &self,
+        visible: &[usize],
+        mode: ViewMode,
+        locked: bool,
+        c: Colors,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let total = visible.len();
         let display_toggle = div().flex_shrink_0().child(
             Checkbox::new("medal-show-task-details")
@@ -2270,23 +3139,35 @@ impl MedalPanel {
         );
         #[cfg(test)]
         let display_toggle = display_toggle.on_children_prepainted(|items, _, _| {
-            DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| { bounds.insert("toggle", items); });
+            DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| {
+                bounds.insert("toggle", items);
+            });
         });
         #[cfg(test)]
         let completed_toggle = completed_toggle.on_children_prepainted(|items, _, _| {
-            DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| { bounds.insert("hide-completed-toggle", items); });
+            DETAIL_TEST_BOUNDS.with_borrow_mut(|bounds| {
+                bounds.insert("hide-completed-toggle", items);
+            });
         });
         let mut filters = row().flex_shrink_0().flex_wrap().gap_2();
         filters = filters.child(label("筛选").text_xs().text_color(c.muted));
         for (filter, title) in Filter::ALL.into_iter() {
-            let button = c.segment(Button::new(("medal-filter", filter as usize)), self.filter == filter)
+            let button = c
+                .segment(
+                    Button::new(("medal-filter", filter as usize)),
+                    self.filter == filter,
+                )
                 .compact()
                 .label(title)
                 .tooltip(match filter {
                     Filter::All => "取消分类限制，保留搜索词和勾选。",
-                    Filter::Selected => "查看勾选的主播。清空搜索词并取消监控筛选可核对完整任务名单。",
+                    Filter::Selected => {
+                        "查看勾选的主播。清空搜索词并取消监控筛选可核对完整任务名单。"
+                    }
                     Filter::Live => "显示上次更新时正在直播的主播。筛选不改变勾选。",
-                    Filter::NoFeed => "今天还没查到亲密度增长的主播也会列在这里。\n任务已完成不代表已获得亲密度。",
+                    Filter::NoFeed => {
+                        "今天还没查到亲密度增长的主播也会列在这里。\n任务已完成不代表已获得亲密度。"
+                    }
                     Filter::Lit => "显示已点亮的勋章。点亮状态与今天是否获得亲密度分开统计。",
                 })
                 .on_click(cx.listener(move |panel, _, _, cx| {
@@ -2295,9 +3176,15 @@ impl MedalPanel {
                 }));
             filters = filters.child(button);
         }
-        let mut monitor = row().flex_wrap().gap_1()
+        let mut monitor = row()
+            .flex_wrap()
+            .gap_1()
             .child(label("监控配置").text_xs().text_color(c.muted));
-        for (mode, title) in [(MonitorFilter::All, "不限"), (MonitorFilter::Added, "已添加"), (MonitorFilter::Missing, "未添加")] {
+        for (mode, title) in [
+            (MonitorFilter::All, "不限"),
+            (MonitorFilter::Added, "已添加"),
+            (MonitorFilter::Missing, "未添加"),
+        ] {
             let active = self.monitor_filter == mode;
             monitor = monitor.child(c.segment(Button::new(("medal-monitor-filter", mode as usize)), active)
                 .compact().label(title)
@@ -2307,17 +3194,51 @@ impl MedalPanel {
                     panel.filter_changed(cx);
                 })));
         }
-        filters = filters.child(monitor)
-            .child(label(format!("显示 {total} / {}", self.view.medals.len())).ml_auto().text_xs().text_color(c.muted));
+        let mut activity = row().flex_wrap().gap_1()
+            .child(label("红包与活动").text_xs().text_color(c.muted));
+        for (mode, title) in [
+            (ActivityFilter::All, "不限活动"),
+            (ActivityFilter::Active, "有活动"),
+            (ActivityFilter::Red, "有红包"),
+            (ActivityFilter::Anchor, "有天选"),
+            (ActivityFilter::UnjoinedRed, "未提交红包"),
+            (ActivityFilter::Soon, "1分钟内开奖"),
+            (ActivityFilter::JoinedToday, "今日参与"),
+            (ActivityFilter::WonToday, "今日中奖"),
+            (ActivityFilter::Incomplete, "任务未完成"),
+        ] {
+            let active = self.activity_filter == mode;
+            activity = activity.child(c.segment(Button::new(("medal-activity-filter", mode as usize)), active)
+                .compact().label(title)
+                .tooltip("仅按当前账号本地活动工作集筛选；不代表参与资格，也不会改变勋章任务勾选。")
+                .on_click(cx.listener(move |panel, _, _, cx| {
+                    panel.activity_filter = mode;
+                    panel.filter_changed(cx);
+                })));
+        }
+        filters = filters.child(monitor).child(activity).child(
+            label(format!("显示 {total} / {}", self.view.medals.len()))
+                .ml_auto()
+                .text_xs()
+                .text_color(c.muted),
+        );
         let mut card = c.panel_frame(col()).flex_shrink_0().gap_1().p_2();
         card = card.child(filters);
-        card = card.child(self.highlight_controls(c, locked, cx)
-            .child(display_toggle.ml_auto()).child(completed_toggle));
+        card = card.child(
+            self.highlight_controls(c, locked, cx)
+                .child(display_toggle.ml_auto())
+                .child(completed_toggle),
+        );
         let mut controls = row().flex_shrink_0().flex_wrap().gap_2();
-        controls = controls.child(div().flex_1().min_w(px(160.)).child(
-            Input::new(&self.search).small().aria_label("搜索勋章墙").cleanable(true)
-                .prefix(Icon::new(IconName::Search).size_4()),
-        ));
+        controls = controls.child(
+            div().flex_1().min_w(px(160.)).child(
+                Input::new(&self.search)
+                    .small()
+                    .aria_label("搜索勋章墙")
+                    .cleanable(true)
+                    .prefix(Icon::new(IconName::Search).size_4()),
+            ),
+        );
         let select = Button::new("medal-select-visible")
             .small()
             .compact()
@@ -2340,7 +3261,14 @@ impl MedalPanel {
             .tooltip("记住本账号的全部勾选，下次打开时恢复。\n保存空名单后，下次也不会自动勾选直播中的主播。")
             .disabled(locked)
             .on_click(cx.listener(|p, _, _, cx| p.save_selection(cx)));
-        controls = controls.child(row().flex_wrap().gap_1().child(select).child(deselect).child(save));
+        controls = controls.child(
+            row()
+                .flex_wrap()
+                .gap_1()
+                .child(select)
+                .child(deselect)
+                .child(save),
+        );
         let view_switch = ui_layout::view_switch(
             "medal-view-mode",
             mode,
@@ -2352,7 +3280,13 @@ impl MedalPanel {
     }
 
     fn wall_empty(&self, c: Colors, cx: &mut Context<Self>) -> Div {
-        let mut empty = c.panel_frame(col()).items_center().p_5().gap_2().text_center().text_color(c.muted);
+        let mut empty = c
+            .panel_frame(col())
+            .items_center()
+            .p_5()
+            .gap_2()
+            .text_center()
+            .text_color(c.muted);
         empty = empty.child(c.empty_icon(IconName::Gift));
         empty = empty.child(label(empty_message(&self.view)));
         if !self.view.medals.is_empty() {
@@ -2363,7 +3297,10 @@ impl MedalPanel {
                 .on_click(cx.listener(|panel, _, window, cx| {
                     panel.filter = Filter::All;
                     panel.monitor_filter = MonitorFilter::All;
-                    panel.search.update(cx, |input, cx| input.set_value("", window, cx));
+                    panel.activity_filter = ActivityFilter::All;
+                    panel
+                        .search
+                        .update(cx, |input, cx| input.set_value("", window, cx));
                     panel.filter_changed(cx);
                 }));
             empty = empty.child(reset);
@@ -2377,15 +3314,36 @@ impl MedalPanel {
         let disabled = self.operations_blocked() || self.preview;
         let locked = self.operations_blocked() || self.view.refreshed_at == 0;
         let now = crate::model::now();
-        let live = self.view.medals.iter().filter(|m| m.live == Some(1)).count();
-        let no_feed = self.view.medals.iter().filter(|m| !m.got_feed_today(day)).count();
-        let saved = self.view.saved_selection.as_ref().map_or(0, |ids| ids.len());
+        let live = self
+            .view
+            .medals
+            .iter()
+            .filter(|m| m.live == Some(1))
+            .count();
+        let no_feed = self
+            .view
+            .medals
+            .iter()
+            .filter(|m| !m.got_feed_today(day))
+            .count();
+        let saved = self
+            .view
+            .saved_selection
+            .as_ref()
+            .map_or(0, |ids| ids.len());
         let selected = self.view.selected.len();
         // 这里的筛选结果包括屏幕外的行。切换范围不改变草稿，保存时仍保存全部勾选。
-        let visible_selected = visible.iter().filter(|&&i| self.view.selected.contains(&self.view.medals[i].anchor)).count();
+        let visible_selected = visible
+            .iter()
+            .filter(|&&i| self.view.selected.contains(&self.view.medals[i].anchor))
+            .count();
         let hidden_selected = selected.saturating_sub(visible_selected);
         let (tasks_disabled, danmaku_disabled) = task_buttons_disabled(
-            self.task_scope, locked || self.preview, selected, visible_selected);
+            self.task_scope,
+            locked || self.preview,
+            selected,
+            visible_selected,
+        );
         let status = match self.view.cached_at {
             _ if self.saving.is_some() => "正在保存本地勋章设置…".to_owned(),
             Some(time) => format!("{} · {}", cache_label(time, now), self.view.status_text()),
@@ -2394,13 +3352,26 @@ impl MedalPanel {
         let mut card = c.panel_frame(col()).flex_shrink_0().px_3().py_2().gap_1();
         card = card.child(self.wall_summary(selected, saved, live, no_feed, c));
         card = card.child(self.wall_actions(disabled, tasks_disabled, c, cx));
-        card = card.child(self.wall_task_row(visible_selected, hidden_selected, disabled, danmaku_disabled, c, cx));
+        card = card.child(self.wall_task_row(
+            visible_selected,
+            hidden_selected,
+            disabled,
+            danmaku_disabled,
+            c,
+            cx,
+        ));
         card = card.child(self.wall_auto(locked, saved, c, cx));
         if let Some(stats) = self.wall_stats(c) {
             card = card.child(stats);
         }
         card = card.child(self.wall_status(&status, busy, c));
-        let mut page = col().w_full().pr_3().pb_2().flex_shrink_0().text_color(c.ink).gap_1();
+        let mut page = col()
+            .w_full()
+            .pr_3()
+            .pb_2()
+            .flex_shrink_0()
+            .text_color(c.ink)
+            .gap_1();
         page = page.child(card);
         page = page.child(self.wall_filter_card(visible, self.view_mode, locked, c, cx));
         if visible.is_empty() {
@@ -2408,7 +3379,6 @@ impl MedalPanel {
         }
         page
     }
-
 
     fn wall_footer(&self, c: Colors, cx: &mut Context<Self>) -> Div {
         let locked = self.operations_blocked() || self.view.refreshed_at == 0;
@@ -2455,73 +3425,107 @@ impl Render for MedalPanel {
         };
         let mode = self.view_mode;
         let (columns, height) = match mode {
-            ViewMode::Cards => (ui_layout::card_columns(width - 12. * scale, scale, 288., 6), if self.show_task_details { 320. } else { 220. }),
-            ViewMode::List => (1, match (width / scale >= 840., self.show_task_details) {
-                (true, true) => 144., (true, false) => 120.,
-                (false, true) => 250., (false, false) => 190.,
-            }),
+            ViewMode::Cards => (
+                ui_layout::card_columns(width - 12. * scale, scale, 288., 6),
+                if self.show_task_details { 320. } else { 220. },
+            ),
+            ViewMode::List => (
+                1,
+                match (width / scale >= 840., self.show_task_details) {
+                    (true, true) => 144.,
+                    (true, false) => 120.,
+                    (false, true) => 250.,
+                    (false, false) => 190.,
+                },
+            ),
         };
-        let rows = self.scroll.prepare(visible.len(), columns, px(height * scale), true);
+        let rows = self
+            .scroll
+            .prepare(visible.len(), columns, px(height * scale), true);
         // 框选依赖实际绘制出来的卡片边界。头像预取还会覆盖测高缓冲行，两者在本帧分别收集。
         let hits = medal_selection::RowHits::default();
         let measured_rows = hits.clone();
         let wanted = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let row_sources = wanted.clone();
         // 操作区、数据和页尾共享可变行高的视口，窄窗口也能滚动到最后一个按钮。
-        let content = self.scroll.render(cx.processor(move |panel, index: usize, _, cx| {
-            if index == 0 {
-                return panel.wall_header(&visible, day, c, cx).into_any_element();
-            }
-            if index > rows {
-                return panel.wall_footer(c, cx).into_any_element();
-            }
-            let range = crate::ui_scroll::row_range(index - 1, columns, visible.len());
-            let medals = &visible[range];
-            for &i in medals {
-                let medal = &panel.view.medals[i];
-                if panel.preview {
-                    panel.preview_avatars.entry(medal.anchor).or_insert_with(|| {
-                        Arc::new(Image::from_bytes(ImageFormat::Png, medal_avatar::preview_png(medal.anchor)))
-                    });
-                } else if !panel.closing && !panel.restore_busy {
-                    if let Some(source) = panel.avatar_sources.get(&medal.anchor) {
-                        row_sources.borrow_mut().push(source.clone());
+        let content = self
+            .scroll
+            .render(cx.processor(move |panel, index: usize, window, cx| {
+                if index == 0 {
+                    return panel.wall_header(&visible, day, c, cx).into_any_element();
+                }
+                if index > rows {
+                    return panel.wall_footer(c, cx).into_any_element();
+                }
+                let range = crate::ui_scroll::row_range(index - 1, columns, visible.len());
+                let medals = &visible[range];
+                for &i in medals {
+                    let medal = &panel.view.medals[i];
+                    if panel.preview {
+                        panel
+                            .preview_avatars
+                            .entry(medal.anchor)
+                            .or_insert_with(|| {
+                                Arc::new(Image::from_bytes(
+                                    ImageFormat::Png,
+                                    medal_avatar::preview_png(medal.anchor),
+                                ))
+                            });
+                    } else if !panel.closing && !panel.restore_busy {
+                        if let Some(source) = panel.avatar_sources.get(&medal.anchor) {
+                            row_sources.borrow_mut().push(source.clone());
+                        }
                     }
                 }
-            }
-            panel.selectable_row(index, medals, locked, measured_rows.clone(), cx)
-                .w_full().pr_3().text_color(c.ink)
-                .when(mode == ViewMode::Cards, |row| {
-                    row.grid().grid_cols(columns).gap_3().when(index < rows, |row| row.pb_3())
-                })
-                .when(mode == ViewMode::List, |row| row.flex().flex_col().pb_3())
-                .children(medals.iter().map(|&i| {
-                    #[cfg(test)]
-                    crate::ui_scroll::BUILT_ITEMS.with(|count| count.set(count.get() + 1));
-                    let medal = &panel.view.medals[i];
-                    let item = match mode {
-                        ViewMode::Cards => panel.medal_card(medal, day, c, cx),
-                        ViewMode::List => panel.medal_list_row(medal, day, width / scale, c, cx),
-                    };
-                    panel.highlight_medal(item, medal, day, c)
-                })).into_any_element()
-        }));
+                panel
+                    .selectable_row(index, medals, locked, measured_rows.clone(), cx)
+                    .w_full()
+                    .pr_3()
+                    .text_color(c.ink)
+                    .when(mode == ViewMode::Cards, |row| {
+                        row.grid()
+                            .grid_cols(columns)
+                            .gap_3()
+                            .when(index < rows, |row| row.pb_3())
+                    })
+                    .when(mode == ViewMode::List, |row| row.flex().flex_col().pb_3())
+                    .children(medals.iter().map(|&i| {
+                        #[cfg(test)]
+                        crate::ui_scroll::BUILT_ITEMS.with(|count| count.set(count.get() + 1));
+                        let medal = &panel.view.medals[i];
+                        let item = match mode {
+                            ViewMode::Cards => panel.medal_card(medal, day, c, cx),
+                            ViewMode::List => {
+                                panel.medal_list_row(medal, day, width / scale, c, cx)
+                            }
+                        };
+                        let item = panel.medal_detail_surface(item, medal, c, window, cx);
+                        panel.highlight_medal(item, medal, day, c)
+                    }))
+                    .into_any_element()
+            }));
         // 在列表完成本帧测量后一次交付当前行，包含有限的测高缓冲行。
         let submit = cx.processor(move |panel, (), _, _| {
-            if panel.restore_busy { return; }
+            if panel.restore_busy {
+                return;
+            }
             if let Some(cache) = &mut panel.avatars {
                 panel.avatar_retry = !cache.viewport(wanted.take());
             }
         });
-        let content = div().size_full().child(content)
+        let content = div()
+            .size_full()
+            .child(content)
             .on_children_prepainted(move |_, window, cx| submit((), window, cx));
         let viewport = crate::ui_scroll::page_viewport(
             "medal-viewport",
             "medal-scrollbar",
             &self.scroll.state,
             content,
-        ).child(crate::ui_scroll::viewport_corners(Some(c.bg)).right_3());
-        self.selection_overlay(viewport, hits, selection_rows, columns, c, cx).h_full()
+        )
+        .child(crate::ui_scroll::viewport_corners(Some(c.bg)).right_3());
+        self.selection_overlay(viewport, hits, selection_rows, columns, c, cx)
+            .h_full()
     }
 }
 
@@ -2540,14 +3544,20 @@ mod medal_timer_tests;
 #[cfg(test)]
 mod tests {
     // 用克隆计数、指针身份及真实临时数据库补充行为断言，防止“结果正确但每次重建整墙”或保存覆盖实时状态。
-    use super::{auto_refresh_due, cache_label, empty_message, medal, progress_ratio, stored_progress, task_display, MedalState};
+    use super::{
+        auto_refresh_due, cache_label, empty_message, medal, progress_ratio, stored_progress,
+        task_display, MedalState,
+    };
 
     #[test]
     fn danmaku_preview_uses_all_selected_but_respects_common_locks() {
-        use super::{TaskScope::*, task_buttons_disabled};
+        use super::{task_buttons_disabled, TaskScope::*};
         assert_eq!(task_buttons_disabled(Filtered, false, 2, 0), (true, false));
         assert_eq!(task_buttons_disabled(Filtered, false, 2, 1), (false, false));
-        assert_eq!(task_buttons_disabled(AllSelected, false, 2, 0), (false, false));
+        assert_eq!(
+            task_buttons_disabled(AllSelected, false, 2, 0),
+            (false, false)
+        );
         for scope in [Filtered, AllSelected] {
             assert_eq!(task_buttons_disabled(scope, true, 2, 2), (true, true));
             assert_eq!(task_buttons_disabled(scope, false, 0, 0), (true, true));
@@ -2558,71 +3568,160 @@ mod tests {
     #[ignore = "需 Windows 图形环境；单独运行，使用预览账号和内存通道，不访问业务数据"]
     fn hidden_restore_drains_save_without_starting_work_and_reloads_medal_preferences() {
         use super::{CacheChange, CacheSave, Filter, MedalPanel, TaskScope, ViewMode};
-        use crate::{account::Account, model::Config, room_open::RoomOpener, ui_layout::Preferences};
+        use crate::{
+            account::Account, model::Config, room_open::RoomOpener, ui_layout::Preferences,
+        };
         use gpui_kit::{AppContext, WindowOptions};
         use std::{cell::Cell, rc::Rc};
         let done = Rc::new(Cell::new(false));
         let completed = done.clone();
-        gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
-            gpui_kit::init(cx);
-            let open = gpui_kit::open_window(WindowOptions { show: false, focus: false, ..Default::default() },
-                cx, |window, cx| cx.new(|cx| MedalPanel::new(Default::default(),
-                    Rc::new(Account::new(true, &Config::default())), true, &Preferences::default(),
-                    &RoomOpener::default(), window, cx)));
-            cx.spawn(async move |cx| {
-                let (handle, panel) = open.await.unwrap();
-                handle.update(cx, |_, window, cx| panel.update(cx, |panel, cx| {
-                    panel.tick(window, cx, true);
-                    panel.state.lock().unwrap().refreshed_at = 0; // 即使回归也不能让测试写入真实目录。
-                    let (tx, reply) = std::sync::mpsc::channel();
-                    panel.saving = Some(CacheSave { change: CacheChange::RoomLinks, reply });
-                    panel.rooms_dirty = true;
-                    panel.times_dirty = true;
-                    panel.set_restore_busy(true);
-                    panel.tick(window, cx, false);
-                    assert!(panel.busy());
-                    tx.send(Ok(MedalState::default())).unwrap();
-                    panel.tick(window, cx, true);
-                    assert!(!panel.busy() && panel.operations_blocked());
-                    assert!(panel.rooms_dirty && panel.times_dirty && panel.suspended);
-                    assert!(panel.wall_updates.is_none() && panel.avatars.is_none());
-                    let mut preferences = Preferences::default();
-                    preferences.medals = ViewMode::List;
-                    let filters = &mut preferences.medal_filters;
-                    filters.search = "恢复筛选".into();
-                    filters.filter = Filter::Live;
-                    filters.task_scope = TaskScope::Filtered;
-                    filters.highlights = vec![Filter::Selected, Filter::NoFeed];
-                    filters.show_task_details = false;
-                    filters.hide_completed_task_progress = true;
-                    let mut config = Config::default();
-                    config.room_open_mode = "pilinara".into();
-                    let opener = RoomOpener::from_config(&config);
-                    panel.reset_with_preferences(&preferences, opener.clone(), window, cx).unwrap();
-                    assert!(!panel.rooms_dirty && !panel.times_dirty && panel.restore_busy);
-                    assert_eq!(panel.search.read(cx).value().as_str(), "恢复筛选");
-                    assert_eq!(panel.selection.highlights, preferences.medal_filters.highlights);
-                    assert_eq!((panel.filter, panel.task_scope, panel.view_mode), (Filter::Live, TaskScope::Filtered, ViewMode::List));
-                    assert!(!panel.show_task_details && panel.hide_completed_task_progress);
-                    assert_eq!(panel.room_opener, opener);
-                    panel.set_restore_busy(false);
-                    assert!(!panel.operations_blocked());
-                })).unwrap();
-                completed.set(true);
-                handle.update(cx, |_, window, _| window.remove_window()).unwrap();
-                cx.update(|cx| cx.quit());
-            }).detach();
-        });
+        gpui_kit::application()
+            .with_assets(gpui_kit::assets::AllAssets)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                let open = gpui_kit::open_window(
+                    WindowOptions {
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| {
+                        cx.new(|cx| {
+                            MedalPanel::new(
+                                Default::default(),
+                                Rc::new(Account::new(true, &Config::default())),
+                                true,
+                                &Preferences::default(),
+                                &RoomOpener::default(),
+                                window,
+                                cx,
+                            )
+                        })
+                    },
+                );
+                cx.spawn(async move |cx| {
+                    let (handle, panel) = open.await.unwrap();
+                    handle
+                        .update(cx, |_, window, cx| {
+                            panel.update(cx, |panel, cx| {
+                                panel.tick(window, cx, true);
+                                panel.state.lock().unwrap().refreshed_at = 0; // 即使回归也不能让测试写入真实目录。
+                                let (tx, reply) = std::sync::mpsc::channel();
+                                panel.saving = Some(CacheSave {
+                                    change: CacheChange::RoomLinks,
+                                    reply,
+                                });
+                                panel.rooms_dirty = true;
+                                panel.times_dirty = true;
+                                panel.set_restore_busy(true);
+                                panel.tick(window, cx, false);
+                                assert!(panel.busy());
+                                tx.send(Ok(MedalState::default())).unwrap();
+                                panel.tick(window, cx, true);
+                                assert!(!panel.busy() && panel.operations_blocked());
+                                assert!(panel.rooms_dirty && panel.times_dirty && panel.suspended);
+                                assert!(panel.wall_updates.is_none() && panel.avatars.is_none());
+                                let mut preferences = Preferences::default();
+                                preferences.medals = ViewMode::List;
+                                let filters = &mut preferences.medal_filters;
+                                filters.search = "恢复筛选".into();
+                                filters.filter = Filter::Live;
+                                filters.task_scope = TaskScope::Filtered;
+                                filters.highlights = vec![Filter::Selected, Filter::NoFeed];
+                                filters.show_task_details = false;
+                                filters.hide_completed_task_progress = true;
+                                let mut config = Config::default();
+                                config.room_open_mode = "pilinara".into();
+                                let opener = RoomOpener::from_config(&config);
+                                panel
+                                    .reset_with_preferences(
+                                        &preferences,
+                                        opener.clone(),
+                                        window,
+                                        cx,
+                                    )
+                                    .unwrap();
+                                assert!(
+                                    !panel.rooms_dirty && !panel.times_dirty && panel.restore_busy
+                                );
+                                assert_eq!(panel.search.read(cx).value().as_str(), "恢复筛选");
+                                assert_eq!(
+                                    panel.selection.highlights,
+                                    preferences.medal_filters.highlights
+                                );
+                                assert_eq!(
+                                    (panel.filter, panel.task_scope, panel.view_mode),
+                                    (Filter::Live, TaskScope::Filtered, ViewMode::List)
+                                );
+                                assert!(
+                                    !panel.show_task_details && panel.hide_completed_task_progress
+                                );
+                                assert_eq!(panel.room_opener, opener);
+                                panel.set_restore_busy(false);
+                                assert!(!panel.operations_blocked());
+                            })
+                        })
+                        .unwrap();
+                    completed.set(true);
+                    handle
+                        .update(cx, |_, window, _| window.remove_window())
+                        .unwrap();
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
         assert!(done.get());
     }
 
     #[test]
     fn stream_time_text_marks_local_observation_and_unknown_time() {
-        assert_eq!(super::stream_time_label("最后下播", None), "最后下播（最近一次本机观测，不含完整历史）：尚未记录");
-        assert_eq!(super::stream_time_label("最后下播", Some(0)), "最后下播（最近一次本机观测，不含完整历史）：尚未记录");
+        assert_eq!(
+            super::stream_time_label("最后下播", None),
+            "最后下播（最近一次本机观测，不含完整历史）：尚未记录"
+        );
+        assert_eq!(
+            super::stream_time_label("最后下播", Some(0)),
+            "最后下播（最近一次本机观测，不含完整历史）：尚未记录"
+        );
         let text = super::stream_time_label("最后下播", Some(1_700_000_000));
         assert!(text.starts_with("最后下播（最近一次本机观测，不含完整历史）："));
         assert!(!text.contains("尚未记录"));
+    }
+
+    #[test]
+    fn activity_filters_share_room_identity_and_expire_without_reindexing_names() {
+        use super::{ActivityFilter, Filter, Medal, MonitorFilter, MonitoredRooms, SearchCache};
+        use crate::{model::RoomSnapshot, record::Record, room_activity::ActivityIndex};
+        let view = MedalState {
+            medals: vec![
+                Medal { anchor: 9, live: Some(1), ..Default::default() },
+                Medal { anchor: 99, room: 42, ..Default::default() },
+                Medal { anchor: 100, room: 7, ..Default::default() },
+            ],
+            selected: [9, 99].into(),
+            ..Default::default()
+        };
+        let mut rooms = MonitoredRooms::default();
+        rooms.sync_identities(&[7], &[RoomSnapshot { source: 7, id: 42, anchor: 9, ..Default::default() }]);
+        rooms.rebuild(&view.medals);
+        assert_eq!(rooms.activity_room(&view.medals[0]), Some(42));
+        assert_eq!(rooms.activity_room(&view.medals[1]), None);
+        assert_eq!(rooms.activity_room(&view.medals[2]), None);
+        let now = crate::model::now();
+        let index = ActivityIndex::build(&[Record { uid: 1, room: 42, id: 5, kind: "red".into(),
+            status: "found".into(), end: now + 60, updated: now, title: String::new(), detail: String::new(), info: Default::default() }], 1, now);
+        assert!(ActivityFilter::Soon.matches(&view.medals[0], index.get(42), 1, now));
+        assert!(!ActivityFilter::Soon.matches(&view.medals[0], index.get(42), 1, now + 60));
+        let mut search = SearchCache::default();
+        for filter in [ActivityFilter::Red, ActivityFilter::UnjoinedRed] {
+            assert_eq!(*search.filtered_activity(&view, Filter::Live, 1, " 9 ", MonitorFilter::Added,
+                &rooms, filter, 1, &index), [0]);
+        }
+        assert!(search.filtered_activity(&view, Filter::Live, 1, "9", MonitorFilter::Added,
+            &rooms, ActivityFilter::UnjoinedRed, 2, &ActivityIndex::default()).is_empty());
+        assert_eq!(search.indexed_rows, 3);
+        assert_eq!(view.selected.len(), 2);
     }
 
     #[test]
@@ -2631,18 +3730,53 @@ mod tests {
         use crate::model::RoomSnapshot;
         let view = MedalState {
             medals: vec![
-                Medal { anchor: 9, room: 0, ..Default::default() },
-                Medal { anchor: 99, room: 42, ..Default::default() },
-                Medal { anchor: 3, cached_room: Some(88), ..Default::default() },
-                Medal { anchor: 4, room: 7, ..Default::default() },
-                Medal { anchor: 5, room: 55, ..Default::default() },
+                Medal {
+                    anchor: 9,
+                    room: 0,
+                    ..Default::default()
+                },
+                Medal {
+                    anchor: 99,
+                    room: 42,
+                    ..Default::default()
+                },
+                Medal {
+                    anchor: 3,
+                    cached_room: Some(88),
+                    ..Default::default()
+                },
+                Medal {
+                    anchor: 4,
+                    room: 7,
+                    ..Default::default()
+                },
+                Medal {
+                    anchor: 5,
+                    room: 55,
+                    ..Default::default()
+                },
             ],
-            selected: [9, 99].into(), ..Default::default()
+            selected: [9, 99].into(),
+            ..Default::default()
         };
         let mut snapshots = [
-            RoomSnapshot { source: 7, id: 42, anchor: 9, ..Default::default() },
-            RoomSnapshot { source: 8, id: 88, ..Default::default() },
-            RoomSnapshot { source: 55, id: 55, anchor: 5, ..Default::default() },
+            RoomSnapshot {
+                source: 7,
+                id: 42,
+                anchor: 9,
+                ..Default::default()
+            },
+            RoomSnapshot {
+                source: 8,
+                id: 88,
+                ..Default::default()
+            },
+            RoomSnapshot {
+                source: 55,
+                id: 55,
+                anchor: 5,
+                ..Default::default()
+            },
         ];
         let mut rooms = MonitoredRooms::default();
         assert!(rooms.sync_identities(&[0, 7, 8], &snapshots));
@@ -2650,17 +3784,39 @@ mod tests {
         snapshots[0].title = "新标题".into();
         assert!(!rooms.sync_identities(&[0, 7, 8], &snapshots));
         let mut search = SearchCache::default();
-        assert_eq!(*search.filtered(&view, Filter::All, 1, "", Added, &rooms), [0, 2]);
-        assert_eq!(*search.filtered(&view, Filter::All, 1, "", Missing, &rooms), [1, 3, 4]);
-        assert_eq!(*search.filtered(&view, Filter::Selected, 1, "9", Added, &rooms), [0]);
-        assert_eq!(*search.filtered(&view, Filter::Selected, 1, "9", Missing, &rooms), [1]);
-        assert_eq!(*search.filtered(&view, Filter::All, 1, "UID:9", All, &rooms), [0]);
+        assert_eq!(
+            *search.filtered(&view, Filter::All, 1, "", Added, &rooms),
+            [0, 2]
+        );
+        assert_eq!(
+            *search.filtered(&view, Filter::All, 1, "", Missing, &rooms),
+            [1, 3, 4]
+        );
+        assert_eq!(
+            *search.filtered(&view, Filter::Selected, 1, "9", Added, &rooms),
+            [0]
+        );
+        assert_eq!(
+            *search.filtered(&view, Filter::Selected, 1, "9", Missing, &rooms),
+            [1]
+        );
+        assert_eq!(
+            *search.filtered(&view, Filter::All, 1, "UID:9", All, &rooms),
+            [0]
+        );
         assert_eq!(view.selected, [9, 99].into());
         assert!(rooms.sync_identities(&[42], &snapshots));
         rooms.rebuild(&view.medals);
         assert!(rooms.contains(&view.medals[1]));
         assert!(!rooms.contains(&view.medals[0]));
-        let duplicates = [view.medals[1].clone(), Medal { anchor: 10, cached_room: Some(42), ..Default::default() }];
+        let duplicates = [
+            view.medals[1].clone(),
+            Medal {
+                anchor: 10,
+                cached_room: Some(42),
+                ..Default::default()
+            },
+        ];
         rooms.count_links(&duplicates);
         assert!(duplicates.iter().all(|medal| !rooms.contains(medal)));
         assert!(super::linked_row(&duplicates, 0, 42).is_none());
@@ -2669,8 +3825,18 @@ mod tests {
     #[test]
     fn linked_row_never_falls_back_from_a_known_host_to_a_different_host() {
         use super::{linked_row, Medal};
-        let rows = [Medal { anchor: 9, room: 42, ..Default::default() },
-            Medal { anchor: 8, cached_room: Some(44), ..Default::default() }];
+        let rows = [
+            Medal {
+                anchor: 9,
+                room: 42,
+                ..Default::default()
+            },
+            Medal {
+                anchor: 8,
+                cached_room: Some(44),
+                ..Default::default()
+            },
+        ];
         assert_eq!(linked_row(&rows, 9, 7), Some(&rows[0]));
         assert_eq!(linked_row(&rows, 0, 44), Some(&rows[1]));
         assert!(linked_row(&rows, 10, 42).is_none());
@@ -2680,22 +3846,35 @@ mod tests {
     #[test]
     fn progress_and_redraws_reuse_wall_and_search_results() {
         // 500 行首次复制后，100 次进度发布只同步轻量字段；查询缓存必须保留同一 Rc 且不再索引整墙。
-        use super::{Filter, Medal, Rc, SearchCache, SharedMedals, SnapshotUpdate, sync_snapshot};
+        use super::{sync_snapshot, Filter, Medal, Rc, SearchCache, SharedMedals, SnapshotUpdate};
         let shared = SharedMedals::default();
-        shared.lock().unwrap().medals = (1..=500).map(|anchor| Medal {
-            anchor, room: 1000 + anchor, name: format!("主播{anchor}"), medal_name: "Fans".into(),
-            ..Default::default()
-        }).collect();
+        shared.lock().unwrap().medals = (1..=500)
+            .map(|anchor| Medal {
+                anchor,
+                room: 1000 + anchor,
+                name: format!("主播{anchor}"),
+                medal_name: "Fans".into(),
+                ..Default::default()
+            })
+            .collect();
         let mut view = MedalState::default();
         let mut search = SearchCache::default();
         medal::MEDAL_CLONES.set(0);
-        assert_eq!(sync_snapshot(&shared, &mut view, false, &mut search), SnapshotUpdate::Wall { avatars_changed: true });
+        assert_eq!(
+            sync_snapshot(&shared, &mut view, false, &mut search),
+            SnapshotUpdate::Wall {
+                avatars_changed: true
+            }
+        );
         assert_eq!(medal::MEDAL_CLONES.replace(0), 500);
         let initial = search.visible(&view, Filter::All, 42, "无匹配");
         assert!(initial.is_empty());
         assert_eq!(search.indexed_rows, 500);
         for _ in 0..20 {
-            assert!(Rc::ptr_eq(&initial, &search.visible(&view, Filter::All, 42, "无匹配")));
+            assert!(Rc::ptr_eq(
+                &initial,
+                &search.visible(&view, Filter::All, 42, "无匹配")
+            ));
         }
         for n in 1..=100 {
             {
@@ -2706,29 +3885,52 @@ mod tests {
                 state.paused = n == 50;
                 state.revision += 1;
             }
-            assert_eq!(sync_snapshot(&shared, &mut view, true, &mut search), SnapshotUpdate::Progress);
+            assert_eq!(
+                sync_snapshot(&shared, &mut view, true, &mut search),
+                SnapshotUpdate::Progress
+            );
             assert_eq!(view.status, format!("当前进度 {n}"));
-            assert_eq!((view.stats.done, view.running, view.paused, view.revision), (n, n < 100, n == 50, n as u64));
-            assert!(Rc::ptr_eq(&initial, &search.visible(&view, Filter::All, 42, "无匹配")));
+            assert_eq!(
+                (view.stats.done, view.running, view.paused, view.revision),
+                (n, n < 100, n == 50, n as u64)
+            );
+            assert!(Rc::ptr_eq(
+                &initial,
+                &search.visible(&view, Filter::All, 42, "无匹配")
+            ));
         }
         assert_eq!(medal::MEDAL_CLONES.get(), 0);
         assert_eq!(search.indexed_rows, 500);
-        assert_eq!(sync_snapshot(&shared, &mut view, true, &mut search), SnapshotUpdate::Unchanged);
+        assert_eq!(
+            sync_snapshot(&shared, &mut view, true, &mut search),
+            SnapshotUpdate::Unchanged
+        );
     }
 
     #[test]
     fn incremental_wall_sync_clones_only_changed_rows_and_keeps_unchanged_storage() {
-        use super::{Filter, Medal, SearchCache, SharedMedals, SnapshotUpdate, sync_snapshot};
+        use super::{sync_snapshot, Filter, Medal, SearchCache, SharedMedals, SnapshotUpdate};
         let shared = SharedMedals::default();
         let day = 42;
         let mut initial = MedalState {
-            uid: 7, refreshed_at: 1000, selected: [100].into(), auto_like: true, sync_details: false,
-            medals: (0..128).map(|i| Medal {
-                anchor: 100 + i as u64, room: 1000 + i as u64, name: format!("主播{i}"),
-                medal_name: "勋章".into(), avatar_url: format!("https://i0.hdslb.com/{i}.png"),
-                note: format!("备注{i}"), live: Some(1), live_at: Some(std::time::Instant::now()),
-                ..Default::default()
-            }).collect(),
+            uid: 7,
+            refreshed_at: 1000,
+            selected: [100].into(),
+            auto_like: true,
+            sync_details: false,
+            medals: (0..128)
+                .map(|i| Medal {
+                    anchor: 100 + i as u64,
+                    room: 1000 + i as u64,
+                    name: format!("主播{i}"),
+                    medal_name: "勋章".into(),
+                    avatar_url: format!("https://i0.hdslb.com/{i}.png"),
+                    note: format!("备注{i}"),
+                    live: Some(1),
+                    live_at: Some(std::time::Instant::now()),
+                    ..Default::default()
+                })
+                .collect(),
             ..Default::default()
         };
         initial.rows_changed();
@@ -2736,8 +3938,17 @@ mod tests {
         let mut view = MedalState::default();
         let mut search = SearchCache::default();
         medal::MEDAL_CLONES.set(0);
-        assert_eq!(sync_snapshot(&shared, &mut view, false, &mut search), SnapshotUpdate::Wall { avatars_changed: true });
-        assert_eq!(medal::MEDAL_CLONES.get(), 128, "首次恢复/重置允许完整复制一次墙");
+        assert_eq!(
+            sync_snapshot(&shared, &mut view, false, &mut search),
+            SnapshotUpdate::Wall {
+                avatars_changed: true
+            }
+        );
+        assert_eq!(
+            medal::MEDAL_CLONES.get(),
+            128,
+            "首次恢复/重置允许完整复制一次墙"
+        );
         assert_eq!(search.visible(&view, Filter::All, day, "主播").len(), 128);
         let first_name = view.medals[0].name.as_ptr();
         let last_note = view.medals[127].note.as_ptr();
@@ -2750,12 +3961,28 @@ mod tests {
             state.medals[64].note.push_str(" · 新进度");
             state.rows_changed();
         }
-        assert_eq!(sync_snapshot(&shared, &mut view, true, &mut search), SnapshotUpdate::Wall { avatars_changed: false });
-        assert_eq!(medal::MEDAL_CLONES.get(), 1, "128 行墙只改一行时只应克隆一行");
+        assert_eq!(
+            sync_snapshot(&shared, &mut view, true, &mut search),
+            SnapshotUpdate::Wall {
+                avatars_changed: false
+            }
+        );
+        assert_eq!(
+            medal::MEDAL_CLONES.get(),
+            1,
+            "128 行墙只改一行时只应克隆一行"
+        );
         assert_eq!(view.medals[64].note, "备注64 · 新进度");
-        assert_eq!(view.medals[0].name.as_ptr(), first_name, "未变行的字符串分配不能重建");
+        assert_eq!(
+            view.medals[0].name.as_ptr(),
+            first_name,
+            "未变行的字符串分配不能重建"
+        );
         assert_eq!(view.medals[127].note.as_ptr(), last_note);
-        assert_eq!(&view.medals[0] as *const Medal as usize, first_addr, "未变行仍在原 Vec 槽位");
+        assert_eq!(
+            &view.medals[0] as *const Medal as usize, first_addr,
+            "未变行仍在原 Vec 槽位"
+        );
 
         // COR-01 保存选项也会调用 rows_changed；没有行内容变化时不克隆任何 Medal，但字段与持久化修订要同步。
         medal::MEDAL_CLONES.set(0);
@@ -2766,7 +3993,12 @@ mod tests {
             state.rows_changed();
             state.durable_revision
         };
-        assert_eq!(sync_snapshot(&shared, &mut view, true, &mut search), SnapshotUpdate::Wall { avatars_changed: false });
+        assert_eq!(
+            sync_snapshot(&shared, &mut view, true, &mut search),
+            SnapshotUpdate::Wall {
+                avatars_changed: false
+            }
+        );
         assert_eq!(medal::MEDAL_CLONES.get(), 0);
         assert!(!view.auto_like && view.sync_details);
         assert_eq!(view.durable_revision, durable);
@@ -2779,7 +4011,12 @@ mod tests {
             state.medals[3].avatar_url.push_str("?v=2");
             state.rows_changed();
         }
-        assert_eq!(sync_snapshot(&shared, &mut view, true, &mut search), SnapshotUpdate::Wall { avatars_changed: true });
+        assert_eq!(
+            sync_snapshot(&shared, &mut view, true, &mut search),
+            SnapshotUpdate::Wall {
+                avatars_changed: true
+            }
+        );
         assert_eq!(medal::MEDAL_CLONES.get(), 1);
         assert!(view.medals[3].avatar_url.ends_with("?v=2"));
         assert_eq!(view.medals[0].name.as_ptr(), first_name);
@@ -2792,7 +4029,12 @@ mod tests {
             state.medals[0].name = "改名主播".into();
             state.rows_changed();
         }
-        assert_eq!(sync_snapshot(&shared, &mut view, true, &mut search), SnapshotUpdate::Wall { avatars_changed: false });
+        assert_eq!(
+            sync_snapshot(&shared, &mut view, true, &mut search),
+            SnapshotUpdate::Wall {
+                avatars_changed: false
+            }
+        );
         assert_eq!(medal::MEDAL_CLONES.get(), 1);
         assert!(search.fields.is_empty());
         assert_eq!(*search.visible(&view, Filter::All, day, "改名主播"), [0]);
@@ -2801,14 +4043,25 @@ mod tests {
         medal::MEDAL_CLONES.set(0);
         {
             let mut state = shared.lock().unwrap();
-            state.medals = (0..128).map(|i| Medal {
-                anchor: 1000 + i as u64, room: 2000 + i as u64, name: format!("新主播{i}"),
-                medal_name: "新勋章".into(), avatar_url: format!("https://i0.hdslb.com/new-{i}.png"),
-                note: format!("新备注{i}"), ..Default::default()
-            }).collect();
+            state.medals = (0..128)
+                .map(|i| Medal {
+                    anchor: 1000 + i as u64,
+                    room: 2000 + i as u64,
+                    name: format!("新主播{i}"),
+                    medal_name: "新勋章".into(),
+                    avatar_url: format!("https://i0.hdslb.com/new-{i}.png"),
+                    note: format!("新备注{i}"),
+                    ..Default::default()
+                })
+                .collect();
             state.rows_changed();
         }
-        assert_eq!(sync_snapshot(&shared, &mut view, true, &mut search), SnapshotUpdate::Wall { avatars_changed: true });
+        assert_eq!(
+            sync_snapshot(&shared, &mut view, true, &mut search),
+            SnapshotUpdate::Wall {
+                avatars_changed: true
+            }
+        );
         assert_eq!(medal::MEDAL_CLONES.get(), 128);
         assert_eq!(view.medals[0].anchor, 1000);
         assert_eq!(view.medals[127].anchor, 1127);
@@ -2821,24 +4074,44 @@ mod tests {
             state.uid = 8;
             state.rows_changed();
         }
-        assert_eq!(sync_snapshot(&shared, &mut view, true, &mut search), SnapshotUpdate::Wall { avatars_changed: true });
+        assert_eq!(
+            sync_snapshot(&shared, &mut view, true, &mut search),
+            SnapshotUpdate::Wall {
+                avatars_changed: true
+            }
+        );
         assert_eq!(medal::MEDAL_CLONES.get(), 128);
         assert_eq!(view.uid, 8);
-        assert!(search.visible(&view, Filter::All, day, "改名主播").is_empty());
+        assert!(search
+            .visible(&view, Filter::All, day, "改名主播")
+            .is_empty());
     }
 
     #[test]
     fn wall_search_tracks_selection_day_and_coalesced_row_changes() {
         // 把勾选、日期、搜索字段和头像变化分别推进，验证合并通知后缓存仍按正确维度失效且不跨字段匹配。
-        use super::{Filter, Medal, SearchCache, SharedMedals, SnapshotUpdate, sync_snapshot};
+        use super::{sync_snapshot, Filter, Medal, SearchCache, SharedMedals, SnapshotUpdate};
         let shared = SharedMedals::default();
         let mut view = MedalState::default();
         let mut search = SearchCache::default();
         *shared.lock().unwrap() = MedalState {
-            uid: 7, selected: [123].into(), medals: vec![
-                Medal { anchor: 123, name: "ÄBC".into(), medal_name: "Fans".into(), feed_day: 42, ..Default::default() },
-                Medal { anchor: 456, room: 899, ..Default::default() },
-            ], ..Default::default()
+            uid: 7,
+            selected: [123].into(),
+            medals: vec![
+                Medal {
+                    anchor: 123,
+                    name: "ÄBC".into(),
+                    medal_name: "Fans".into(),
+                    feed_day: 42,
+                    ..Default::default()
+                },
+                Medal {
+                    anchor: 456,
+                    room: 899,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
         };
         sync_snapshot(&shared, &mut view, false, &mut search);
         assert_eq!(*search.visible(&view, Filter::Selected, 42, ""), [0]);
@@ -2862,7 +4135,12 @@ mod tests {
             state.status = "新的提示".into();
             state.revision += 1;
         }
-        assert_eq!(sync_snapshot(&shared, &mut view, true, &mut search), SnapshotUpdate::Wall { avatars_changed: false });
+        assert_eq!(
+            sync_snapshot(&shared, &mut view, true, &mut search),
+            SnapshotUpdate::Wall {
+                avatars_changed: false
+            }
+        );
         assert_eq!(view.status, "新的提示");
         assert_eq!(*search.visible(&view, Filter::All, 42, "789"), [0]);
         {
@@ -2871,7 +4149,12 @@ mod tests {
             state.medals[0].live = Some(1);
             state.rows_changed();
         }
-        assert_eq!(sync_snapshot(&shared, &mut view, true, &mut search), SnapshotUpdate::Wall { avatars_changed: true });
+        assert_eq!(
+            sync_snapshot(&shared, &mut view, true, &mut search),
+            SnapshotUpdate::Wall {
+                avatars_changed: true
+            }
+        );
         assert_eq!(*search.visible(&view, Filter::Live, 42, "789"), [0]);
         assert_eq!(search.indexed_rows, 2);
         {
@@ -2879,9 +4162,19 @@ mod tests {
             state.uid = 8; // 账号切换，即便长度与版本相同，也要丢弃旧索引。
             state.medals[0].cached_room = None;
         }
-        assert_eq!(sync_snapshot(&shared, &mut view, true, &mut search), SnapshotUpdate::Wall { avatars_changed: true });
+        assert_eq!(
+            sync_snapshot(&shared, &mut view, true, &mut search),
+            SnapshotUpdate::Wall {
+                avatars_changed: true
+            }
+        );
         assert!(search.visible(&view, Filter::Live, 42, "789").is_empty());
-        assert_eq!(sync_snapshot(&shared, &mut view, false, &mut search), SnapshotUpdate::Wall { avatars_changed: true });
+        assert_eq!(
+            sync_snapshot(&shared, &mut view, false, &mut search),
+            SnapshotUpdate::Wall {
+                avatars_changed: true
+            }
+        );
         assert!(search.fields.is_empty());
     }
 
@@ -2906,7 +4199,11 @@ mod tests {
     #[test]
     fn opted_in_entry_requires_saved_hosts_and_respects_the_repeat_guard() {
         // 开关本身不构成自动点赞名单；从未保存、明确空名单都要拒绝，非空名单仍遵守 30 秒入口间隔。
-        let mut state = MedalState { refreshed_at: 1000, auto_like: true, ..Default::default() };
+        let mut state = MedalState {
+            refreshed_at: 1000,
+            auto_like: true,
+            ..Default::default()
+        };
         assert!(!auto_refresh_due(&state, None, 1030));
         state.saved_selection = Some(Default::default());
         assert!(!auto_refresh_due(&state, None, 1030));
@@ -2925,14 +4222,21 @@ mod tests {
             auto_like: true,
             saved_selection: Some(std::sync::Arc::new([7, 8].into())),
             selected: [9].into(),
-            medals: [7, 8, 9].map(|anchor| medal::Medal {
-                anchor, task_day: day,
-                tasks: medal::Tasks {
-                    like: Some(medal::Progress { current: 1, target: 1, done: true }),
+            medals: [7, 8, 9]
+                .map(|anchor| medal::Medal {
+                    anchor,
+                    task_day: day,
+                    tasks: medal::Tasks {
+                        like: Some(medal::Progress {
+                            current: 1,
+                            target: 1,
+                            done: true,
+                        }),
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
-                ..Default::default()
-            }).into(),
+                })
+                .into(),
             ..Default::default()
         };
         assert!(!auto_refresh_due(&state, Some(now), now + 30));
@@ -2943,7 +4247,11 @@ mod tests {
         state.medals[1].task_day = day - 1;
         assert!(auto_refresh_due(&state, None, now));
         state.medals[1].task_day = day;
-        state.medals[1].tasks.like = Some(medal::Progress { current: 0, target: 1, done: false });
+        state.medals[1].tasks.like = Some(medal::Progress {
+            current: 0,
+            target: 1,
+            done: false,
+        });
         assert!(auto_refresh_due(&state, None, now));
         state.medals[1].tasks.like = None;
         assert!(auto_refresh_due(&state, None, now));
@@ -2995,17 +4303,24 @@ mod tests {
 
     #[test]
     fn auto_danmaku_validates_and_publishes_only_saved_settings() {
-        use super::{CacheChange, SharedMedals, publish_saved};
+        use super::{publish_saved, CacheChange, SharedMedals};
         let state = SharedMedals::default();
         let mut snapshot = state.lock().unwrap().clone();
         assert_eq!(snapshot.auto_danmaku_offline_seconds, 3600);
-        let change = CacheChange::Danmaku { enabled: true, offline_seconds: 900 };
+        let change = CacheChange::Danmaku {
+            enabled: true,
+            offline_seconds: 900,
+        };
         snapshot.last_message = "晚上好".into();
-        assert!(change.save(snapshot.clone(), |_| panic!("未保存名单不能开启")).is_err());
+        assert!(change
+            .save(snapshot.clone(), |_| panic!("未保存名单不能开启"))
+            .is_err());
         snapshot.saved_selection = Some(std::sync::Arc::new([7].into()));
         *state.lock().unwrap() = snapshot.clone();
         snapshot.last_message = "  ".into();
-        assert!(change.save(snapshot.clone(), |_| panic!("空弹幕不能开启")).is_err());
+        assert!(change
+            .save(snapshot.clone(), |_| panic!("空弹幕不能开启"))
+            .is_err());
         snapshot.last_message = "早上好".into();
         let failed = change.save(snapshot.clone(), |_| anyhow::bail!("写入失败"));
         assert!(publish_saved(&state, change, failed).is_err());
@@ -3027,7 +4342,7 @@ mod tests {
 
     #[test]
     fn failed_clear_keeps_observations_for_the_next_save() {
-        use super::{CacheChange, SharedMedals, publish_saved};
+        use super::{publish_saved, CacheChange, SharedMedals};
         let state = SharedMedals::default();
         let mut snapshot = medal::preview_state();
         snapshot.medals[0].free = Some(42);
@@ -3048,7 +4363,12 @@ mod tests {
         });
         publish_saved(&state, CacheChange::Selection, saved).unwrap();
         let next = state.lock().unwrap().clone();
-        publish_saved(&state, CacheChange::ClearObservations, CacheChange::ClearObservations.save(next, |_| Ok(()))).unwrap();
+        publish_saved(
+            &state,
+            CacheChange::ClearObservations,
+            CacheChange::ClearObservations.save(next, |_| Ok(())),
+        )
+        .unwrap();
         assert!(state.lock().unwrap().medals[0].free.is_none());
     }
 
@@ -3057,8 +4377,16 @@ mod tests {
         // 分别制造账号不同和持久化基线不同，两种迟到结果都不能把旧设置套入当前内存。
         let state = super::SharedMedals::default();
         for (uid, durable_revision) in [(1, 0), (0, 1)] {
-            let stale = MedalState { uid, durable_revision, sync_details: true, ..Default::default() };
-            let change = super::CacheChange::Options { auto_like: false, sync_details: true };
+            let stale = MedalState {
+                uid,
+                durable_revision,
+                sync_details: true,
+                ..Default::default()
+            };
+            let change = super::CacheChange::Options {
+                auto_like: false,
+                sync_details: true,
+            };
             let error = super::publish_saved(&state, change, Ok(stale)).unwrap_err();
             assert!(error.is::<super::SavedNotApplied>());
             assert!(!state.lock().unwrap().sync_details);
@@ -3078,10 +4406,14 @@ mod tests {
             std::fs::create_dir(&path).unwrap();
             Self(path)
         }
-        fn path(&self) -> &std::path::Path { &self.0 }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
     }
     impl Drop for SaveTestDir {
-        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     fn save_racing_fixture() -> (super::SharedMedals, crate::api::Api, std::time::Instant) {
@@ -3094,24 +4426,55 @@ mod tests {
         let day = medal::beijing_day(now);
         let old = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
         let mut state = MedalState {
-            uid: 7, account: "tester".into(), refreshed_at: now,
+            uid: 7,
+            account: "tester".into(),
+            refreshed_at: now,
             selected: [11, 12].into_iter().collect(),
             saved_selection: Some(Arc::new([11].into_iter().collect())),
-            auto_like: true, sync_details: false,
+            auto_like: true,
+            sync_details: false,
             medals: vec![
                 medal::Medal {
-                    anchor: 11, room: 101, name: "甲".into(), live: Some(0), live_at: Some(old),
-                    tasks: medal::Tasks { like: Some(medal::Progress { current: 1, target: 2, done: false }), ..Default::default() },
-                    detail_verified: true, free: Some(42), free_day: day, feed_day: day, today_feed: 7,
-                    task_day: day, note: "已核对".into(), ..Default::default()
+                    anchor: 11,
+                    room: 101,
+                    name: "甲".into(),
+                    live: Some(0),
+                    live_at: Some(old),
+                    tasks: medal::Tasks {
+                        like: Some(medal::Progress {
+                            current: 1,
+                            target: 2,
+                            done: false,
+                        }),
+                        ..Default::default()
+                    },
+                    detail_verified: true,
+                    free: Some(42),
+                    free_day: day,
+                    feed_day: day,
+                    today_feed: 7,
+                    task_day: day,
+                    note: "已核对".into(),
+                    ..Default::default()
                 },
                 medal::Medal {
-                    anchor: 12, room: 102, name: "乙".into(), live: Some(0), live_at: Some(old),
-                    detail_verified: true, free: Some(9), free_day: day, today_feed: 3,
-                    task_day: day, note: "稍后核对".into(), ..Default::default()
+                    anchor: 12,
+                    room: 102,
+                    name: "乙".into(),
+                    live: Some(0),
+                    live_at: Some(old),
+                    detail_verified: true,
+                    free: Some(9),
+                    free_day: day,
+                    today_feed: 3,
+                    task_day: day,
+                    note: "稍后核对".into(),
+                    ..Default::default()
                 },
             ],
-            status: "旧状态".into(), running: false, paused: false,
+            status: "旧状态".into(),
+            running: false,
+            paused: false,
             ..Default::default()
         };
         state.rows_changed();
@@ -3124,9 +4487,14 @@ mod tests {
     }
 
     // 在写盘回调返回前真实推进工作台观测，复现保存中途 merge_monitor 的时序。
-    fn save_with_live_merge(change: super::CacheChange)
-        -> (SaveTestDir, MedalState, serde_json::Value, std::time::Instant)
-    {
+    fn save_with_live_merge(
+        change: super::CacheChange,
+    ) -> (
+        SaveTestDir,
+        MedalState,
+        serde_json::Value,
+        std::time::Instant,
+    ) {
         let dir = SaveTestDir::new("live-merge");
         let (state, api, observed_at) = save_racing_fixture();
         let snapshot = state.lock().unwrap().clone();
@@ -3139,17 +4507,31 @@ mod tests {
                 assert_eq!(current.medals[0].live_at, Some(observed_at));
                 assert_eq!(current.medals[1].live, Some(0));
                 assert!(current.revision > old_revision);
-                assert_eq!(current.durable_revision, durable_revision, "实时观测合并不得推进持久化修订");
+                assert_eq!(
+                    current.durable_revision, durable_revision,
+                    "实时观测合并不得推进持久化修订"
+                );
             }
             medal::save_cache_to(candidate, dir.path())
         });
-        let raw = crate::database::medal(dir.path(), 7).unwrap().expect("写盘返回 Ok 时数据库必须已有缓存");
+        let raw = crate::database::medal(dir.path(), 7)
+            .unwrap()
+            .expect("写盘返回 Ok 时数据库必须已有缓存");
         let disk: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-        let success = super::publish_saved(&state, change, result).expect("实时观测更新期间完成的保存仍应成功套用");
+        let success = super::publish_saved(&state, change, result)
+            .expect("实时观测更新期间完成的保存仍应成功套用");
         assert_eq!(success, change.success());
         let current = state.lock().unwrap().clone();
-        assert_eq!(current.medals[0].live, Some(1), "已保存的新快照不能覆盖保存期间到达的 live");
-        assert_eq!(current.medals[0].live_at, Some(observed_at), "实时观测时间戳必须保留");
+        assert_eq!(
+            current.medals[0].live,
+            Some(1),
+            "已保存的新快照不能覆盖保存期间到达的 live"
+        );
+        assert_eq!(
+            current.medals[0].live_at,
+            Some(observed_at),
+            "实时观测时间戳必须保留"
+        );
         assert_eq!(current.medals[1].live, Some(0));
         assert_eq!(current.durable_revision, durable_revision + 1);
         (dir, current, disk, observed_at)
@@ -3158,17 +4540,29 @@ mod tests {
     #[test]
     fn options_saved_during_live_merge_apply_to_memory_and_disk() {
         use super::CacheChange;
-        let change = CacheChange::Options { auto_like: false, sync_details: true };
+        let change = CacheChange::Options {
+            auto_like: false,
+            sync_details: true,
+        };
         let (_dir, current, disk, _) = save_with_live_merge(change);
-        assert_eq!(change.success(), "已保存当前账号的勋章墙设置，下次进入或刷新时生效");
+        assert_eq!(
+            change.success(),
+            "已保存当前账号的勋章墙设置，下次进入或刷新时生效"
+        );
         assert!(!current.auto_like && current.sync_details);
         assert_eq!(disk["auto_like"].as_bool(), Some(false));
         assert_eq!(disk["sync_details"].as_bool(), Some(true));
         // 磁盘保留的是整墙快照；同一份可持久化观测与内存一致，只有被明确视为临时的 live 不同。
         assert_eq!(disk["medals"][0]["live"], 0);
         assert_eq!(disk["medals"][0]["free"].as_u64(), current.medals[0].free);
-        assert_eq!(disk["medals"][0]["today_feed"].as_u64(), Some(current.medals[0].today_feed));
-        assert_eq!(disk["medals"][1]["note"].as_str(), Some(current.medals[1].note.as_str()));
+        assert_eq!(
+            disk["medals"][0]["today_feed"].as_u64(),
+            Some(current.medals[0].today_feed)
+        );
+        assert_eq!(
+            disk["medals"][1]["note"].as_str(),
+            Some(current.medals[1].note.as_str())
+        );
     }
 
     #[test]
@@ -3177,7 +4571,13 @@ mod tests {
         let (_dir, current, disk, _) = save_with_live_merge(CacheChange::Selection);
         assert_eq!(CacheChange::Selection.success(), "已保存该账号的主播选择");
         assert_eq!(
-            current.saved_selection.as_deref().unwrap().iter().copied().collect::<Vec<_>>(),
+            current
+                .saved_selection
+                .as_deref()
+                .unwrap()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
             [11, 12]
         );
         assert!(current.auto_like && current.auto_like_enabled());
@@ -3191,7 +4591,9 @@ mod tests {
     fn clearing_observations_during_live_merge_clears_both_and_keeps_live() {
         use super::CacheChange;
         let (_dir, current, disk, _) = save_with_live_merge(CacheChange::ClearObservations);
-        assert!(CacheChange::ClearObservations.success().starts_with("已清除本账号的本地观测"));
+        assert!(CacheChange::ClearObservations
+            .success()
+            .starts_with("已清除本账号的本地观测"));
         assert!(current.auto_like && !current.sync_details);
         for row in &current.medals {
             assert_eq!(row.free, None);
@@ -3200,12 +4602,22 @@ mod tests {
         }
         for row in disk["medals"].as_array().unwrap() {
             assert!(row["free"].is_null());
-            assert_eq!((row["free_day"].as_u64(), row["feed_day"].as_u64(), row["task_day"].as_u64()), (Some(0), Some(0), Some(0)));
+            assert_eq!(
+                (
+                    row["free_day"].as_u64(),
+                    row["feed_day"].as_u64(),
+                    row["task_day"].as_u64()
+                ),
+                (Some(0), Some(0), Some(0))
+            );
             assert_eq!(row["note"], "");
         }
         assert_eq!(disk["auto_like"].as_bool(), Some(true));
         assert_eq!(current.medals[0].live, Some(1));
-        assert_eq!(current.medals[0].task_day, 0, "清除后的任务日不能被旧快照恢复");
+        assert_eq!(
+            current.medals[0].task_day, 0,
+            "清除后的任务日不能被旧快照恢复"
+        );
     }
 
     #[test]
@@ -3213,14 +4625,21 @@ mod tests {
         use super::{CacheChange, SavedNotApplied};
         let dir = SaveTestDir::new("reloaded");
         let (state, _api, _) = save_racing_fixture();
-        let change = CacheChange::Options { auto_like: false, sync_details: true };
+        let change = CacheChange::Options {
+            auto_like: false,
+            sync_details: true,
+        };
         let snapshot = state.lock().unwrap().clone();
         let saved = change.save(snapshot, |candidate| {
             {
                 // 写盘期间同一账号的整墙被重新加载：持久化内容变化并推进 durable_revision。
                 let mut current = state.lock().unwrap();
                 current.medals = vec![medal::Medal {
-                    anchor: 99, room: 999, name: "新墙".into(), live: Some(1), ..Default::default()
+                    anchor: 99,
+                    room: 999,
+                    name: "新墙".into(),
+                    live: Some(1),
+                    ..Default::default()
                 }];
                 current.selected = [99].into();
                 current.saved_selection = Some(std::sync::Arc::new([99].into()));
@@ -3231,17 +4650,29 @@ mod tests {
             medal::save_cache_to(candidate, dir.path())
         });
         // 磁盘提交已成功，不能把“未套用”伪装为没有落盘。
-        let disk: serde_json::Value = serde_json::from_slice(&crate::database::medal(dir.path(), 7).unwrap().unwrap()).unwrap();
-        assert_eq!((disk["auto_like"].as_bool(), disk["sync_details"].as_bool()), (Some(false), Some(true)));
+        let disk: serde_json::Value =
+            serde_json::from_slice(&crate::database::medal(dir.path(), 7).unwrap().unwrap())
+                .unwrap();
+        assert_eq!(
+            (disk["auto_like"].as_bool(), disk["sync_details"].as_bool()),
+            (Some(false), Some(true))
+        );
         let error = super::publish_saved(&state, change, saved).unwrap_err();
         assert!(error.is::<SavedNotApplied>());
         let notice = error.to_string();
-        assert!(notice.contains("已保存到本机") && notice.contains("勋章墙已重新加载") && notice.contains("未套用到当前界面"));
+        assert!(
+            notice.contains("已保存到本机")
+                && notice.contains("勋章墙已重新加载")
+                && notice.contains("未套用到当前界面")
+        );
         {
             let current = state.lock().unwrap();
             assert_eq!(current.medals.len(), 1);
             assert_eq!(current.medals[0].anchor, 99);
-            assert!(current.auto_like && !current.sync_details, "重载后的新墙与新偏好不能被旧保存覆盖");
+            assert!(
+                current.auto_like && !current.sync_details,
+                "重载后的新墙与新偏好不能被旧保存覆盖"
+            );
         }
         // 账号切换同样不能静默套用旧账号的偏好。
         let snapshot = state.lock().unwrap().clone();
@@ -3253,7 +4684,9 @@ mod tests {
         }
         let error = super::publish_saved(&state, change, saved).unwrap_err();
         assert!(error.is::<SavedNotApplied>());
-        assert!(error.to_string().contains("账号已切换") && error.to_string().contains("已保存到本机"));
+        assert!(
+            error.to_string().contains("账号已切换") && error.to_string().contains("已保存到本机")
+        );
         let current = state.lock().unwrap();
         assert_eq!(current.uid, 8);
         assert!(!current.sync_details);
@@ -3263,10 +4696,21 @@ mod tests {
     fn monitored_title_requires_a_running_monitor_and_matching_live_room() {
         // 监控必须正在运行且房间号精确匹配，历史标题、来源短号和已下播房间都不能充当当前标题。
         use crate::model::{RoomSnapshot, View};
-        let mut view = View { running: true, rooms: vec![RoomSnapshot {
-            id: 42, source: 7, title: "  晚间直播  ".into(), live: Some(1), ..Default::default()
-        }], ..Default::default() };
-        assert_eq!(super::monitored_title(&view, 42, 9).as_deref(), Some("晚间直播"));
+        let mut view = View {
+            running: true,
+            rooms: vec![RoomSnapshot {
+                id: 42,
+                source: 7,
+                title: "  晚间直播  ".into(),
+                live: Some(1),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::monitored_title(&view, 42, 9).as_deref(),
+            Some("晚间直播")
+        );
         assert_eq!(super::monitored_title(&view, 7, 9), None);
         view.running = false;
         assert_eq!(super::monitored_title(&view, 42, 9), None);
@@ -3283,17 +4727,32 @@ mod tests {
         // 标题缺省先显示占位，监控读数可补缺；墙中明确取得的标题优先，悬停路径无需另发网络请求。
         use super::{Medal, MedalPanel, Shared};
         let logs = Shared::default();
-        let mut medal = Medal { anchor: 9, room: 42, live: Some(1), name: "星河".into(), ..Default::default() };
+        let mut medal = Medal {
+            anchor: 9,
+            room: 42,
+            live: Some(1),
+            name: "星河".into(),
+            ..Default::default()
+        };
         let hint = |row: &Medal| MedalPanel::medal_room_hint(row, false, &logs);
         assert_eq!(hint(&medal), "暂无标题\n打开 星河 的直播间");
         {
             let mut view = logs.lock().unwrap();
             view.running = true;
-            view.rooms.push(crate::model::RoomSnapshot { id: 42, live: Some(1), title: "监控标题".into(), ..Default::default() });
+            view.rooms.push(crate::model::RoomSnapshot {
+                id: 42,
+                live: Some(1),
+                title: "监控标题".into(),
+                ..Default::default()
+            });
         }
         assert_eq!(hint(&medal), "监控标题\n打开 星河 的直播间");
         logs.lock().unwrap().rooms.push(crate::model::RoomSnapshot {
-            id: 42, anchor: 10, live: Some(1), title: "另一位主播".into(), ..Default::default()
+            id: 42,
+            anchor: 10,
+            live: Some(1),
+            title: "另一位主播".into(),
+            ..Default::default()
         });
         assert_eq!(hint(&medal), "暂无标题\n打开 星河 的直播间");
         logs.lock().unwrap().rooms[1].anchor = 9;
@@ -3309,11 +4768,25 @@ mod tests {
         // 离线主播仍可查询并跳转；历史号码只影响链接提示，预览模式始终给出不打开外部房间的说明。
         use super::{Medal, MedalPanel, Shared};
         let logs = Shared::default();
-        let mut row = Medal { anchor: 9, name: "星河".into(), live: Some(0), ..Default::default() };
-        assert_eq!(MedalPanel::medal_room_hint(&row, false, &logs), "点击查询房间号并打开直播间");
+        let mut row = Medal {
+            anchor: 9,
+            name: "星河".into(),
+            live: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            MedalPanel::medal_room_hint(&row, false, &logs),
+            "点击查询房间号并打开直播间"
+        );
         row.cached_room = Some(88);
-        assert_eq!(MedalPanel::medal_room_hint(&row, false, &logs), "打开 星河 的直播间");
-        assert_eq!(MedalPanel::medal_room_hint(&row, true, &logs), "示例预览不打开外部直播间");
+        assert_eq!(
+            MedalPanel::medal_room_hint(&row, false, &logs),
+            "打开 星河 的直播间"
+        );
+        assert_eq!(
+            MedalPanel::medal_room_hint(&row, true, &logs),
+            "示例预览不打开外部直播间"
+        );
     }
 
     #[test]
@@ -3329,7 +4802,10 @@ mod tests {
         medal.room = 42;
         medal.name = "星河".into();
         medal.room_title = "  ".into();
-        assert_eq!(MedalPanel::medal_room_hint(&medal, false, &logs), "打开 星河 的直播间");
+        assert_eq!(
+            MedalPanel::medal_room_hint(&medal, false, &logs),
+            "打开 星河 的直播间"
+        );
         medal.room_title = " 晚间直播 ".into();
         assert_eq!(
             MedalPanel::medal_room_hint(&medal, false, &logs),

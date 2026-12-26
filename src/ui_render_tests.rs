@@ -23,6 +23,29 @@ thread_local! {
     pub(super) static MEDAL_ACTUAL_VIEWPORT: Cell<bool> = const { Cell::new(false) };
 }
 
+// 从刚关闭的详情返回，只移动鼠标到另一行再按键，不借助单击设置焦点。
+pub(super) fn activate_another_row(
+    position: gpui_kit::Point<Pixels>,
+    key: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use gpui_kit::{KeyDownEvent, KeyUpEvent, Keystroke, MouseMoveEvent, PlatformInput};
+    let keystroke = Keystroke::parse(key).unwrap();
+    for input in [
+        PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: keystroke.clone(), is_held: false, prefer_character_input: false,
+        }),
+        PlatformInput::KeyUp(KeyUpEvent { keystroke }),
+    ] {
+        window.dispatch_event(input, cx);
+        window.refresh();
+        window.draw(cx).clear(cx);
+    }
+    assert!(window.has_active_dialog(cx), "{key} 应能打开悬停行详情");
+}
+
 // 通过真实输入分派区分标题拖选与点击，并核实退出确认不会丢弃尚未关闭的详情弹窗。
 fn check_record_dialog(
     app: &Entity<LotteryApp>,
@@ -137,6 +160,23 @@ fn check_record_dialog(
     });
     window.close_dialog(cx);
     // 隐藏窗口没有持续绘制，手动绘制关闭首帧以启动退出动画。
+    window.refresh();
+    window.draw(cx).clear(cx);
+    let ui = app.read(cx);
+    let state = &ui.record_scroll.state;
+    let columns = ui.panels.history.len().div_ceil(state.item_count());
+    let next_id = ui.panels.history[columns].record.id.to_string();
+    assert_ne!(next_id, record_id);
+    let next = state.bounds_for_item(1).expect("应能看到第二行");
+    let position = next.origin + (start - first_row.origin);
+    assert!(viewport.contains(&position));
+    activate_another_row(position, "space", window, cx);
+    let raw = window.debug_a11y_tree_json().unwrap();
+    let tree: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(tree["nodes"].as_object().unwrap().values()
+        .any(|node| node["aria"]["value"].as_str() == Some(next_id.as_str())),
+        "{mode:?} 空格应打开第二行记录 {next_id}，而非 {record_id}");
+    window.close_dialog(cx);
     window.refresh();
     window.draw(cx).clear(cx);
 }

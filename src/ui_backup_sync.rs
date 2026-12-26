@@ -30,6 +30,7 @@ pub(in crate::ui) struct BackupSync {
     pub conflicts: Vec<Conflict>,
     pub conflict_count: usize,
     pub conflict_page: usize,
+    paging_conflicts: bool,
 }
 impl BackupSync {
     pub fn new(preview: bool, window: &mut Window, cx: &mut Context<LotteryApp>) -> Self {
@@ -68,6 +69,7 @@ impl BackupSync {
             conflicts: Vec::new(),
             conflict_count: 0,
             conflict_page: 0,
+            paging_conflicts: false,
         }
     }
     pub fn options(&self) -> Result<Options> {
@@ -78,14 +80,21 @@ impl BackupSync {
 }
 impl LotteryApp {
     fn sync_disabled(&self, cx: &App) -> bool {
+        self.backup_sync.paging_conflicts || self.sync_controls_disabled(cx)
+    }
+
+    // 翻页仍占用备份互斥锁，但不把整个同步面板切换成「备份中」。
+    fn sync_controls_disabled(&self, cx: &App) -> bool {
+        let gate = self.data_directory_gate(cx);
         self.preview
             || self.exiting
-            || self.data_directory_gate(cx).backup_controls_blocked()
+            || gate.restore_pending_or_busy()
+            || (gate.backup && !self.backup_sync.paging_conflicts)
             || self.backup_sync.waiting
             || self.backup_sync.poisoned
     }
     pub(super) fn backup_sync_controls(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let disabled = self.sync_disabled(cx);
+        let disabled = self.sync_controls_disabled(cx);
         let dirty = self.backup_sync.saved.as_ref() != Some(&self.backup_sync.draft);
         let options = [
             (
@@ -141,6 +150,9 @@ impl LotteryApp {
                         .accessibility_label(label)
                         .disabled(disabled || self.backup_sync.load_error.is_some())
                         .on_click(cx.listener(move |ui, value, _, cx| {
+                            if ui.sync_disabled(cx) || ui.backup_sync.load_error.is_some() {
+                                return;
+                            }
                             match name {
                                 "records" => ui.backup_sync.draft.records = *value,
                                 "medals" => ui.backup_sync.draft.medals = *value,
@@ -221,6 +233,9 @@ impl LotteryApp {
                                 .label("取消本机应用")
                                 .disabled(disabled)
                                 .on_click(cx.listener(|ui, _, _, cx| {
+                                    if ui.sync_disabled(cx) {
+                                        return;
+                                    }
                                     ui.backup_sync.prepared = None;
                                     cx.notify();
                                 })),
@@ -235,11 +250,13 @@ impl LotteryApp {
         }
         controls = controls
             .child(
-                text(if self.backup_sync.busy {
-                    "备份/同步任务进行中，请等待…".into()
-                } else {
-                    self.backup_sync.message.clone()
-                })
+                text(
+                    if self.backup_sync.busy && !self.backup_sync.paging_conflicts {
+                        "备份/同步任务进行中，请等待…".into()
+                    } else {
+                        self.backup_sync.message.clone()
+                    },
+                )
                 .text_xs()
                 .text_color(if self.backup_sync.failed {
                     p.danger
@@ -304,6 +321,9 @@ impl LotteryApp {
                                     .label("选用甲，保留冲突历史")
                                     .disabled(disabled)
                                     .on_click(cx.listener(move |ui, _, _, cx| {
+                                        if ui.sync_disabled(cx) {
+                                            return;
+                                        }
                                         ui.backup_sync.prepared =
                                             Some(Plan::Resolve(left.clone(), false));
                                         ui.begin_backup_sync_apply(cx);
@@ -314,6 +334,9 @@ impl LotteryApp {
                                     .label("选用乙，保留冲突历史")
                                     .disabled(disabled)
                                     .on_click(cx.listener(move |ui, _, _, cx| {
+                                        if ui.sync_disabled(cx) {
+                                            return;
+                                        }
                                         ui.backup_sync.prepared =
                                             Some(Plan::Resolve(right.clone(), true));
                                         ui.begin_backup_sync_apply(cx);
@@ -625,6 +648,8 @@ impl LotteryApp {
         if self.sync_disabled(cx) {
             return;
         }
+        self.backup_sync.paging_conflicts =
+            page != self.backup_sync.conflict_page && !self.backup_sync.conflicts.is_empty();
         self.backup_sync.busy = true;
         let task = cx
             .background_executor()
@@ -633,11 +658,13 @@ impl LotteryApp {
             let result = task.await;
             let _ = weak.update(cx, |ui, cx| {
                 ui.backup_sync.busy = false;
+                ui.backup_sync.paging_conflicts = false;
                 match result {
                     Ok((rows, total)) => {
                         ui.backup_sync.conflicts = rows;
                         ui.backup_sync.conflict_count = total;
-                        ui.backup_sync.conflict_page = page;
+                        // 与数据库的末页夹紧规则一致，冲突数缩减后仍能正常返回。
+                        ui.backup_sync.conflict_page = page.min(total.saturating_sub(1) / 8);
                     }
                     Err(e) => {
                         ui.backup_sync.message = format!("读取冲突失败：{e:#}");
@@ -648,7 +675,9 @@ impl LotteryApp {
             });
         })
         .detach();
-        cx.notify();
+        if !self.backup_sync.paging_conflicts {
+            cx.notify();
+        }
     }
 }
 fn recovery_lock_reason(result: &Result<sync::Summary>, check: Result<()>) -> Option<String> {

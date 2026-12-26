@@ -22,6 +22,16 @@ struct Filter {
     page: usize,
 }
 
+impl Filter {
+    fn turns_page(&self, other: &Self) -> bool {
+        self.page != other.page
+            && self.kind == other.kind
+            && self.category == other.category
+            && self.progress == other.progress
+            && self.keyword == other.keyword
+    }
+}
+
 struct Prize {
     // 账号别名为该账号在本库最早的中奖序号，不展示 UID，也不用别名查库或写入。
     alias: i64,
@@ -296,14 +306,17 @@ fn prize_name(r: &Record) -> String {
 }
 
 impl LotteryApp {
-    fn prizes_active(&self) -> bool {
+    fn prizes_available(&self) -> bool {
         self.page == Page::Tools
             && self.tools_tab == 7
             && !self.ui_suspended
             && !self.preview
             && !self.exiting
-            && !self.prizes.loading
             && !self.claim_saving
+    }
+
+    fn prizes_active(&self) -> bool {
+        self.prizes_available() && !self.prizes.loading
     }
 
     fn load_prizes(&mut self, filter: Filter, cx: &mut Context<Self>) {
@@ -311,14 +324,19 @@ impl LotteryApp {
             return;
         };
         let state = &mut self.prizes;
-        if state.filter != filter {
-            state.scroll.set_offset(Default::default());
+        let turning = state.list.is_some() && state.filter.turns_page(&filter);
+        if !turning {
+            if state.filter != filter {
+                state.scroll.set_offset(Default::default());
+            }
+            state.filter = filter.clone();
+            state.list = None;
         }
-        state.filter = filter.clone();
+        let requested = filter.page;
         state.loading = true;
         state.error = None;
         state.refresh_after_dialog = false;
-        state.generation = Rc::new(());
+        // 在途操作由 loading 拦截；换页完成后再让旧页绘制的所有回调失效。
         let generation = state.generation.clone();
         let task = cx.background_executor().spawn(async move {
             let result = database::read_only(&store::dir()).and_then(|db| read_page(&db, &filter));
@@ -332,6 +350,10 @@ impl LotteryApp {
                     return;
                 }
                 state.loading = false;
+                state.generation = Rc::new(());
+                if turning {
+                    state.scroll.set_offset(Default::default());
+                }
                 match result {
                     Ok(list) => {
                         state.filter.page = list.page;
@@ -339,6 +361,7 @@ impl LotteryApp {
                     }
                     Err(e) => {
                         state.list = None;
+                        state.filter.page = requested;
                         state.error = Some(format!("台账读取失败，请刷新重试：{e}"));
                     }
                 }
@@ -346,7 +369,9 @@ impl LotteryApp {
             });
         })
         .detach();
-        cx.notify();
+        if !turning {
+            cx.notify();
+        }
     }
 
     fn search_prizes(&mut self, mut filter: Filter, cx: &mut Context<Self>) {
@@ -390,7 +415,9 @@ impl LotteryApp {
             self.load_prizes(self.prizes.filter.clone(), cx);
         }
         let state = &self.prizes;
-        let disabled = blocked || !self.prizes_active();
+        // 有旧页时避免搜索、筛选和行按钮集体变灰；实际读写仍须通过 prizes_active。
+        let loading = state.loading && state.list.is_none();
+        let disabled = blocked || !self.prizes_available() || loading;
         let mut content = div().flex().flex_col().gap_3().pr_3()
             .child(text("中奖奖品 · 本机所有账号").font_weight(FontWeight::SEMIBOLD).flex_shrink_0())
             .child(text("账号代号为该账号在本库首条中奖记录的序号。标记仅供核对，不发起领奖；到账以官方记录为准。")
@@ -520,7 +547,7 @@ impl LotteryApp {
             );
         if blocked {
             content = content.child(text("恢复数据库期间暂停查看台账。"));
-        } else if state.loading {
+        } else if loading {
             content = content.child(text("正在读取中奖台账…"));
         } else {
             if let Some(error) = &state.error {
@@ -770,6 +797,26 @@ mod tests {
             updated: 2,
             info: Default::default(),
         }
+    }
+
+    #[test]
+    fn only_same_listing_paging_keeps_the_previous_snapshot() {
+        let current = Filter {
+            kind: Some("anchor"),
+            category: Some("实物"),
+            progress: Some("待处理"),
+            keyword: "奖品".into(),
+            page: 1,
+        };
+        let mut next = current.clone();
+        assert!(!current.turns_page(&next));
+        next.page = 2;
+        assert!(current.turns_page(&next) && next.turns_page(&current));
+        next.keyword = "主播".into();
+        assert!(!current.turns_page(&next));
+        next.keyword = current.keyword.clone();
+        next.progress = None;
+        assert!(!current.turns_page(&next));
     }
 
     #[test]

@@ -108,6 +108,25 @@ impl Panel {
         true
     }
 
+    fn show_loading(&self) -> bool {
+        self.busy && (self.selected.is_some() || self.list.is_none())
+    }
+
+    fn begin_load(&mut self, filter: Option<Stage>, page: usize, saved: bool) {
+        self.busy = true;
+        self.error = None;
+        if self.selected.is_none() {
+            if self.filter == filter && self.page != page && self.list.is_some() {
+                return; // 同一列表翻页：保留页码、已保存提示与滚动位置，直至新页返回。
+            }
+            self.list = None;
+            self.filter = filter;
+            self.page = page;
+            self.scroll.set_offset(Default::default());
+        }
+        self.saved = saved;
+    }
+
     // 成功后丢弃编辑基线；列表入口要求按原筛选和页码重新查询，直接入口保留记录身份供继续编辑。
     // 返回值只表示是否需刷新列表，失败时必须留住原草稿而不是重读覆盖。
     fn finish_save(&mut self, result: Result<()>) -> Option<(Option<Stage>, usize)> {
@@ -204,7 +223,7 @@ pub(in crate::ui) fn open(
         }
         if let Some(message) = &panel.error {
             body = body.child(text(message.clone()).text_color(p.danger));
-        } else if panel.busy {
+        } else if panel.show_loading() {
             body = body.child(text("正在读取中奖记录…").text_color(p.muted));
         } else if let Some(list) = &panel.list {
             if list.rows.is_empty() {
@@ -238,7 +257,7 @@ pub(in crate::ui) fn open(
 }
 
 // 单个弹窗一次只受理一个请求。弱引用防止已关闭弹窗的结果影响下一次打开。
-// 查询列表时清掉旧页并回顶部；查询选中记录时保留原页和滚动，以便取消编辑原位返回。
+// 同筛选翻页时保留旧快照；其他列表查询清页回顶部。单条读取保留原页供取消时返回。
 // 数据库可能夹紧页码，必须接受返回页号，不能继续显示请求中已不存在的末页。
 fn load(
     state: &Handle,
@@ -273,18 +292,13 @@ fn start_load(
     if panel.busy || panel.editor.is_some() {
         return;
     }
-    panel.busy = true;
-    panel.saved = saved;
-    panel.error = None;
+    panel.begin_load(filter, page, saved);
     let selected = panel.selected.clone();
-    if selected.is_none() {
-        panel.list = None;
-        panel.filter = filter;
-        panel.page = page;
-        panel.scroll.set_offset(point(px(0.), px(0.)));
-    }
+    let show_loading = panel.show_loading();
     drop(panel);
-    window.refresh();
+    if show_loading {
+        window.refresh();
+    }
     let target = Rc::downgrade(state);
     let task = cx.background_executor().spawn(async move {
         let result = match selected {
@@ -305,13 +319,23 @@ fn start_load(
             let _ = cx.update(|window, cx| {
                 let mut panel = state.borrow_mut();
                 panel.busy = false;
+                panel.saved = saved;
+                if panel.selected.is_none() {
+                    panel.scroll.set_offset(Default::default());
+                }
                 match result {
                     Ok(Loaded::List(list)) => {
                         panel.page = list.page;
                         panel.list = Some(list);
                     }
                     Ok(Loaded::One(entry)) => panel.editor = Some(Editor::new(*entry, window, cx)),
-                    Err(err) => panel.error = Some(format!("读取失败，请重试。{err}")),
+                    Err(err) => {
+                        if panel.selected.is_none() {
+                            panel.list = None;
+                            panel.page = page;
+                        }
+                        panel.error = Some(format!("读取失败，请重试。{err}"));
+                    }
                 }
                 window.refresh();
             });
@@ -404,7 +428,7 @@ fn filters(state: &Handle, panel: &Panel, host: ClaimsHost) -> Div {
             Button::new(("claim-filter", i))
                 .small()
                 .label(label(stage))
-                .disabled(panel.busy)
+                .disabled(panel.show_loading())
                 .when(stage == panel.filter, |b| b.primary())
                 .on_click(move |_, window, cx| load(&state, &host, stage, 0, false, window, cx))
         }))
@@ -420,7 +444,7 @@ fn list_footer(state: &Handle, panel: &Panel, p: Palette, host: ClaimsHost) -> D
         Button::new(id)
             .small()
             .label(title)
-            .disabled(panel.busy || disabled)
+            .disabled(panel.show_loading() || disabled)
             .on_click(move |_, w, cx| load(&state, &host, filter, next, false, w, cx))
     };
     let mut footer = row().gap_2().flex_wrap();
@@ -722,6 +746,28 @@ pub(in crate::ui) fn check_restore_rejects_reads(
 #[cfg(test)]
 mod tests {
     use super::{Claim, ClaimPage, Entry, Panel, Record, Stage};
+
+    #[test]
+    fn page_turn_keeps_the_claim_list_but_changing_filter_does_not() {
+        let mut panel = Panel {
+            page: 1,
+            saved: true,
+            list: Some(ClaimPage {
+                page: 1,
+                total: 13,
+                rows: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        panel.begin_load(None, 0, false);
+        assert!(panel.busy && !panel.show_loading() && panel.saved);
+        assert_eq!(panel.page, 1);
+        assert_eq!(panel.list.as_ref().unwrap().total, 13);
+        panel.busy = false;
+        panel.begin_load(Some(Stage::Waiting), 0, false);
+        assert!(panel.show_loading() && !panel.saved && panel.list.is_none());
+        assert_eq!((panel.filter, panel.page), (Some(Stage::Waiting), 0));
+    }
 
     #[test]
     fn cancel_returns_to_original_page_or_closes_direct_entry_unless_saving() {
