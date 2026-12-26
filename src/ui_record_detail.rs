@@ -324,12 +324,10 @@ fn winner_panel(
             .when(!mine, |d| d.hover(|style| style.bg(p.soft)))
             .into_any_element()
     });
-    panel.child(with_vertical_scrollbar(
-        "winner-list",
-        "winner-scrollbar",
-        &rows.state,
-        list,
-    ).child(crate::ui_scroll::viewport_corners(None)))
+    panel.child(
+        with_vertical_scrollbar("winner-list", "winner-scrollbar", &rows.state, list)
+            .child(crate::ui_scroll::viewport_corners(None)),
+    )
 }
 
 #[cfg(test)]

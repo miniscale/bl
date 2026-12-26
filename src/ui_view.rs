@@ -38,7 +38,7 @@ mod room_groups;
 #[path = "ui_room_history.rs"]
 mod room_history;
 #[path = "ui_shortcuts.rs"]
-mod shortcuts;
+pub(super) mod shortcuts;
 #[path = "ui_storage.rs"]
 mod storage;
 #[path = "ui_trends.rs"]
@@ -187,7 +187,11 @@ fn room_live_duration_in(
     })
 }
 
-fn room_detail_line(label: &'static str, value: impl Into<SharedString>, p: Palette) -> Stateful<Div> {
+fn room_detail_line(
+    label: &'static str,
+    value: impl Into<SharedString>,
+    p: Palette,
+) -> Stateful<Div> {
     let value = value.into();
     #[cfg(test)]
     let sample = format!("{label}={value}");
@@ -575,7 +579,7 @@ fn open_room_detail(
 
 impl LotteryApp {
     /// Resolve room observations here; editable settings are read on each dialog render.
-    fn show_room_detail(
+    pub(super) fn show_room_detail(
         &self,
         seed: crate::model::RoomSnapshot,
         connection: Connection,
@@ -1282,7 +1286,7 @@ impl LotteryApp {
     }
 
     // 定向历史入口在恢复目标页状态之后、首次刷新之前替换筛选，避免旧条件覆盖或先发一次旧查询。
-    fn navigate_with_history(
+    pub(super) fn navigate_with_history(
         &mut self,
         page: Page,
         history: Option<crate::database::Query>,
@@ -1340,8 +1344,9 @@ impl LotteryApp {
             self.clear_history();
             self.history_tools_open[usize::from(page == Page::Ended)] = true;
             self.history_query = query;
+            let search = self.history_query.search.clone();
             self.history_search
-                .update(cx, |input, cx| input.set_value("", window, cx));
+                .update(cx, |input, cx| input.set_value(search, window, cx));
             self.record_scroll = Default::default();
             self.last_record_page = None;
         }
@@ -1383,12 +1388,15 @@ impl LotteryApp {
             (Page::Settings, IconName::Settings2, "偏好设置"),
         ];
         let nav = pages.into_iter().map(|(page, name, label)| {
-            let selected =
-                self.page == page || (page == Page::LogCenter && matches!(self.page, Page::LogArchive | Page::LogNetwork));
+            let selected = self.page == page
+                || (page == Page::LogCenter
+                    && matches!(self.page, Page::LogArchive | Page::LogNetwork));
             // 从侧栏进入日志中心时打开运行动态，工作台的历史入口直达归档。
             let pending_edit = (page == Page::Settings && self.dirty)
-                || (page == Page::Account && [AccountTab::Json, AccountTab::WebDav, AccountTab::Sync]
-                    .into_iter().any(|tab| self.account_tab_changed(tab, cx)));
+                || (page == Page::Account
+                    && [AccountTab::Json, AccountTab::WebDav, AccountTab::Sync]
+                        .into_iter()
+                        .any(|tab| self.account_tab_changed(tab, cx)));
             let count = match page {
                 Page::Dashboard => Some(room_count),
                 Page::Pending => Some(self.panels.pending_count),
@@ -1553,24 +1561,38 @@ impl LotteryApp {
                         }),
                 )
             })
-            .child(scroll_area(
-                "sidebar-navigation",
-                &self.sidebar_scroll,
-                col().gap_1().children(nav.enumerate().map(|(i, button)| {
-                    col()
-                        .gap_0()
-                        .flex_shrink_0()
-                        .when(!short && !collapsed && matches!(i, 0 | 5 | 7), |d| {
-                            let group = match i { 0 => "监控与记录", 5 => "工具", _ => "管理" };
-                            d.child(div().px_3().py_1().text_xs().text_color(p.muted)
-                                .font_weight(FontWeight::MEDIUM).child(group))
-                        })
-                        .when(!short && collapsed && (i == 5 || i == 7), |d| {
-                            d.mt_2().pt_2().border_t_1().border_color(p.line)
-                        })
-                        .child(button)
-                })),
-            ).child(crate::ui_scroll::viewport_corners(Some(p.panel))))
+            .child(
+                scroll_area(
+                    "sidebar-navigation",
+                    &self.sidebar_scroll,
+                    col().gap_1().children(nav.enumerate().map(|(i, button)| {
+                        col()
+                            .gap_0()
+                            .flex_shrink_0()
+                            .when(!short && !collapsed && matches!(i, 0 | 5 | 7), |d| {
+                                let group = match i {
+                                    0 => "监控与记录",
+                                    5 => "工具",
+                                    _ => "管理",
+                                };
+                                d.child(
+                                    div()
+                                        .px_3()
+                                        .py_1()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(group),
+                                )
+                            })
+                            .when(!short && collapsed && (i == 5 || i == 7), |d| {
+                                d.mt_2().pt_2().border_t_1().border_color(p.line)
+                            })
+                            .child(button)
+                    })),
+                )
+                .child(crate::ui_scroll::viewport_corners(Some(p.panel))),
+            )
             .child(
                 row()
                     .id("free-activities")
@@ -1686,6 +1708,15 @@ impl LotteryApp {
                     .when(!narrow, |title| title.text_xl())
                     .font_weight(FontWeight::BOLD)
                     .child(text(self.page.title())),
+            )
+            .child(
+                Button::new("search-everywhere")
+                    .ghost()
+                    .icon(IconName::Search)
+                    .accessibility_label("全局搜索")
+                    .tooltip("搜索页面、设置、房间和历史记录  Ctrl+K")
+                    .disabled(self.exiting)
+                    .on_click(cx.listener(|ui, _, window, cx| ui.focus_search(window, cx))),
             )
             .child(self.inbox_button(p, cx))
             .when(self.page == Page::Dashboard, |header| {
@@ -1851,11 +1882,14 @@ impl LotteryApp {
                 Page::History,
             ),
         ];
-        row()
-            .gap_3()
-            .when(narrow, |row| row.gap_2())
-            .children(metrics.into_iter().enumerate().map(
-                |(index, (title, count, hint, name, page))| {
+        row().gap_3().when(narrow, |row| row.gap_2()).children(
+            self.ui_preferences
+                .dashboard
+                .safe_order()
+                .into_iter()
+                .filter(|&i| self.ui_preferences.dashboard.visible[i])
+                .map(|i| (i, metrics[i]))
+                .map(|(index, (title, count, hint, name, page))| {
                     let tone = match page {
                         Page::Pending => p.amber,
                         Page::Active => p.green,
@@ -1879,7 +1913,9 @@ impl LotteryApp {
                         .min_w_0()
                         .p(rems(if narrow || dense { 0.5 } else { 0.875 }))
                         .gap_1()
-                        .when(!dense && !narrow, |d| d.border_t_2().border_color(tone.opacity(0.35)))
+                        .when(!dense && !narrow, |d| {
+                            d.border_t_2().border_color(tone.opacity(0.35))
+                        })
                         .when(dense, |d| d.gap_0().py_1())
                         .cursor_pointer()
                         .hover(move |style| style.border_color(tone).bg(p.wash(tone)))
@@ -1924,8 +1960,8 @@ impl LotteryApp {
                                     .child(text(hint).truncate()),
                             )
                         })
-                },
-            ))
+                }),
+        )
     }
     fn room_status_menu<T: Copy + Eq + 'static>(
         title: &'static str,
@@ -2185,33 +2221,187 @@ impl LotteryApp {
         }).collect()
     }
 
+    fn dashboard_layout_view(&self, cx: &mut Context<Self>) -> Div {
+        let layout = self.ui_preferences.dashboard;
+        let order = layout.safe_order();
+        let names = ["监控房间", "待参与", "正在参与", "已结束", "全部记录"];
+        let mut body = col().gap_3().child(text("工作台布局").text_lg())
+            .child(text("调整顶部卡片和模块。关闭运行动态后仍可通过 Ctrl+Alt+Enter 全屏查看日志。资源卡片可见时按需采样。"));
+        for (pos, id) in order.into_iter().enumerate() {
+            let mut line = row().gap_2().child(
+                Button::new(("dashboard-tile", id))
+                    .label(format!(
+                        "{} · {}",
+                        names[id],
+                        if layout.visible[id] {
+                            "显示"
+                        } else {
+                            "隐藏"
+                        }
+                    ))
+                    .toggled(layout.visible[id])
+                    .on_click(cx.listener(move |ui, _, _, cx| {
+                        let visible = &mut ui.ui_preferences.dashboard.visible[id];
+                        *visible = !*visible;
+                        ui.save_ui_preferences(cx);
+                    })),
+            );
+            for (left, title) in [(true, "左移"), (false, "右移")] {
+                let target = if left {
+                    pos.saturating_sub(1)
+                } else {
+                    (pos + 1).min(order.len() - 1)
+                };
+                line = line.child(
+                    Button::new((if left { "tile-left" } else { "tile-right" }, id))
+                        .small()
+                        .label(title)
+                        .disabled(target == pos)
+                        .on_click(cx.listener(move |ui, _, _, cx| {
+                            let layout = &mut ui.ui_preferences.dashboard;
+                            layout.order = layout.safe_order();
+                            layout.order.swap(pos, target);
+                            ui.save_ui_preferences(cx);
+                        })),
+                );
+            }
+            body = body.child(line);
+        }
+        let mut options = row().gap_2().flex_wrap();
+        for (index, (name, enabled)) in [
+            ("房间列表", layout.rooms),
+            ("奖品与统计快捷操作", layout.shortcuts),
+            ("资源卡片", layout.resources),
+            ("连接健康", layout.network),
+            ("勋章任务", layout.medal_task),
+            ("日志放在房间之前", layout.logs_first),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            options = options.child(
+                Button::new(("dashboard-option", index))
+                    .label(format!("{name}：{}", if enabled { "开" } else { "关" }))
+                    .toggled(enabled)
+                    .on_click(cx.listener(move |ui, _, _, cx| {
+                        let d = &mut ui.ui_preferences.dashboard;
+                        let value = match index {
+                            0 => &mut d.rooms,
+                            1 => &mut d.shortcuts,
+                            2 => &mut d.resources,
+                            3 => &mut d.network,
+                            4 => &mut d.medal_task,
+                            _ => &mut d.logs_first,
+                        };
+                        *value = !*value;
+                        ui.save_ui_preferences(cx);
+                    })),
+            );
+        }
+        body.child(options).child(
+            row()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    Button::new("dashboard-summary")
+                        .label(if layout.summary {
+                            "运行概况：开"
+                        } else {
+                            "运行概况：关"
+                        })
+                        .on_click(cx.listener(|ui, _, _, cx| {
+                            ui.ui_preferences.dashboard.summary =
+                                !ui.ui_preferences.dashboard.summary;
+                            ui.save_ui_preferences(cx);
+                        })),
+                )
+                .child(
+                    Button::new("dashboard-logs")
+                        .label(if layout.logs {
+                            "运行动态：开"
+                        } else {
+                            "运行动态：关"
+                        })
+                        .on_click(cx.listener(|ui, _, _, cx| {
+                            ui.ui_preferences.dashboard.logs = !ui.ui_preferences.dashboard.logs;
+                            ui.save_ui_preferences(cx);
+                        })),
+                )
+                .child(
+                    Button::new("dashboard-reset")
+                        .label("恢复布局默认值")
+                        .on_click(cx.listener(|ui, _, _, cx| {
+                            ui.ui_preferences.dashboard = Default::default();
+                            ui.save_ui_preferences(cx);
+                        })),
+                )
+                .child(
+                    Button::new("dashboard-preview")
+                        .primary()
+                        .label("查看工作台")
+                        .on_click(cx.listener(|ui, _, w, cx| ui.navigate(Page::Dashboard, w, cx))),
+                ),
+        )
+    }
+
     fn tools_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut tabs = row().flex_wrap().gap_2();
         if self.in_standby() {
             return self.standby_view(cx);
         }
-        for (index, title) in ["资源与诊断", "计划与提醒", "统计与维护", "配置方案", "连接健康", "极简挂机"].into_iter().enumerate() {
-            tabs = tabs.child(Button::new(("tools-tab", index)).label(title)
-                .toggled(self.tools_tab == index)
-                .on_click(cx.listener(move |ui, _, _, cx| {
-                    if ui.tools_tab != index {
-                        ui.tools_tab = index;
-                        ui.tools_scroll.set_offset(Default::default());
-                        cx.notify();
-                    }
-                })));
+        for (index, title) in [
+            "资源与诊断",
+            "计划与提醒",
+            "统计与维护",
+            "配置方案",
+            "连接健康",
+            "极简挂机",
+            "数据分析",
+            "奖品台账",
+            "通知历史",
+            "全局搜索",
+            "工作台布局",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tabs = tabs.child(
+                Button::new(("tools-tab", index))
+                    .label(title)
+                    .toggled(self.tools_tab == index)
+                    .on_click(cx.listener(move |ui, _, _, cx| {
+                        if ui.tools_tab != index {
+                            ui.tools_tab = index;
+                            ui.tools_scroll.set_offset(Default::default());
+                            cx.notify();
+                        }
+                    })),
+            );
         }
         let content = match self.tools_tab {
             1 => self.automation_view(window, cx),
             2 => self.insights_view(window, cx),
             3 => self.profiles_view(window, cx),
             4 => self.connections_view(window, cx),
-            _ => col().gap_3().child(self.performance_controls(cx)).child(self.resources_view(window, cx)),
+            6 => self.analytics_view(window, cx),
+            7 => self.prizes_view(window, cx),
+            8 => self.notice_history_view(window, cx),
+            9 => self.search_view(window, cx),
+            10 => self.dashboard_layout_view(cx),
+            _ => col()
+                .gap_3()
+                .child(self.performance_controls(cx))
+                .child(self.resources_view(window, cx)),
         };
         // 统计页已有独立滚动区，需要父容器提供确定高度。
-        col().w_full().gap_3()
-            .when(self.tools_tab == 2, |body| body.flex_1().min_h_0())
-            .child(tabs.flex_shrink_0()).child(content)
+        col()
+            .w_full()
+            .gap_3()
+            .when(matches!(self.tools_tab, 2 | 7 | 8), |body| {
+                body.flex_1().min_h_0()
+            })
+            .child(tabs.flex_shrink_0())
+            .child(content)
     }
 
     pub(super) fn cached_dashboard_rows(&mut self) -> Rc<Vec<room_filter::RoomRow>> {
@@ -2221,14 +2411,155 @@ impl LotteryApp {
                 return rows.clone();
             }
         }
-        let rows = self.ui_preferences.room_filter.rows(&self.rooms, running, &self.ui_preferences.room_search);
+        let rows = self.ui_preferences.room_filter.rows(
+            &self.rooms,
+            running,
+            &self.ui_preferences.room_search,
+        );
         let visible = Rc::new(self.grouped_room_rows(rows));
         self.room_rows_cache = Some((running, visible.clone()));
         visible
     }
 
+    fn dashboard_extras(&self, cx: &mut Context<Self>) -> Div {
+        let d = self.ui_preferences.dashboard;
+        let mut actions = row().flex_wrap().flex_shrink_0().gap_1();
+        if !d.rooms {
+            actions = actions.child(
+                Button::new("dashboard-open-rooms")
+                    .small()
+                    .label("管理房间")
+                    .on_click(cx.listener(|ui, _, window, cx| {
+                        ui.toggle_panel(DashboardPanel::Rooms, window, cx)
+                    })),
+            );
+        }
+        if d.shortcuts {
+            actions = actions
+                .child(
+                    Button::new("dashboard-wins")
+                        .small()
+                        .label("最近中奖")
+                        .disabled(self.preview || self.restore.pending() || self.restore_busy)
+                        .on_click(cx.listener(|ui, _, w, cx| {
+                            ui.navigate_with_history(
+                                Page::History,
+                                Some(crate::database::Query {
+                                    wins: true,
+                                    ..Default::default()
+                                }),
+                                w,
+                                cx,
+                            )
+                        })),
+                )
+                .child(
+                    Button::new("dashboard-claims")
+                        .small()
+                        .label("天选跟进")
+                        .disabled(self.preview || self.restore.pending() || self.restore_busy)
+                        .on_click(cx.listener(|ui, _, w, cx| ui.show_claims(w, cx))),
+                );
+        }
+        let mut links = vec![];
+        if d.shortcuts {
+            links.push((6, "数据分析".to_string()));
+        }
+        if d.resources {
+            let label = self.resources.latest_load().map_or_else(
+                || "资源采样中".into(),
+                |(cpu, bytes)| format!("CPU {cpu:.1}% · {} MiB", bytes >> 20),
+            );
+            links.push((0, label));
+        }
+        if d.network {
+            let state = self.shared.lock().unwrap();
+            let health = &state.connections;
+            let label = if state.running && health.account_generation == state.account_generation {
+                format!("连接 {} · 断线 {}", health.connected, health.disconnects)
+            } else {
+                "连接健康 · 未运行".into()
+            };
+            links.push((4, label));
+        }
+        for (index, label) in links {
+            actions = actions.child(
+                Button::new(("dashboard-link", index))
+                    .small()
+                    .label(label)
+                    .on_click(cx.listener(move |ui, _, w, cx| {
+                        ui.tools_tab = index;
+                        ui.tools_scroll.set_offset(Default::default());
+                        ui.navigate(Page::Tools, w, cx);
+                    })),
+            );
+        }
+        if d.medal_task {
+            let label = self.medal_panel.read(cx).task_progress().map_or_else(
+                || "勋章任务 · 空闲".into(),
+                |task| {
+                    format!(
+                        "勋章进度 {} / {}",
+                        task.done,
+                        task.total.map_or_else(|| "—".into(), |n| n.to_string())
+                    )
+                },
+            );
+            actions = actions.child(text(label).text_sm());
+        }
+        actions
+    }
+
     /// 工作台中房间列表和日志分别滚动；短窗口压缩日志高度，给房间列表保留空间。
-    fn dashboard(
+    fn dashboard(&mut self, p: Palette, window: &Window, cx: &mut Context<Self>) -> Div {
+        let d = self.ui_preferences.dashboard;
+        let short = window.viewport_size().height < window.rem_size() * 47.5;
+        let rooms = (d.rooms || self.expanded_panel == Some(DashboardPanel::Rooms)).then(|| {
+            let visible = self.cached_dashboard_rows();
+            self.dashboard_rooms(visible, p, window, cx)
+        });
+        if self.expanded_panel == Some(DashboardPanel::Rooms) {
+            return rooms.expect("expanded room panel");
+        }
+        let mut body = col()
+            .gap_3()
+            .size_full()
+            .min_h_0()
+            .overflow_hidden()
+            .when(short, |d| d.gap_1())
+            .when(d.visible.contains(&true), |d| {
+                d.child(div().flex_shrink_0().child(self.stats(p, window, cx)))
+            })
+            .when(d.summary, |d| d.child(self.monitor_summary(short, p, cx)))
+            .when(
+                !d.rooms || d.shortcuts || d.network || d.medal_task || d.resources,
+                |d| d.child(self.dashboard_extras(cx)),
+            );
+        let logs = d.logs.then(|| {
+            let panel = self.log_panel(p, cx);
+            if !d.rooms {
+                return panel.flex_1().min_h_0();
+            }
+            panel.flex_shrink_0().h(px(if short {
+                106.
+            } else if self.config.compact_layout {
+                166.
+            } else {
+                196.
+            }))
+        });
+        let panels = if d.logs_first {
+            [logs, rooms]
+        } else {
+            [rooms, logs]
+        };
+        for panel in panels.into_iter().flatten() {
+            body = body.child(panel);
+        }
+        body
+    }
+
+    fn dashboard_rooms(
         &self,
         visible: Rc<Vec<room_filter::RoomRow>>,
         p: Palette,
@@ -2236,7 +2567,6 @@ impl LotteryApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let disabled = self.stopping || self.exiting || self.json_dirty;
-        let short_window = window.viewport_size().height < window.rem_size() * 47.5;
         let expanded = self.expanded_panel == Some(DashboardPanel::Rooms);
         // 列宽以当前字号的 rem 折算：先扣侧栏和页面左右 px_5 留白，再决定压缩列宽还是保留顶部栏文字标签。
         let rem = f32::from(window.rem_size()).max(1.);
@@ -2608,25 +2938,7 @@ impl LotteryApp {
             ))
             .child(room_list)
             .child(list_corner_mask(p));
-        if expanded {
-            return rooms;
-        }
-        col()
-            .gap_3()
-            .size_full()
-            .min_h_0()
-            .overflow_hidden()
-            .when(short_window, |d| d.gap_1())
-            .child(div().flex_shrink_0().child(self.stats(p, window, cx)))
-            .child(self.monitor_summary(short_window, p, cx))
-            .child(rooms)
-            .child(self.log_panel(p, cx).flex_shrink_0().h(px(if short_window {
-                106.
-            } else if self.config.compact_layout {
-                166.
-            } else {
-                196.
-            })))
+        rooms
     }
 
     fn log_follow_control(&self, p: Palette, cx: &Context<Self>) -> AnyElement {
@@ -2785,7 +3097,11 @@ impl LotteryApp {
                                 .child(text(message.to_string()))
                                 .when(ui.page == Page::LogNetwork, |body| {
                                     body.when_some(line.request, |body, request| {
-                                        body.child(text(data::network_metadata(request)).text_xs().text_color(p.muted))
+                                        body.child(
+                                            text(data::network_metadata(request))
+                                                .text_xs()
+                                                .text_color(p.muted),
+                                        )
                                     })
                                 }),
                         );
@@ -3139,8 +3455,15 @@ impl LotteryApp {
             let wins = query.wins;
             let slot = usize::from(self.page == Page::Ended);
             let tools_open = self.history_tools_open[slot];
-            let filters = [query.room.is_some(), query.days != 0, query.kind.is_some(), query.status.is_some()]
-                .into_iter().filter(|active| *active).count();
+            let filters = [
+                query.room.is_some(),
+                query.days != 0,
+                query.kind.is_some(),
+                query.status.is_some(),
+            ]
+            .into_iter()
+            .filter(|active| *active)
+            .count();
             let status = controls.status;
             let pager = row()
                 .gap_1()
@@ -3221,7 +3544,12 @@ impl LotteryApp {
         row()
             .mx_5()
             .mb_2()
-            .px_3().py_2().rounded_xl().bg(p.panel).border_1().border_color(p.line)
+            .px_3()
+            .py_2()
+            .rounded_xl()
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.line)
             .flex_shrink_0()
             .gap_2()
             .flex_wrap()
@@ -3391,13 +3719,12 @@ impl LotteryApp {
                     )
                     .into_any_element()
             }));
-        let body = div()
-            .size_full()
-            .pr_3()
-            .child(match mode {
-                ViewMode::List => list_frame(content, p).child(list_corner_mask(p)),
-                ViewMode::Cards => content.relative().child(crate::ui_scroll::viewport_corners(Some(p.bg))),
-            });
+        let body = div().size_full().pr_3().child(match mode {
+            ViewMode::List => list_frame(content, p).child(list_corner_mask(p)),
+            ViewMode::Cards => content
+                .relative()
+                .child(crate::ui_scroll::viewport_corners(Some(p.bg))),
+        });
         col()
             .size_full()
             .min_h_0()
@@ -3491,22 +3818,32 @@ impl LotteryApp {
     }
 
     fn display_tabs(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let tabs = DisplaySection::TABS.into_iter().enumerate().map(|(i, (section, label))| {
-            let changed = self.dirty && settings::SETTINGS.iter().enumerate().any(|(index, def)| {
-                def.group == "界面" && DisplaySection::for_key(def.key) == section
-                    && self.field_changed(index, cx)
-            });
-            p.segment(Button::new(("display-section", i)), section == self.display_section)
+        let tabs = DisplaySection::TABS
+            .into_iter()
+            .enumerate()
+            .map(|(i, (section, label))| {
+                let changed = self.dirty
+                    && settings::SETTINGS.iter().enumerate().any(|(index, def)| {
+                        def.group == "界面"
+                            && DisplaySection::for_key(def.key) == section
+                            && self.field_changed(index, cx)
+                    });
+                p.segment(
+                    Button::new(("display-section", i)),
+                    section == self.display_section,
+                )
                 .label(label)
-                .when(changed, |b| b.icon(IconName::Pencil)
-                    .accessibility_label(format!("{label}，有未保存的修改")))
+                .when(changed, |b| {
+                    b.icon(IconName::Pencil)
+                        .accessibility_label(format!("{label}，有未保存的修改"))
+                })
                 .on_click(cx.listener(move |ui, _, window, cx| {
                     gpui_kit::base::TextSelection::clear(window, cx);
                     ui.display_section = section;
                     ui.settings_scroll.set_offset(point(px(0.), px(0.)));
                     cx.notify();
                 }))
-        });
+            });
         row().flex_wrap().gap_1().flex_shrink_0().children(tabs)
     }
 
@@ -3732,23 +4069,25 @@ impl LotteryApp {
                 .px_4()
                 .py_1()
                 .gap_0()
-                .when(!display_page, |panel| panel.child(
-                    section_heading(
-                        IconName::Settings2,
-                        if searching {
-                            "全部分类中的匹配项"
-                        } else {
-                            self.setting_group
-                        },
-                        p,
+                .when(!display_page, |panel| {
+                    panel.child(
+                        section_heading(
+                            IconName::Settings2,
+                            if searching {
+                                "全部分类中的匹配项"
+                            } else {
+                                self.setting_group
+                            },
+                            p,
+                        )
+                        .py_1()
+                        .child(badge(
+                            format!("{} 项", setting_cards.len()),
+                            p.muted,
+                            p,
+                        )),
                     )
-                    .py_1()
-                    .child(badge(
-                        format!("{} 项", setting_cards.len()),
-                        p.muted,
-                        p,
-                    )),
-                ))
+                })
                 .when(setting_cards.is_empty(), |d| {
                     d.child(
                         text("没有匹配项，请更换关键词或重置筛选")
@@ -4255,7 +4594,8 @@ impl LotteryApp {
             p.segment(Button::new(("account-tab", index)), self.account_tab == tab)
                 .label(label)
                 .when(changed, |button| {
-                    button.icon(IconName::Pencil)
+                    button
+                        .icon(IconName::Pencil)
                         .accessibility_label(format!("{label}，有未保存的修改"))
                 })
                 .on_click(cx.listener(move |ui, _, window, cx| {
@@ -4274,10 +4614,22 @@ impl LotteryApp {
             || self.exiting
             || self.restore_busy;
         let heading = |name, title| section_heading(name, title, p);
-        let page = col().w_full().gap_3().max_w(rems(72.)).mx_auto()
-            .when(active && matches!(self.account_tab, AccountTab::Login | AccountTab::Config), |page| page.child(row().rounded_lg().bg(p.wash(p.amber)).text_color(p.amber)
-                .px_4().py_2().text_sm().child(icon(IconName::LockKeyhole))
-                .child(text("暂停监控并结束勋章任务后，即可更新账号或导入配置。"))));
+        let page = col().w_full().gap_3().max_w(rems(72.)).mx_auto().when(
+            active && matches!(self.account_tab, AccountTab::Login | AccountTab::Config),
+            |page| {
+                page.child(
+                    row()
+                        .rounded_lg()
+                        .bg(p.wash(p.amber))
+                        .text_color(p.amber)
+                        .px_4()
+                        .py_2()
+                        .text_sm()
+                        .child(icon(IconName::LockKeyhole))
+                        .child(text("暂停监控并结束勋章任务后，即可更新账号或导入配置。")),
+                )
+            },
+        );
         let panel = card(p).p_4().gap_3();
         page.child(match self.account_tab {
             AccountTab::Login => panel
@@ -4379,6 +4731,11 @@ impl Render for LotteryApp {
                     })
                 {
                     match key.key.as_str() {
+                        "k" => {
+                            if !event.is_held {
+                                ui.focus_search(window, cx);
+                            }
+                        }
                         "b" if ui.expanded_panel.is_none() => {
                             if !event.is_held {
                                 ui.toggle_sidebar(cx);
@@ -4392,6 +4749,9 @@ impl Render for LotteryApp {
                         "f" if ui.page == Page::Dashboard
                             && ui.expanded_panel != Some(DashboardPanel::Logs) =>
                         {
+                            if !ui.ui_preferences.dashboard.rooms && ui.expanded_panel.is_none() {
+                                ui.toggle_panel(DashboardPanel::Rooms, window, cx);
+                            }
                             if !ui.ui_preferences.room_filter_open {
                                 ui.ui_preferences.room_filter_open = true;
                                 ui.preference_write.dirty = true;
@@ -4409,7 +4769,11 @@ impl Render for LotteryApp {
                             .read(cx)
                             .focus_handle(cx)
                             .focus(window, cx),
-                        "f" if matches!(ui.page, Page::LogArchive | Page::LogCenter | Page::LogNetwork) => {
+                        "f" if matches!(
+                            ui.page,
+                            Page::LogArchive | Page::LogCenter | Page::LogNetwork
+                        ) =>
+                        {
                             ui.focus_log_search(window, cx)
                         }
                         "f" if ui.page == Page::Medals => ui
@@ -4466,9 +4830,11 @@ impl Render for LotteryApp {
                 .flex_shrink_0()
         } else if render_tests::WEBDAV_MINIMUM_VIEWPORT.get() {
             root.w(px(960.)).h(px(640.)).flex_shrink_0()
-        } else if matches!(self.page, Page::LogCenter | Page::LogArchive | Page::LogNetwork)
-            || (matches!(self.page, Page::Dashboard | Page::Settings)
-                && self.config.ui_font_size == crate::model::MAX_UI_FONT_SIZE)
+        } else if matches!(
+            self.page,
+            Page::LogCenter | Page::LogArchive | Page::LogNetwork
+        ) || (matches!(self.page, Page::Dashboard | Page::Settings)
+            && self.config.ui_font_size == crate::model::MAX_UI_FONT_SIZE)
         {
             root.w(px(crate::model::MIN_WINDOW_WIDTH as f32))
                 .h(px(crate::model::MIN_WINDOW_HEIGHT as f32))
@@ -4482,9 +4848,11 @@ impl Render for LotteryApp {
                 self.log_panel(p, cx).flex_1().min_h_0()
             }
             Page::Dashboard => {
-                let visible = self.cached_dashboard_rows();
-                room_count = visible.len();
-                self.dashboard(visible, p, window, cx)
+                let panel = self.dashboard(p, window, cx);
+                if let Some((_, visible)) = &self.room_rows_cache {
+                    room_count = visible.len();
+                }
+                panel
             }
             Page::LogCenter | Page::LogArchive | Page::LogNetwork => self.log_center_view(p, cx),
             Page::Pending | Page::Active | Page::Ended | Page::History => {
@@ -4502,7 +4870,7 @@ impl Render for LotteryApp {
         let scroll = match self.page {
             Page::Settings => Some(&self.settings_scroll),
             Page::Account => Some(&self.account_scroll),
-            Page::Tools if self.tools_tab != 2 => Some(&self.tools_scroll),
+            Page::Tools if !matches!(self.tools_tab, 2 | 7 | 8) => Some(&self.tools_scroll),
             _ => None,
         };
         let page_content = div()
@@ -4526,7 +4894,11 @@ impl Render for LotteryApp {
                 scroll,
                 page_content,
             )
-            .child(crate::ui_scroll::viewport_corners(Some(p.bg)).left_5().right_5())
+            .child(
+                crate::ui_scroll::viewport_corners(Some(p.bg))
+                    .left_5()
+                    .right_5(),
+            )
             .into_any_element()
         } else {
             page_content.into_any_element()
@@ -4537,7 +4909,9 @@ impl Render for LotteryApp {
                 .min_h_0()
                 .items_stretch()
                 .gap_0()
-                .when(!self.in_standby(), |body| body.child(self.sidebar(p, short, room_count, cx)))
+                .when(!self.in_standby(), |body| {
+                    body.child(self.sidebar(p, short, room_count, cx))
+                })
                 .child(
                     col()
                         .flex_1()
@@ -4553,31 +4927,40 @@ impl Render for LotteryApp {
                                 .flex_shrink_0()
                                 .child(self.header(p, self.content_width(window) < 640., cx)),
                         )
-                        .when(self.health.expired && !(self.page == Page::Account && self.account_tab == AccountTab::Login), |d| {
-                            d.child(
-                                row()
-                                    .mx_5()
-                                    .mb_2()
-                                    .px_3()
-                                    .py_1()
-                                    .flex_shrink_0()
-                                    .rounded_lg()
-                                    .bg(p.wash(p.amber))
-                                    .text_color(p.amber)
-                                    .text_sm()
-                                    .child(icon(IconName::CircleAlert))
-                                    .child(text("Cookie 已过期或登录已失效"))
-                                    .child(
-                                        Button::new("renew-login")
-                                            .small()
-                                            .label("重新登录")
-                                            .on_click(cx.listener(|ui, _, window, cx| {
-                                                ui.select_account_tab(AccountTab::Login, window, cx);
-                                                ui.navigate(Page::Account, window, cx);
-                                            })),
-                                    ),
-                            )
-                        })
+                        .when(
+                            self.health.expired
+                                && !(self.page == Page::Account
+                                    && self.account_tab == AccountTab::Login),
+                            |d| {
+                                d.child(
+                                    row()
+                                        .mx_5()
+                                        .mb_2()
+                                        .px_3()
+                                        .py_1()
+                                        .flex_shrink_0()
+                                        .rounded_lg()
+                                        .bg(p.wash(p.amber))
+                                        .text_color(p.amber)
+                                        .text_sm()
+                                        .child(icon(IconName::CircleAlert))
+                                        .child(text("Cookie 已过期或登录已失效"))
+                                        .child(
+                                            Button::new("renew-login")
+                                                .small()
+                                                .label("重新登录")
+                                                .on_click(cx.listener(|ui, _, window, cx| {
+                                                    ui.select_account_tab(
+                                                        AccountTab::Login,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    ui.navigate(Page::Account, window, cx);
+                                                })),
+                                        ),
+                                )
+                            },
+                        )
                         .when(self.preview && !short, |div| {
                             div.child(
                                 row()
@@ -4834,10 +5217,15 @@ fn display_tabs_cover_all_interface_settings_once() {
     let indices = settings::group_indices("界面");
     let mut covered = Vec::new();
     for (section, label) in DisplaySection::TABS {
-        let fields: Vec<_> = indices.iter().copied().filter(|&i| {
-            DisplaySection::for_key(settings::SETTINGS[i].key) == section
-        }).collect();
-        assert!(!fields.is_empty() && fields.len() <= 6, "{label}: {fields:?}");
+        let fields: Vec<_> = indices
+            .iter()
+            .copied()
+            .filter(|&i| DisplaySection::for_key(settings::SETTINGS[i].key) == section)
+            .collect();
+        assert!(
+            !fields.is_empty() && fields.len() <= 6,
+            "{label}: {fields:?}"
+        );
         covered.extend(fields);
     }
     covered.sort_unstable();

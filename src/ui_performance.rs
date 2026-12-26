@@ -10,6 +10,7 @@ pub(super) struct Performance {
     last_sweep: Option<Instant>,
     history_idle: Option<Instant>,
     report_idle: Option<Instant>,
+    analytics_idle: Option<Instant>,
     reclaimed: usize,
 }
 
@@ -83,10 +84,12 @@ impl LotteryApp {
         let now = Instant::now();
         let history_active = self.history_busy || (!self.ui_suspended && self.paged());
         let report_active = !self.ui_suspended && self.page == Page::Tools && self.tools_tab == 2;
+        let analytics_active = !self.ui_suspended && self.page == Page::Tools && self.tools_tab == 6;
         let policy = &mut self.performance;
         let grace = Duration::from_secs(if policy.pressure || standby { 30 } else { 300 });
         let history_due = idle_since(&mut policy.history_idle, history_active, now, grace);
         let report_due = idle_since(&mut policy.report_idle, report_active, now, grace);
+        let analytics_due = idle_since(&mut policy.analytics_idle, analytics_active, now, grace);
         if policy
             .last_sweep
             .is_some_and(|at| now.duration_since(at) < Duration::from_secs(30))
@@ -98,6 +101,9 @@ impl LotteryApp {
             policy.reclaimed += 1;
         }
         if report_due && self.insights.release_idle_report() {
+            policy.reclaimed += 1;
+        }
+        if analytics_due && self.analytics.release_idle_report() {
             policy.reclaimed += 1;
         }
         if let Ok(mut state) = self.shared.try_lock() {
@@ -123,6 +129,7 @@ impl LotteryApp {
                         ui.performance.smart_cache = !ui.performance.smart_cache;
                         ui.performance.history_idle = None;
                         ui.performance.report_idle = None;
+                        ui.performance.analytics_idle = None;
                         cx.notify();
                     })))
                 .child(text(format!("展示间隔 {} 秒 · 已回收 {} 次", self.display_interval(), perf.reclaimed))))

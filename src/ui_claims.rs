@@ -167,7 +167,9 @@ pub(in crate::ui) fn open(
                     if panel.busy {
                         return false;
                     }
-                    let Some(editor) = &panel.editor else { return false };
+                    let Some(editor) = &panel.editor else {
+                        return false;
+                    };
                     if editor.stage != editor.original.claim.stage
                         || editor.note.read(cx).value().as_str() != editor.original.claim.note
                     {
@@ -176,7 +178,9 @@ pub(in crate::ui) fn open(
                         return false;
                     }
                     let close = panel.cancel_edit();
-                    if !close { w.refresh(); }
+                    if !close {
+                        w.refresh();
+                    }
                     close
                 })
                 .overlay_closable(false)
@@ -721,7 +725,12 @@ mod tests {
 
     #[test]
     fn cancel_returns_to_original_page_or_closes_direct_entry_unless_saving() {
-        let mut panel = Panel { page: 3, filter: Some(Stage::Waiting), error: Some("旧错误".into()), ..Default::default() };
+        let mut panel = Panel {
+            page: 3,
+            filter: Some(Stage::Waiting),
+            error: Some("旧错误".into()),
+            ..Default::default()
+        };
         assert!(!panel.cancel_edit());
         assert_eq!((panel.page, panel.filter), (3, Some(Stage::Waiting)));
         assert!(panel.error.is_none());

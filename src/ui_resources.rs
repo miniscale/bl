@@ -534,7 +534,8 @@ impl LotteryApp {
 
     pub(super) fn tick_resources(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
-        let visible = !self.ui_suspended && self.page == Page::Tools && self.tools_tab == 0;
+        let visible = !self.ui_suspended && ((self.page == Page::Tools && self.tools_tab == 0)
+            || (self.page == Page::Dashboard && self.ui_preferences.dashboard.resources && self.expanded_panel.is_none()));
         let active = self.resources.test_active(now);
         if !visible
             && !self.resources.sampling_enabled

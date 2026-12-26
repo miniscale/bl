@@ -60,6 +60,12 @@ mod recovery;
 mod automation;
 #[path = "ui_insights.rs"]
 mod insights;
+#[path = "ui_analytics.rs"]
+mod analytics;
+#[path = "ui_prizes.rs"]
+mod prizes;
+#[path = "ui_search.rs"]
+mod search;
 #[path = "ui_profiles.rs"]
 mod profiles;
 #[path = "tray.rs"]
@@ -665,6 +671,9 @@ struct LotteryApp {
     restore_summary: String,
     automation: automation::Automation,
     insights: insights::Insights,
+    analytics: analytics::Analytics,
+    prizes: prizes::Prizes,
+    search: search::Search,
     profiles: profiles::Profiles,
     tools_tab: usize,
     tools_scroll: ScrollHandle,
@@ -1273,6 +1282,9 @@ impl LotteryApp {
             restore_summary: if is_preview { "预览模式不读写恢复标记".into() } else { "正在读取账本…".into() },
             automation: Default::default(),
             insights: Default::default(),
+            analytics: Default::default(),
+            prizes: Default::default(),
+            search: Default::default(),
             profiles: Default::default(),
             tools_tab: 0,
             tools_scroll: ScrollHandle::new(),
@@ -1299,7 +1311,7 @@ impl LotteryApp {
             last_record_page: None,
             next_record_refresh: None,
             last_refresh: None,
-            inbox: Default::default(),
+            inbox: view::inbox::Inbox::new(is_preview),
             resume_at: None,
             started_at: None,
             timer_label: String::new(),
@@ -1350,6 +1362,9 @@ impl LotteryApp {
                 };
                 if ui.restore_reloading || result.is_err() {
                     ui.insights = Default::default();
+                    ui.analytics = Default::default();
+                    ui.prizes = Default::default();
+                    ui.search = Default::default();
                     ui.automation.reset_after_restore();
                 }
                 ui.last_record_page = None;
@@ -1457,6 +1472,16 @@ impl LotteryApp {
             );
         }
         self.expanded_panel = next;
+        if !self.ui_preferences.dashboard.logs {
+            if next == Some(DashboardPanel::Logs) {
+                self.refresh(window, cx);
+            } else if self.last_logs_revision.is_some() {
+                self.saved_log_position = Some(LogPosition::capture(&self.log_scroll, &self.logs));
+                self.log_scroll.reset(0);
+                self.logs = Vec::new();
+                self.last_logs_revision = None;
+            }
+        }
         self.workspace_focus.focus(window, cx);
         cx.notify();
     }
@@ -2018,7 +2043,7 @@ impl LotteryApp {
         }
     }
     fn ready_to_exit(&self, cx: &App) -> bool {
-        !self.data_directory_gate(cx).blocks_exit()
+        !self.data_directory_gate(cx).blocks_exit() && !self.inbox.history_busy()
     }
     fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restore_busy {
@@ -2169,7 +2194,7 @@ impl LotteryApp {
             self.pending_medal_detail = None;
             self.pending_medal_room_lookup = None;
             self.resume_at = None;
-            self.inbox = Default::default();
+            self.inbox.reset_account();
             self.medal_panel
                 .update(cx, |panel, cx| panel.reset(window, cx))
         })();
@@ -2315,6 +2340,13 @@ impl LotteryApp {
     }
     /// 固定轻量轮询处理托盘、线程回收及通知；后台挂起时跳过展示快照刷新。
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.exiting {
+            self.inbox.set_account_uid(self.account_client.cached_uid());
+        }
+        if self.inbox.poll_history() {
+            cx.notify();
+            window.refresh();
+        }
         if let Some((uid, anchor, room)) = self.pending_medal_detail.take() {
             self.open_medal_room_detail(uid, anchor, room, window, cx);
         }
@@ -2667,6 +2699,7 @@ impl LotteryApp {
             return;
         }
         let now = Instant::now();
+        self.inbox.set_account_uid(self.account_client.cached_uid());
         if self.inbox.collect(&notice, now) {
             cx.notify();
             return;
@@ -2822,7 +2855,8 @@ impl LotteryApp {
         }
         let mut log_position = None;
         let mut log_tail = None;
-        if self.page.shows_live_logs() {
+        if self.page.shows_live_logs() && (self.page != Page::Dashboard
+            || self.ui_preferences.dashboard.logs || self.expanded_panel == Some(DashboardPanel::Logs)) {
             if self.last_logs_revision != Some(state.logs.revision()) {
                 log_position = Some(self.saved_log_position.take().unwrap_or_else(|| {
                     LogPosition::capture(&self.log_scroll, self.visible_logs())

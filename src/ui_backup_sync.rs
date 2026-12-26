@@ -655,7 +655,9 @@ fn recovery_lock_reason(result: &Result<sync::Summary>, check: Result<()>) -> Op
     match (result, check) {
         (Err(error), Err(check)) => Some(format!("{error:#}；{check:#}")),
         (Ok(_), Err(check)) => Some(format!("{check:#}")),
-        (Err(error), Ok(())) if error.is::<bundle::UnconfirmedRecovery>() => Some(format!("{error:#}")),
+        (Err(error), Ok(())) if error.is::<bundle::UnconfirmedRecovery>() => {
+            Some(format!("{error:#}"))
+        }
         _ => None,
     }
 }
@@ -669,7 +671,11 @@ mod recovery_lock_tests {
         let reason = recovery_lock_reason(&result, Err(anyhow::anyhow!("日志不可读"))).unwrap();
         assert!(reason.contains("写入失败") && reason.contains("日志不可读"));
         assert!(recovery_lock_reason(&result, Ok(())).is_none());
-        assert!(recovery_lock_reason(&Ok(sync::Summary::default()), Err(anyhow::anyhow!("检查失败"))).is_some());
+        assert!(recovery_lock_reason(
+            &Ok(sync::Summary::default()),
+            Err(anyhow::anyhow!("检查失败"))
+        )
+        .is_some());
     }
 }
 
