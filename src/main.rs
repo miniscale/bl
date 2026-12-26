@@ -19,8 +19,8 @@ mod csv_export;
 mod database;
 mod duration_format;
 mod engine;
-mod ledger;
 mod instance;
+mod ledger;
 mod log_archive;
 mod log_db;
 mod logging;
@@ -30,25 +30,27 @@ mod lottery_info;
 mod lottery_result;
 mod medal;
 mod medal_avatar;
-mod prize_image;
 mod medal_panel;
 mod model;
-mod record;
+mod notification;
 mod policy;
+mod prize_image;
+mod record;
+mod red_scope;
 mod redaction;
+mod room_activity;
 mod room_filter;
 mod room_open;
-mod store;
-mod webdav;
-mod webdav_sync;
 mod settings;
 mod startup;
+mod store;
 #[cfg(test)]
 mod test_http;
-mod notification;
-mod ui_scroll;
-mod ui_layout;
 mod ui;
+mod ui_layout;
+mod ui_scroll;
+mod webdav;
+mod webdav_sync;
 
 use std::process::ExitCode;
 
@@ -86,7 +88,10 @@ fn run_startup<G>(
     let _instance = match lock {
         Ok(Some(guard)) => guard,
         Ok(None) => {
-            notify("已有助手实例正在使用此用户数据目录，请返回已打开的窗口。", false);
+            notify(
+                "已有助手实例正在使用此用户数据目录，请返回已打开的窗口。",
+                false,
+            );
             return ExitCode::SUCCESS;
         }
         Err(error) => {
@@ -96,7 +101,10 @@ fn run_startup<G>(
     };
     // 跨文件导入中断时必须先恢复一致状态，不能先打开配置、日志或任何业务数据库。
     if let Err(error) = recover() {
-        notify(&format!("未完成的备份导入无法回滚，已阻止启动：{error:#}"), true);
+        notify(
+            &format!("未完成的备份导入无法回滚，已阻止启动：{error:#}"),
+            true,
+        );
         return ExitCode::FAILURE;
     }
     // 启动失败或事件循环退出后返回；上抛的配置、托盘初始化或建窗错误在这里呈现。
@@ -109,15 +117,25 @@ fn run_startup<G>(
 
 // 启动阶段同时输出诊断文本和原生提示，图形子系统构建也能向用户反馈失败原因。
 fn startup_message(message: &str, error: bool) {
-        eprintln!("{message}");
-        // 此时主窗口可能还未创建，消息框无需依赖 GPUI 的窗口句柄。
-        unsafe {
-            // Win32 接收以零结尾的 UTF-16 字符串；两个缓冲区在同步调用期间始终有效。
-            use windows_sys::Win32::UI::WindowsAndMessaging::*;
-            let body: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
-            let title: Vec<u16> = "B站直播抽奖助手".encode_utf16().chain(Some(0)).collect();
-            MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | if error {MB_ICONERROR} else {MB_ICONINFORMATION});
-        }
+    eprintln!("{message}");
+    // 此时主窗口可能还未创建，消息框无需依赖 GPUI 的窗口句柄。
+    unsafe {
+        // Win32 接收以零结尾的 UTF-16 字符串；两个缓冲区在同步调用期间始终有效。
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let body: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+        let title: Vec<u16> = "B站直播抽奖助手".encode_utf16().chain(Some(0)).collect();
+        MessageBoxW(
+            std::ptr::null_mut(),
+            body.as_ptr(),
+            title.as_ptr(),
+            MB_OK
+                | if error {
+                    MB_ICONERROR
+                } else {
+                    MB_ICONINFORMATION
+                },
+        );
+    }
 }
 
 #[cfg(test)]

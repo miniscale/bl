@@ -84,6 +84,9 @@ pub struct Config {
     // 自动写操作各自授权；旧配置缺失字段时均保持关闭。
     pub auto_anchor: bool,
     pub auto_red: bool,
+    /// Automatic red participation allow/deny scope. Missing legacy fields use allow-all.
+    #[serde(skip_serializing_if="crate::red_scope::Scope::is_default")]
+    pub red_scope: crate::red_scope::Scope,
     pub auto_follow: bool,
     pub auto_unfollow: bool,
     /// 工作台内存中的日志条数上限，独立于历史日志分页和空间上限。
@@ -178,7 +181,7 @@ impl Default for Config {
         medal_like_gap_ms: DEFAULT_LIKE_GAP_MS,
         live_notice_rooms:vec![], notify_live:true, notify_joined:false, notify_failed:false, discovery_kind:"both".into(),
         notification_duration:"system".into(),
-        red_poll_seconds:60, offline_red:false, result_backoff:true,
+        red_poll_seconds:60, offline_red:false, result_backoff:true, red_scope:crate::red_scope::Scope::default(),
         idle_enabled:false, idle_after_seconds:600, idle_poll_seconds:240, join_window_seconds:0, urgent_join_seconds:30,
         log_limit: 500, log_persist: true, log_restore: true, log_page_size: 200,
         log_regular_days: 30, log_important_days: 90, log_network_days: 3,
@@ -247,6 +250,7 @@ impl Config {
         self.result_check_seconds = self.result_check_seconds.max(10);
         anyhow::ensure!(self.exclude_keywords.chars().count() <= 500, "排除关键词最多500字");
         anyhow::ensure!(self.include_keywords.chars().count() <= 500, "仅参与关键词最多500字");
+        self.red_scope.validate()?;
         Ok(())
     }
 }

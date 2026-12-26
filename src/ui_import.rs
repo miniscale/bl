@@ -18,6 +18,11 @@ use gpui_kit::{
 };
 use std::rc::Rc;
 
+// 已设限制时，旧配置缺少范围或带入不同范围都不能静默放宽本机授权。
+fn preserve_scope(current:&Config, next:&mut Config) {
+    if !current.red_scope.is_default() {next.red_scope.clone_from(&current.red_scope);}
+}
+
 // 合并只扩充监控房间；替换则采用解析并校验过的文件配置，包括其提醒和设置值。
 #[derive(Clone, Copy)]
 pub(in crate::ui) enum Action {
@@ -56,7 +61,8 @@ impl Import {
             "JSON 草稿已变化，请重新预览"
         );
         ensure!(current == &self.before, "生效配置已变化，请重新预览");
-        let (next, warning) = crate::store::import_settings(text, monitoring)?;
+        let (mut next, warning) = crate::store::import_settings(text, monitoring)?;
+        preserve_scope(current,&mut next);
         ensure!(
             next == self.file && warning == self.warning,
             "解析结果已变化，请重新预览"
@@ -80,6 +86,7 @@ impl Import {
             self.warning.is_none() || !automatic(&next),
             "脚本限定了当前房间，请先关闭本机自动参与、关注和取关后再合并"
         );
+        preserve_scope(current,&mut next);
         next.validate()?;
         ensure!(&next != current, "没有需要导入的变更");
         Ok(next)
@@ -154,6 +161,7 @@ fn player_path_preview(value: &str) -> String {
 // 普通自由文本只显示字符数，同长度但内容不同也必须提示变更，避免误报为无变化。
 fn settings_diff(before: &Config, after: &Config) -> (Vec<String>, Vec<String>) {
     let mut sensitive = Vec::new();
+    if before.red_scope!=after.red_scope {sensitive.push("红包自动参与范围发生变化，请核对房间及本机分组".into());}
     let mut other = Vec::new();
     for ((def, old), new) in settings::SETTINGS
         .iter()
@@ -210,6 +218,8 @@ pub(in crate::ui) fn preview(
 ) {
     let json_preview = draft.is_some();
     let exit_after = draft.as_ref().is_some_and(|d| d.exit_after);
+    let mut next=next;
+    preserve_scope(&before,&mut next);
     let plan = Rc::new(Import {
         before,
         file: next,
@@ -223,7 +233,8 @@ pub(in crate::ui) fn preview(
         &before.live_notice_rooms,
         &file.live_notice_rooms,
     );
-    let (sensitive, other) = settings_diff(before, file);
+    let (mut sensitive, other) = settings_diff(before, file);
+    if !before.red_scope.is_default() {sensitive.push("保留本机红包自动参与范围；请从红包范围入口单独更改".into());}
     let count = sensitive.len() + other.len();
     let (sensitive, other) = (sensitive.join("\n"), other.join("\n"));
     let identical = before == file;

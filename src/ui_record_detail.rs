@@ -91,11 +91,13 @@ fn open_detail_with_owner(
     room_record_tests::DETAIL_SCROLL.set(Some(scroll.clone()));
     let list = Rc::new(RefCell::new(LazyRows::default()));
     let rows = list.clone();
+    let content_focus = detail_content_focus();
     window.open_dialog(cx, move |dialog, window, cx| {
+        let focus = content_focus(window, cx);
         let p = Palette::new(cx);
         let font = cx.theme().font_size;
         let height = (window.viewport_size().height * 0.65).min(font * 26.);
-        let details = div().pr_3().child(detail_body(&item, p));
+        let details = div().track_focus(&focus).pr_3().child(detail_body(&item, p));
         let mut dialog = dialog.title(format!("{}详情", item.kind_label));
         #[cfg(test)]
         { dialog = dialog.entrance(gpui_kit::component::dialog::DialogEntrance::None); }

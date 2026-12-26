@@ -23,6 +23,7 @@ thread_local! {
     pub(in crate::ui::view) static ACTUAL_VIEWPORT: Cell<bool> = const { Cell::new(false) };
     pub(in crate::ui::view) static DETAIL_ACTIONS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
     pub(in crate::ui::view) static HISTORY_ACTIONS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
+    pub(in crate::ui::view) static SEARCH_ACTIONS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
     pub(in crate::ui::view) static PAGER_ACTIONS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
     pub(super) static DETAIL_SCROLL: Cell<Option<ScrollHandle>> = const { Cell::new(None) };
 }
@@ -73,6 +74,50 @@ fn assert_visible(bounds: Bounds<Pixels>, window: &Window) {
         "控件超出实际视口 {:?}: {bounds:?}",
         window.viewport_size()
     );
+}
+
+// 在同一 UI 回调中点击并强制绘制，此时后台回包还不能更新窗口。
+// 既检查等待帧的布局，也验证外观保持启用的按钮不能重复派发请求。
+fn click_history_pager(app: &Entity<LotteryApp>, forward: bool, window: &mut Window, cx: &mut App) {
+    draw(window, cx);
+    let pager = PAGER_ACTIONS.take();
+    let actions = HISTORY_ACTIONS.take();
+    let search = SEARCH_ACTIONS.take();
+    let ui = app.read(cx);
+    let first = LotteryApp::page_entries(&ui.panels, ui.page, ui.pending_filter).0[0].clone();
+    let page = ui.history_result.page;
+    let top = ui.record_scroll.state.logical_scroll_top();
+    let viewport = ui.record_scroll.state.viewport_bounds();
+    let button = pager[if forward { 2 } else { 0 }];
+    click(button, window, cx);
+    assert!(app.read(cx).history_busy);
+    let reads = app.read(cx).data_reads.active();
+    click(button, window, cx);
+    click(search[1], window, cx);
+    click(*actions.last().unwrap(), window, cx);
+    for slow in [false, true] {
+        if slow {
+            app.update(cx, |ui, cx| {
+                ui.history_slow = true;
+                cx.notify();
+            });
+            draw(window, cx);
+        }
+        let ui = app.read(cx);
+        assert!(ui.history_busy && !ui.history_controls_busy() && !ui.history_exporting);
+        assert_eq!(ui.data_reads.active(), reads, "重复点击不得重复派发");
+        assert_eq!(
+            (ui.history_query.page, ui.history_result.page),
+            (page, page)
+        );
+        let rows = LotteryApp::page_entries(&ui.panels, ui.page, ui.pending_filter).0;
+        assert!(Rc::ptr_eq(&first, &rows[0]));
+        assert_eq!(ui.record_scroll.state.logical_scroll_top(), top);
+        assert_eq!(ui.record_scroll.state.viewport_bounds(), viewport);
+        assert_eq!(SEARCH_ACTIONS.take(), search);
+        assert_eq!(PAGER_ACTIONS.take(), pager);
+        assert_eq!(HISTORY_ACTIONS.take(), actions);
+    }
 }
 
 fn open_record(
@@ -132,7 +177,7 @@ fn hidden_room_records_navigate_filter_export_and_clear() {
             title: "隔离房间记录".into(),
             status: if i % 3 == 0 { "lose" } else { "joined" }.into(),
             updated: if i == 0 { 1 } else { at },
-            end: at + 600,
+            end: if i < 3 { at + 600 } else { at - 60 },
             detail: "详情长说明用于实际滚动。".repeat(160),
             info: Default::default(),
         })
@@ -177,6 +222,11 @@ fn hidden_room_records_navigate_filter_export_and_clear() {
                             Theme::change(theme, Some(window), cx);
                             app.update(cx, |ui, cx| {
                                 ui.navigate(source, window, cx);
+                                ui.ui_preferences.history = if index == 1 {
+                                    crate::ui_layout::ViewMode::List
+                                } else {
+                                    crate::ui_layout::ViewMode::Cards
+                                };
                                 ui.history_query = Query { wins: true, days: 7, kind: Some("red"), status: Some("lose"),
                                     room: NonZeroU64::new(77), search: "旧关键词".into(), page: 99, ..Default::default() };
                                 ui.history_search.update(cx, |s, cx| s.set_value("旧草稿", window, cx));
@@ -218,12 +268,24 @@ fn hidden_room_records_navigate_filter_export_and_clear() {
                                 assert_eq!(ui.log_center.room_test_drafts(false, window, cx),
                                     vec!["运行日志未提交草稿|参与|false||", "历史日志未提交草稿|中奖|true||"]);
                             });
-                            let pager = PAGER_ACTIONS.take();
-                            click(pager[2], window, cx);
+                            app.read(cx).record_scroll.state.scroll_to(gpui_kit::ListOffset {
+                                item_ix: 2, ..Default::default()
+                            });
                         })?;
-                        for _ in 0..400 {
-                            if cx.update(|cx| !app.read(cx).history_busy) { break; }
-                            cx.background_executor().timer(Duration::from_millis(20)).await;
+                        for forward in [true, false, true] {
+                            handle.update(cx, |_, window, cx| click_history_pager(&app, forward, window, cx))?;
+                            for _ in 0..400 {
+                                if cx.update(|cx| !app.read(cx).history_busy) { break; }
+                                cx.background_executor().timer(Duration::from_millis(20)).await;
+                            }
+                            handle.update(cx, |_, window, cx| {
+                                draw(window, cx);
+                                let ui = app.read(cx);
+                                assert!(!ui.history_busy && !ui.history_slow && !ui.history_error);
+                                assert_eq!(ui.history_result.page, usize::from(forward));
+                                assert_eq!(ui.panels.history.len(), if forward { 6 } else { 20 });
+                                assert_eq!(ui.record_scroll.state.logical_scroll_top(), Default::default());
+                            })?;
                         }
                         handle.update(cx, |_, window, cx| {
                             draw(window, cx);
@@ -299,6 +361,30 @@ fn hidden_room_records_navigate_filter_export_and_clear() {
                         })?;
                         done.set(done.get() + 1);
                     }
+                    // 「已结束」复用同一套工具栏，但可见记录保存在独立面板中。
+                    handle.update(cx, |_, window, cx| {
+                        app.update(cx, |ui, cx| {
+                            ui.navigate_with_history(Page::Ended, Some(Query::default()), window, cx);
+                        });
+                    })?;
+                    for forward in [true, false] {
+                        for _ in 0..400 {
+                            if cx.update(|cx| !app.read(cx).history_busy) { break; }
+                            cx.background_executor().timer(Duration::from_millis(20)).await;
+                        }
+                        handle.update(cx, |_, window, cx| {
+                            let ui = app.read(cx);
+                            assert!(ui.page == Page::Ended && !ui.history_busy && !ui.history_error);
+                            assert_eq!(ui.history_result.page, usize::from(!forward));
+                            assert_eq!(ui.panels.ended.len(), if forward { 20 } else { ui.history_result.total - 20 });
+                            click_history_pager(&app, forward, window, cx);
+                        })?;
+                    }
+                    for _ in 0..400 {
+                        if cx.update(|cx| !app.read(cx).history_busy) { break; }
+                        cx.background_executor().timer(Duration::from_millis(20)).await;
+                    }
+                    assert!(cx.update(|cx| app.read(cx).history_result.page == 0 && app.read(cx).panels.ended.len() == 20));
                 }
                 handle.update(cx, |_, window, cx| {
                     // 门禁复核覆盖迟到回调：拒绝时不得关详情或更改查询。

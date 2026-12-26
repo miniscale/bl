@@ -215,6 +215,11 @@ impl Job {
         matches!(self, Self::Query(_) | Self::Locate(_))
     }
 
+    // 新查询和通知定位在提交前已释放旧页，只有复用已提交范围的翻页保留旧列表。
+    fn is_page_turn(self, result: &LogPage) -> bool {
+        matches!(self, Self::Query(page) if page != result.index && !result.rows.is_empty())
+    }
+
     fn run(self, archive: Archive, filter: Filter, limit: usize) -> Result<Output> {
         match self {
             Self::Locate(id) => archive.locate(id, limit).map(Output::Page),
@@ -261,6 +266,7 @@ pub(crate) struct LogCenter {
     scroll: crate::ui_scroll::LazyRows,
     state_scroll: ScrollHandle,
     job: Option<Job>,
+    slow_page: bool,
     error: Option<String>,
     status: Option<String>,
     available: bool,
@@ -438,6 +444,7 @@ impl LogCenter {
             scroll: Default::default(),
             state_scroll: ScrollHandle::new(),
             job: None,
+            slow_page: false,
             error: None,
             status: None,
             available: false,
@@ -448,11 +455,17 @@ impl LogCenter {
         self.job.is_some()
     }
 
+    // 仅影响展示；操作入口仍检查真实的 busy 和表单草稿。
+    fn visible_job(&self) -> Option<Job> {
+        self.job.filter(|job| !job.is_page_turn(&self.result))
+    }
+
     pub(crate) fn release_page(&mut self) {
         self.result = LogPage::default();
         self.pending_location = None;
         self.scroll = Default::default();
         self.state_scroll = ScrollHandle::new();
+        self.slow_page = false;
     }
 
     fn form_mut(&mut self, page: Page) -> &mut FilterForm {
@@ -686,18 +699,34 @@ impl LotteryApp {
         };
         let filter = filter.clone();
         let limit = self.config.log_page_size.max(1);
+        let turning = job.is_page_turn(&center.result);
         self.log_center.job = Some(job);
         self.log_center.error = None;
-        cx.notify();
+        if !turning {
+            cx.notify();
+        }
         // 同一时刻只允许一个操作，切页也不取消正在落盘的导出或清理。
         let task = cx
             .background_executor()
             .spawn(async move { job.run(archive, filter, limit) });
         cx.spawn(async move |weak, cx| {
-            let output = task.await;
+            let output = await_page(task, turning, cx, |cx| {
+                let _ = weak.update(cx, |ui, cx| {
+                    if ui.page == Page::LogArchive
+                        && !ui.ui_suspended
+                        && !ui.exiting
+                        && job.is_page_turn(&ui.log_center.result)
+                    {
+                        ui.log_center.slow_page = true;
+                        cx.notify();
+                    }
+                });
+            })
+            .await;
             let _ = weak.update(cx, |ui, cx| {
                 let center = &mut ui.log_center;
                 center.job = None;
+                center.slow_page = false;
                 let visible = ui.page == Page::LogArchive && !ui.ui_suspended && !ui.exiting;
                 // 旧查询不能覆盖后点击的通知。导出与清理仍要反馈结果，再执行最新定位。
                 if visible && job.is_query() && center.pending_location.is_some() {
@@ -938,6 +967,9 @@ impl LotteryApp {
                     .label("重置")
                     .disabled(disabled)
                     .on_click(cx.listener(move |ui, _, window, cx| {
+                        if ui.page != page || (!live && ui.log_center.busy()) {
+                            return;
+                        }
                         ui.log_center.form_mut(page).reset(window, cx);
                         ui.search_logs(cx);
                     })),
@@ -1001,6 +1033,9 @@ impl LotteryApp {
                             })
                             .disabled(disabled)
                             .on_click(cx.listener(move |ui, _, _, cx| {
+                                if ui.page != page || (!live && ui.log_center.busy()) {
+                                    return;
+                                }
                                 let form = ui.log_center.form_mut(page);
                                 form.previous = !form.previous;
                                 ui.search_logs(cx);
@@ -1093,7 +1128,7 @@ impl LotteryApp {
             })
         } else if let Some(error) = &center.error {
             Some(error.as_str())
-        } else if center.job.is_some_and(Job::is_query) {
+        } else if center.visible_job().is_some_and(Job::is_query) {
             Some("正在查询本地日志…")
         } else if center.result.rows.is_empty() {
             Some(match center.job {
@@ -1138,7 +1173,7 @@ impl LotteryApp {
             .scroll
             .prepare(center.result.rows.len(), 1, row_height, false);
         let owner = cx.entity();
-        let list = center.scroll.render(move |index, _, cx| {
+        let list = center.scroll.render(move |index, window, cx| {
             let center = &owner.read(cx).log_center;
             let Some(entry) = center.result.rows.get(index) else {
                 return div().into_any_element();
@@ -1210,8 +1245,11 @@ impl LotteryApp {
                     tests::ROW_CELLS.with_borrow_mut(|rows| rows[index] = cells);
                 }
             });
-            log_detail_row(item.id(("archive-row", index)), p, action, button, open)
-                .into_any_element()
+            let item = owner
+                .read(cx)
+                .detail_focus
+                .row(item.id(("archive-row", index)), window, cx);
+            log_detail_row(item, p, action, button, open).into_any_element()
         });
         panel
             .child(crate::ui_scroll::with_vertical_scrollbar(
@@ -1220,6 +1258,9 @@ impl LotteryApp {
                 &center.scroll.state,
                 list,
             ))
+            .when(center.slow_page, |panel| {
+                panel.child(page_progress("翻页中…", p))
+            })
             .child(list_corner_mask(p))
     }
 
@@ -1359,10 +1400,11 @@ impl LotteryApp {
                 .child(panel.child(list_corner_mask(p)));
         }
         let center = &self.log_center;
-        let disabled = self.exiting || center.busy() || !center.available;
+        let visible_job = center.visible_job();
+        let disabled = self.exiting || visible_job.is_some() || !center.available;
         let current = center.current(cx);
         let can_act = !disabled && current && center.result.total > 0;
-        let status = match center.job {
+        let status = match visible_job {
             Some(Job::Locate(_)) => "正在定位日志…".into(),
             Some(Job::Query(_)) => "查询中…".into(),
             Some(Job::Export(_)) => "正在导出所有匹配日志…".into(),
@@ -1488,6 +1530,31 @@ mod tests {
         pub(super) static ROW_CELLS: RefCell<[Vec<Bounds<Pixels>>; 2]> = const {
             RefCell::new([Vec::new(), Vec::new()])
         };
+    }
+
+    #[test]
+    fn archive_preserves_only_page_turns_with_visible_rows() {
+        use super::{Job, LogPage};
+        let mut result = LogPage {
+            index: 1,
+            total: 61,
+            rows: vec![crate::log_archive::Row::default()],
+            ..Default::default()
+        };
+        assert!(Job::Query(0).is_page_turn(&result));
+        assert!(Job::Query(2).is_page_turn(&result));
+        for job in [
+            Job::Query(1),
+            Job::Locate(1),
+            Job::Export(true),
+            Job::Delete,
+        ] {
+            assert!(!job.is_page_turn(&result));
+        }
+        // 首次、换筛选及切出后再进入都没有可延用的展示副本。
+        result.rows.clear();
+        assert!(!Job::Query(0).is_page_turn(&result));
+        assert!(!Job::Query(2).is_page_turn(&LogPage::default()));
     }
 
     #[test]
@@ -2333,6 +2400,30 @@ mod tests {
                                     if state.item_count()==200 && viewport.size.height > px(45.) && viewport.size.width > px(200.) && state.bounds_for_item(0).is_some() {
                                         checked.set(checked.get()+1);
                                     }
+                                    // 同一范围来回翻页，短请求和慢请求都不能替换旧列表或挤动筛选栏。
+                                    for slow in [false, true] {
+                                        app.update(cx, |ui, cx| {
+                                            ui.log_center.job = Some(super::Job::Query(1 - page));
+                                            ui.log_center.slow_page = slow;
+                                            assert!(ui.log_center.busy() && ui.log_center.visible_job().is_none());
+                                            ui.search_logs(cx);
+                                            ui.confirm_log_cleanup(window, cx);
+                                            assert!(!window.has_active_dialog(cx));
+                                            assert_eq!(ui.log_center.result.index, page);
+                                            cx.notify();
+                                        });
+                                        window.refresh();
+                                        window.draw(cx).clear(cx);
+                                        assert_eq!(DATE_CELLS.take(), dates);
+                                        let [first, second] = ROW_CELLS.take();
+                                        assert_eq!(first, short);
+                                        assert_eq!(second, long);
+                                    }
+                                    app.update(cx, |ui, cx| {
+                                        ui.log_center.job = None;
+                                        ui.log_center.slow_page = false;
+                                        cx.notify();
+                                    });
                                     // 在真实排版后的中文行内拖选，不能触发行点击，也不写系统剪贴板。
                                     use gpui_kit::{base::TextSelection, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
                                     let start = point(long[2].left() + px(1.), long[2].top() + px(9.));
@@ -2357,6 +2448,13 @@ mod tests {
                                     window.draw(cx).clear(cx);
                                     assert!(window.has_active_dialog(cx));
                                     if page == 0 { check_detail_scroll(window, cx, false); }
+                                    window.close_dialog(cx);
+                                    window.refresh();
+                                    window.draw(cx).clear(cx);
+                                    crate::ui::view::render_tests::activate_another_row(short[2].center(), "enter", window, cx);
+                                    crate::ui::view::LOG_TEST_DETAIL.with_borrow(|text| {
+                                        assert!(text.ends_with("启动"), "回车应打开首行而非上次查看的第二行：{text}");
+                                    });
                                     window.close_dialog(cx);
                                 }
                                 app.update(cx, |ui,cx| {

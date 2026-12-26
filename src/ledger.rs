@@ -194,7 +194,10 @@ impl Ledger {
             if winners.entries.is_empty(){continue;}
             if row.status=="found" {row.detail="已收到获奖名单，活动已结束".into();}
             row.status="ended".into();
-            self.put(row)?;
+            // 历史对账不是新活动，尤其不能让缺少开奖时间的旧红包按本次启动时间排序。
+            let position=self.locate(row.uid,row.room,&row.kind,row.id)?;
+            let updated=row.updated;
+            self.update(position,row,updated,Self::save_rows)?;
             reconciled+=1;
         }
         Ok(reconciled)
@@ -414,6 +417,7 @@ impl Ledger {
         ledger.put(Record{id:5,end:0,..row("found")})?;
         drop(ledger);
         let mut ledger=Ledger::open(&directory).context("reload old discovery records")?;
+        let original_time=ledger.find(1,2,"red",3).unwrap().updated;
         ledger.attach_view(view.clone());
         assert_eq!(ledger.reconcile_logged_draws(&view)?,2);
         assert_eq!(ledger.find(1,2,"red",3).unwrap().status,"ended");
@@ -425,6 +429,7 @@ impl Ledger {
         drop(ledger);
         let reopened=Ledger::open(&directory)?;
         assert_eq!(reopened.find(1,2,"red",3).unwrap().status,"ended");
+        assert_eq!(reopened.find(1,2,"red",3).unwrap().updated,original_time);
         assert_eq!(reopened.find(1,2,"red",5).unwrap().status,"found");
         drop(reopened);
         fs::remove_dir_all(directory).context("clean up reconciliation test database")?;

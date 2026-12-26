@@ -100,7 +100,7 @@ impl LotteryApp {
                                         value.apply(&mut ui.history_query);
                                         ui.history_query.search =
                                             ui.history_search.read(cx).value().trim().to_owned();
-                                        ui.history_page(0, window, cx);
+                                        ui.restart_history(window, cx);
                                     });
                                 }),
                         );
@@ -131,7 +131,7 @@ impl LotteryApp {
                             ui.history_query.room = None;
                             ui.history_query.search =
                                 ui.history_search.read(cx).value().trim().to_owned();
-                            ui.history_page(0, window, cx);
+                            ui.restart_history(window, cx);
                         })),
                 )
             })
@@ -171,7 +171,7 @@ impl LotteryApp {
                         ui.history_query = Query::default();
                         ui.history_search
                             .update(cx, |input, cx| input.set_value("", window, cx));
-                        ui.history_page(0, window, cx);
+                        ui.restart_history(window, cx);
                     })),
             )
             .child(
@@ -200,7 +200,7 @@ impl LotteryApp {
                         "导出 CSV"
                     })
                     .tooltip("将所有页的匹配记录导出到数据目录的 exports 文件夹，不包含账号 UID")
-                    .disabled(!self.can_export_history(cx))
+                    .disabled(self.history_controls_busy() || !self.history_export_ready(cx))
                     .on_click(cx.listener(|ui, _, _, cx| ui.export_history(cx))),
             );
         #[cfg(all(test, feature = "room-records-ui-test"))]
@@ -211,14 +211,13 @@ impl LotteryApp {
     }
 
     // 导出必须基于成功且非空的已执行查询；搜索框仍有未提交文本时，不能把旧结果当作新预览。
-    fn can_export_history(&self, cx: &App) -> bool {
+    fn history_export_ready(&self, cx: &App) -> bool {
         let gate = self.data_directory_gate(cx);
         self.paged()
             && !self.ui_suspended
             && !self.exiting
-            && !gate.restore_pending()
+            && !gate.restore_pending_or_busy()
             && !gate.history_export
-            && !gate.history_read
             && !self.history_error
             && self.history_result.total > 0
             && self.history_search.read(cx).value().trim() == self.history_query.search
@@ -227,7 +226,7 @@ impl LotteryApp {
     // 冻结筛选与查询时刻，在后台导出所有匹配页；相对日期筛选沿用列表查询时的时间基准。
     // 导出会在数据目录生成 CSV，因此全局忙碌标记也参与恢复/退出协调，回调负责释放标记。
     fn export_history(&mut self, cx: &mut Context<Self>) {
-        if !self.can_export_history(cx) {
+        if self.history_busy || !self.history_export_ready(cx) {
             return;
         }
         self.history_exporting = true;

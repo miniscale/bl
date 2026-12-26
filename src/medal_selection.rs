@@ -25,8 +25,11 @@ impl TaskScope {
     fn targets(self, view: &MedalState, visible: &[usize], day: u64) -> TaskTargets {
         // 先与已选集合相交，再交由 TaskTargets 绑定完整快照版本；开始批次前会在共享状态锁内再次核对。
         let anchors = match self {
-            Self::Filtered => visible.iter().map(|&i| view.medals[i].anchor)
-                .filter(|id| view.selected.contains(id)).collect(),
+            Self::Filtered => visible
+                .iter()
+                .map(|&i| view.medals[i].anchor)
+                .filter(|id| view.selected.contains(id))
+                .collect(),
             Self::AllSelected => view.selected.clone(),
         };
         TaskTargets::new(view, day, anchors)
@@ -60,7 +63,10 @@ struct DanmakuPreview {
 
 fn danmaku_done(row: &Medal, day: u64) -> bool {
     // 接口已接受的展示下限也能阻止重复发送；不把它反向当作官方确认完成的证据。
-    let done = |task: &Option<medal::Progress>| task.as_ref().is_some_and(|p| p.done || p.current >= p.target);
+    let done = |task: &Option<medal::Progress>| {
+        task.as_ref()
+            .is_some_and(|p| p.done || p.current >= p.target)
+    };
     row.task_day == day
         && (done(&row.tasks.danmaku)
             || row.local_danmaku_day == Some(day) && done(&row.official_danmaku))
@@ -72,7 +78,13 @@ impl DanmakuPreview {
         Self::new(view, visible, day, TaskScope::AllSelected, message)
     }
 
-    fn new(view: &MedalState, visible: &[usize], day: u64, scope: TaskScope, message: &str) -> Result<Self> {
+    fn new(
+        view: &MedalState,
+        visible: &[usize],
+        day: u64,
+        scope: TaskScope,
+        message: &str,
+    ) -> Result<Self> {
         // 预览只纳入明确未开播或轮播的目标，未知状态单独计数，不能当成离线候选。
         let message = message.trim();
         medal::validate_message(message)?;
@@ -81,7 +93,9 @@ impl DanmakuPreview {
         let (mut completed, mut unqueried, mut missing_task) = (0, 0, 0);
         let mut recipients = Vec::new();
         for (index, row) in view.medals.iter().enumerate() {
-            if !targets.anchors.contains(&row.anchor) { continue; }
+            if !targets.anchors.contains(&row.anchor) {
+                continue;
+            }
             if danmaku_done(row, day) {
                 completed += 1;
                 continue;
@@ -111,8 +125,17 @@ impl DanmakuPreview {
         }
         // 仅提交预览列出的主播。后台再刷新墙时，即便其他主播刚刚下播，也不能补进本轮。
         targets.anchors = recipients.iter().map(|row| row.anchor).collect();
-        Ok(Self { scope, targets, message: message.into(), recipients, live, unknown,
-            completed, unqueried, missing_task })
+        Ok(Self {
+            scope,
+            targets,
+            message: message.into(),
+            recipients,
+            live,
+            unknown,
+            completed,
+            unqueried,
+            missing_task,
+        })
     }
 
     fn selected_targets(&self, selected: &BTreeSet<u64>) -> TaskTargets {
@@ -128,16 +151,28 @@ impl DanmakuPreview {
 }
 
 fn set_recipient_selected(selected: &mut BTreeSet<u64>, anchor: u64, checked: bool) {
-    if checked { selected.insert(anchor); }
-    else { selected.remove(&anchor); }
+    if checked {
+        selected.insert(anchor);
+    } else {
+        selected.remove(&anchor);
+    }
 }
 
 impl MedalPanel {
-    pub(super) fn scope_controls(&self, visible: usize, hidden: usize, c: Colors, cx: &Context<Self>) -> Div {
+    pub(super) fn scope_controls(
+        &self,
+        visible: usize,
+        hidden: usize,
+        c: Colors,
+        cx: &Context<Self>,
+    ) -> Div {
         let all = self.task_scope == TaskScope::AllSelected;
         let mut controls = row().flex_wrap().items_center().gap_2().text_xs();
         controls = controls.child(label("手动任务范围").text_color(c.muted));
-        for (scope, count) in [(TaskScope::Filtered, visible), (TaskScope::AllSelected, visible + hidden)] {
+        for (scope, count) in [
+            (TaskScope::Filtered, visible),
+            (TaskScope::AllSelected, visible + hidden),
+        ] {
             let active = self.task_scope == scope;
             let button = Button::new(("medal-scope", scope as usize)).small().compact().ghost()
                 .label(format!("{} {count}", scope.label()))
@@ -169,7 +204,9 @@ impl MedalPanel {
 
     pub(super) fn start_selected(&mut self, action: Action, cx: &mut Context<Self>) {
         let day = medal::beijing_day(crate::model::now());
-        let targets = self.task_scope.targets(&self.view, &self.visible_indices(cx, day), day);
+        let targets = self
+            .task_scope
+            .targets(&self.view, &self.visible_indices(cx, day), day);
         self.start(action, Some(targets), cx);
     }
 
@@ -180,7 +217,9 @@ impl MedalPanel {
     }
 
     pub(super) fn preview_danmaku(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.preview || self.suspended || self.closing || self.busy() { return; }
+        if self.preview || self.suspended || self.closing || self.busy() {
+            return;
+        }
         let plan = match self.danmaku_plan(cx) {
             Ok(plan) => Rc::new(plan),
             Err(error) => return self.feedback(Err(error), "", cx),
@@ -344,21 +383,34 @@ fn drag_rect(
 
 // 起始行仍有实测边界时直接做相交检查。跨屏拖动时，虚拟列表可能已回收起始行，需要补出中间的命中项。
 fn extend_drag(
-    first_anchor: u64, columns: u16, visible: &[usize], medals: &[Medal],
-    hits: &[(u64, Bounds<Pixels>)], rect: Bounds<Pixels>,
+    first_anchor: u64,
+    columns: u16,
+    visible: &[usize],
+    medals: &[Medal],
+    hits: &[(u64, Bounds<Pixels>)],
+    rect: Bounds<Pixels>,
 ) -> Vec<(u64, Bounds<Pixels>)> {
     // 起始行仍在视口时仅使用本帧实测边界；只有它被回收后，才根据筛选顺序和已命中的列补足跨屏区间。
     let mut result = hits.to_vec();
-    if hits.iter().any(|(id, _)| *id == first_anchor) { return result; }
+    if hits.iter().any(|(id, _)| *id == first_anchor) {
+        return result;
+    }
     let cols = usize::from(columns.max(1));
     // 行列号要从筛选结果中的位置计算。起始主播已被筛掉时放弃本次操作，避免误选同一位置上的其他主播。
-    let positions: HashMap<_, _> = visible.iter().enumerate()
-        .map(|(pos, &i)| (medals[i].anchor, pos)).collect();
-    let Some(&start) = positions.get(&first_anchor) else { return Vec::new(); };
+    let positions: HashMap<_, _> = visible
+        .iter()
+        .enumerate()
+        .map(|(pos, &i)| (medals[i].anchor, pos))
+        .collect();
+    let Some(&start) = positions.get(&first_anchor) else {
+        return Vec::new();
+    };
     let mut span = start / cols..=start / cols;
     let mut selected_columns = BTreeSet::new();
     for (id, bounds) in hits {
-        if !rect.intersects(bounds) { continue; }
+        if !rect.intersects(bounds) {
+            continue;
+        }
         if let Some(&pos) = positions.get(id) {
             let row = pos / cols;
             span = row.min(*span.start())..=row.max(*span.end());
@@ -401,7 +453,9 @@ impl WallSelection {
     pub(super) fn new(highlights: &[Filter]) -> Self {
         // 恢复偏好时按固定枚举顺序去重，并忽略“全部”，使分段颜色稳定且不会把所有卡片都高亮。
         Self {
-            highlights: Filter::ALL.into_iter().map(|(filter, _)| filter)
+            highlights: Filter::ALL
+                .into_iter()
+                .map(|(filter, _)| filter)
                 .filter(|filter| *filter != Filter::All && highlights.contains(filter))
                 .collect(),
             drag: None,
@@ -438,7 +492,10 @@ fn highlight_color(filter: Filter, c: Colors) -> Hsla {
 fn border_segment(bounds: Bounds<Pixels>, index: usize, count: usize) -> Bounds<Pixels> {
     // 相邻区段共用同一条分界线，按总宽度直接算端点，避免反复累加小数宽度造成接缝。
     let edge = |i| bounds.left() + bounds.size.width * (i as f32 / count as f32);
-    Bounds::from_corners(point(edge(index), bounds.top()), point(edge(index + 1), bounds.bottom()))
+    Bounds::from_corners(
+        point(edge(index), bounds.top()),
+        point(edge(index + 1), bounds.bottom()),
+    )
 }
 
 impl MedalPanel {
@@ -488,8 +545,11 @@ impl MedalPanel {
         if self.selection.highlights.is_empty() {
             return item;
         }
-        let colors: Vec<_> = self.selection.matches(medal, &self.view.selected, day)
-            .map(|(filter, _)| highlight_color(filter, c)).collect();
+        let colors: Vec<_> = self
+            .selection
+            .matches(medal, &self.view.selected, day)
+            .map(|(filter, _)| highlight_color(filter, c))
+            .collect();
         if colors.is_empty() {
             // 高亮开启后，普通勾选只由复选框表示，以免主题色与高亮混淆。
             return item.border_color(c.line);
@@ -501,10 +561,15 @@ impl MedalPanel {
                 move |bounds, _, window, _| {
                     let (outer, radius) = (bounds, window.rem_size() * 0.75);
                     for (index, &color) in colors.iter().enumerate() {
-                        let mask = ContentMask { bounds: border_segment(outer, index, colors.len()) };
+                        let mask = ContentMask {
+                            bounds: border_segment(outer, index, colors.len()),
+                        };
                         window.with_content_mask(Some(mask), |window| {
-                            window.paint_quad(outline(outer, color, Default::default())
-                                .corner_radii(radius).border_widths(px(2.)));
+                            window.paint_quad(
+                                outline(outer, color, Default::default())
+                                    .corner_radii(radius)
+                                    .border_widths(px(2.)),
+                            );
                         });
                     }
                 },
@@ -528,7 +593,9 @@ impl MedalPanel {
             return div().id(id);
         }
         let anchors: Vec<_> = medals.iter().map(|&i| self.view.medals[i].anchor).collect();
-        let Some(&first_anchor) = anchors.first() else { return div().id(id); };
+        let Some(&first_anchor) = anchors.first() else {
+            return div().id(id);
+        };
         div()
             .on_children_prepainted(move |items, _, _| {
                 hits.0
@@ -541,7 +608,8 @@ impl MedalPanel {
                 cx.listener(move |panel, event: &MouseDownEvent, window, cx| {
                     // 卡片获得焦点时 GPUI 也会 prevent_default，不能据此否决空白处框选。
                     // 按钮、链接和复选框各自拦截按下事件；文字区域仍留给拖选。
-                    if !gpui_kit::base::TextSelection::is_selectable_at(event.position, window, cx) {
+                    if !gpui_kit::base::TextSelection::is_selectable_at(event.position, window, cx)
+                    {
                         panel.selection.drag = Some(Drag {
                             first_anchor,
                             start: event.position,
@@ -582,11 +650,20 @@ impl MedalPanel {
             // capture_any_mouse_up 在 click 派发前截获真正拖动；阻止它继续冒泡到卡片 on_click。
             // 小于阈值的纯单击没有 rectangle，仍会正常派发详情点击。
             cx.stop_propagation();
-            let targets = extend_drag(drag.first_anchor, columns, &visible, &panel.view.medals, &hits.0.borrow(), rect);
+            let targets = extend_drag(
+                drag.first_anchor,
+                columns,
+                &visible,
+                &panel.view.medals,
+                &hits.0.borrow(),
+                rect,
+            );
             // 任务或保存开始后不再接受框选；目标计算与真正写入之间仍需做下面的账号及版本校验。
             let mut state = panel.state.lock().unwrap();
             // 命中范围基于界面快照计算。共享状态若已切换账号或先更新了一版，就不能再把这批下标对应的选择写回。
-            if state.uid != panel.view.uid || state.revision != panel.view.revision { return; }
+            if state.uid != panel.view.uid || state.revision != panel.view.revision {
+                return;
+            }
             if apply_box(&mut state.selected, &targets, rect, drag.add) {
                 state.revision += 1;
                 panel.view.selected.clone_from(&state.selected);
@@ -637,15 +714,25 @@ impl MedalPanel {
 mod tests {
     // 直接验证范围集合和几何计算，避免依赖界面截图推断屏外选项、筛选顺序或零面积命中行为。
     use super::{
-        apply_box, drag_rect, point, px, set_recipient_selected, BTreeSet, Bounds, DanmakuPreview, Filter, Medal,
-        MedalState, Pixels, Point, TaskScope, WallSelection,
+        apply_box, drag_rect, point, px, set_recipient_selected, BTreeSet, Bounds, DanmakuPreview,
+        Filter, Medal, MedalState, Pixels, Point, TaskScope, WallSelection,
     };
     use crate::medal::{Progress, Tasks};
 
     fn danmaku_candidate(anchor: u64, live: Option<u64>, day: u64) -> Medal {
         Medal {
-            anchor, live, task_day: day, detail_verified: true,
-            tasks: Tasks { danmaku: Some(Progress { current: 1, target: 3, done: false }), ..Default::default() },
+            anchor,
+            live,
+            task_day: day,
+            detail_verified: true,
+            tasks: Tasks {
+                danmaku: Some(Progress {
+                    current: 1,
+                    target: 3,
+                    done: false,
+                }),
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -654,17 +741,34 @@ mod tests {
     fn filtered_tasks_use_the_whole_result_without_replacing_draft_or_saved_choices() {
         // 目标含第 500 位，证明当前范围覆盖完整结果；生成目标后当前草稿和已保存名单均应保持原样。
         let view = MedalState {
-            medals: (1..=500).map(|anchor| Medal { anchor, ..Default::default() }).collect(),
+            medals: (1..=500)
+                .map(|anchor| Medal {
+                    anchor,
+                    ..Default::default()
+                })
+                .collect(),
             selected: [1, 2, 500].into(),
             saved_selection: Some(std::sync::Arc::new([2, 3].into())),
             ..Default::default()
         };
         let visible = [0, 2, 499];
-        assert_eq!(TaskScope::Filtered.targets(&view, &visible, 8).anchors, BTreeSet::from([1, 500]));
-        assert!(TaskScope::Filtered.targets(&view, &[2], 8).anchors.is_empty());
-        assert_eq!(TaskScope::default().targets(&view, &[], 8).anchors, BTreeSet::from([1, 2, 500]));
+        assert_eq!(
+            TaskScope::Filtered.targets(&view, &visible, 8).anchors,
+            BTreeSet::from([1, 500])
+        );
+        assert!(TaskScope::Filtered
+            .targets(&view, &[2], 8)
+            .anchors
+            .is_empty());
+        assert_eq!(
+            TaskScope::default().targets(&view, &[], 8).anchors,
+            BTreeSet::from([1, 2, 500])
+        );
         assert_eq!(view.selected, BTreeSet::from([1, 2, 500]));
-        assert_eq!(view.saved_selection.as_deref(), Some(&BTreeSet::from([2, 3])));
+        assert_eq!(
+            view.saved_selection.as_deref(),
+            Some(&BTreeSet::from([2, 3]))
+        );
     }
 
     #[test]
@@ -672,8 +776,11 @@ mod tests {
         // 同时放入离线、直播、未知与轮播状态，核对筛选外提示、去空白文字、上限和空候选计划。
         let view = MedalState {
             uid: 7,
-            medals: [Some(0), Some(1), None, Some(2), Some(0)].into_iter().enumerate()
-                .map(|(i, live)| danmaku_candidate(i as u64 + 1, live, 8)).collect(),
+            medals: [Some(0), Some(1), None, Some(2), Some(0)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, live)| danmaku_candidate(i as u64 + 1, live, 8))
+                .collect(),
             selected: [1, 2, 3, 4].into(),
             ..Default::default()
         };
@@ -683,11 +790,17 @@ mod tests {
         assert_eq!(plan.targets.anchors, BTreeSet::from([1]));
         assert_eq!((plan.live, plan.unknown), (1, 1));
         assert!(!plan.recipients[0].hidden);
-        assert_eq!((plan.recipients[0].live, plan.recipients[0].progress), (0, (1, 3)));
+        assert_eq!(
+            (plan.recipients[0].live, plan.recipients[0].progress),
+            (0, (1, 3))
+        );
         let all = preview(TaskScope::AllSelected, "晚上好").unwrap();
         assert_eq!(all.targets.anchors, BTreeSet::from([1, 4]));
         assert!(all.recipients[1].hidden);
-        assert_eq!((all.recipients[1].live, all.recipients[1].progress), (2, (1, 3)));
+        assert_eq!(
+            (all.recipients[1].live, all.recipients[1].progress),
+            (2, (1, 3))
+        );
         assert_ne!(plan, preview(TaskScope::Filtered, "早上好").unwrap());
         assert!(preview(TaskScope::Filtered, "  ").is_err());
         assert!(preview(TaskScope::Filtered, &"字".repeat(21)).is_err());
@@ -699,7 +812,10 @@ mod tests {
     #[test]
     fn danmaku_preview_uses_all_selected_hosts_even_when_filter_has_no_matches() {
         let view = MedalState {
-            medals: vec![danmaku_candidate(1, Some(0), 8), danmaku_candidate(2, Some(2), 8)],
+            medals: vec![
+                danmaku_candidate(1, Some(0), 8),
+                danmaku_candidate(2, Some(2), 8),
+            ],
             selected: [1, 2].into(),
             ..Default::default()
         };
@@ -714,7 +830,10 @@ mod tests {
     #[test]
     fn danmaku_preview_marks_only_unmatched_selected_hosts_as_hidden() {
         let view = MedalState {
-            medals: vec![danmaku_candidate(1, Some(0), 8), danmaku_candidate(2, Some(2), 8)],
+            medals: vec![
+                danmaku_candidate(1, Some(0), 8),
+                danmaku_candidate(2, Some(2), 8),
+            ],
             selected: [1, 2].into(),
             ..Default::default()
         };
@@ -722,18 +841,37 @@ mod tests {
         // 匹配墙面筛选的主播正常显示，筛选外候选仍进入预览并被明确标注。
         let plan = DanmakuPreview::all_selected(&view, &[0], 8, "晚上好").unwrap();
         assert_eq!(plan.targets.anchors, BTreeSet::from([1, 2]));
-        assert_eq!(plan.recipients.iter().map(|row| row.hidden).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(
+            plan.recipients
+                .iter()
+                .map(|row| row.hidden)
+                .collect::<Vec<_>>(),
+            [false, true]
+        );
     }
 
     #[test]
     fn danmaku_preview_keeps_queried_replay_after_like_but_not_pending_danmaku() {
         let mut row = danmaku_candidate(9, Some(2), 8);
-        row.tasks.like = Some(Progress { current: 10, target: 10, done: true });
-        row.tasks.danmaku = Some(Progress { current: 0, target: 10, done: false });
+        row.tasks.like = Some(Progress {
+            current: 10,
+            target: 10,
+            done: true,
+        });
+        row.tasks.danmaku = Some(Progress {
+            current: 0,
+            target: 10,
+            done: false,
+        });
         row.detail_verified = false;
         row.danmaku_preview_only = true;
-        let mut view = MedalState { medals: vec![row], selected: [9].into(), ..Default::default() };
-        let plan = |view: &MedalState, day| DanmakuPreview::all_selected(view, &[], day, "比心").unwrap();
+        let mut view = MedalState {
+            medals: vec![row],
+            selected: [9].into(),
+            ..Default::default()
+        };
+        let plan =
+            |view: &MedalState, day| DanmakuPreview::all_selected(view, &[], day, "比心").unwrap();
         assert_eq!(plan(&view, 8).recipients[0].progress, (0, 10));
         assert_eq!(plan(&view, 9).unqueried, 1);
         view.medals[0].danmaku_preview_only = false;
@@ -743,7 +881,9 @@ mod tests {
     #[test]
     fn danmaku_preview_only_lists_queried_incomplete_tasks() {
         // 覆盖官方完成、计数达标、本地已接受下限、过期/未查询、无任务、开播与未知状态。
-        let mut medals: Vec<_> = (1..=12).map(|anchor| danmaku_candidate(anchor, Some(0), 8)).collect();
+        let mut medals: Vec<_> = (1..=12)
+            .map(|anchor| danmaku_candidate(anchor, Some(0), 8))
+            .collect();
         medals[0].tasks.danmaku.as_mut().unwrap().done = true;
         medals[1].tasks.danmaku.as_mut().unwrap().current = 3;
         medals[2].local_danmaku_day = Some(8);
@@ -760,19 +900,38 @@ mod tests {
         medals[10].live = Some(2);
         medals.push(danmaku_candidate(1_703_797_642, Some(0), 8));
         let view = MedalState {
-            selected: (1..=11).chain([1_703_797_642]).collect(), medals,
+            selected: (1..=11).chain([1_703_797_642]).collect(),
+            medals,
             ..Default::default()
         };
         let visible: Vec<_> = (0..view.medals.len()).collect();
         for scope in [TaskScope::Filtered, TaskScope::AllSelected] {
             let plan = DanmakuPreview::new(&view, &visible, 8, scope, "晚上好").unwrap();
-            assert_eq!(plan.targets.anchors, BTreeSet::from([10, 11, 1_703_797_642]));
-            assert_eq!(plan.recipients.iter().map(|row| row.anchor).collect::<Vec<_>>(), [10, 11, 1_703_797_642]);
-            assert_eq!((plan.completed, plan.unqueried, plan.missing_task), (3, 2, 1));
+            assert_eq!(
+                plan.targets.anchors,
+                BTreeSet::from([10, 11, 1_703_797_642])
+            );
+            assert_eq!(
+                plan.recipients
+                    .iter()
+                    .map(|row| row.anchor)
+                    .collect::<Vec<_>>(),
+                [10, 11, 1_703_797_642]
+            );
+            assert_eq!(
+                (plan.completed, plan.unqueried, plan.missing_task),
+                (3, 2, 1)
+            );
             assert_eq!((plan.live, plan.unknown), (1, 2));
-            assert!(plan.selected_targets(&BTreeSet::from([1, 12])).anchors.is_empty());
-            assert_eq!(plan.selected_targets(&BTreeSet::from([1, 10, 1_703_797_642])).anchors,
-                BTreeSet::from([10, 1_703_797_642]));
+            assert!(plan
+                .selected_targets(&BTreeSet::from([1, 12]))
+                .anchors
+                .is_empty());
+            assert_eq!(
+                plan.selected_targets(&BTreeSet::from([1, 10, 1_703_797_642]))
+                    .anchors,
+                BTreeSet::from([10, 1_703_797_642])
+            );
         }
     }
 
@@ -780,8 +939,11 @@ mod tests {
     fn danmaku_session_selection_cannot_expand_candidates_or_mutate_wall_choices() {
         // 名单覆盖屏外第500项；本次取消、全部取消、再次勾选和名单外UID均只影响本次发送子集。
         let view = MedalState {
-            uid: 7, revision: 42,
-            medals: (1..=500).map(|anchor| danmaku_candidate(anchor, Some(0), 8)).collect(),
+            uid: 7,
+            revision: 42,
+            medals: (1..=500)
+                .map(|anchor| danmaku_candidate(anchor, Some(0), 8))
+                .collect(),
             selected: [1, 2, 500].into(),
             saved_selection: Some(std::sync::Arc::new([2].into())),
             ..Default::default()
@@ -793,7 +955,10 @@ mod tests {
         assert_eq!(chosen.len(), 2);
         set_recipient_selected(&mut chosen, 1, false);
         assert_eq!(chosen.len(), 1, "取消一位后实时数量减少");
-        assert_eq!(plan.selected_targets(&chosen).anchors, BTreeSet::from([500]));
+        assert_eq!(
+            plan.selected_targets(&chosen).anchors,
+            BTreeSet::from([500])
+        );
         set_recipient_selected(&mut chosen, 500, false);
         assert!(chosen.is_empty(), "全部取消后实时数量归零");
         assert!(plan.selected_targets(&chosen).anchors.is_empty());
@@ -801,35 +966,68 @@ mod tests {
         assert_eq!(chosen.len(), 1, "重新勾选后实时数量增加");
         set_recipient_selected(&mut chosen, 2, true);
         set_recipient_selected(&mut chosen, 1_703_797_642, true);
-        assert_eq!(plan.selected_targets(&chosen).anchors, BTreeSet::from([1]), "本次勾选不能加入计划外主播");
+        assert_eq!(
+            plan.selected_targets(&chosen).anchors,
+            BTreeSet::from([1]),
+            "本次勾选不能加入计划外主播"
+        );
         assert_eq!(view.selected, BTreeSet::from([1, 2, 500]));
         assert_eq!(view.saved_selection.as_deref(), Some(&BTreeSet::from([2])));
-        assert_eq!(DanmakuPreview::new(&view, &[0, 499], 8, TaskScope::Filtered, "晚上好").unwrap(), plan);
+        assert_eq!(
+            DanmakuPreview::new(&view, &[0, 499], 8, TaskScope::Filtered, "晚上好").unwrap(),
+            plan
+        );
     }
 
     #[test]
     fn danmaku_confirmation_snapshot_changes_for_progress_status_identity_day_and_scope() {
         let view = MedalState {
-            uid: 7, revision: 42,
-            medals: vec![danmaku_candidate(1, Some(0), 8), danmaku_candidate(2, Some(2), 8)],
+            uid: 7,
+            revision: 42,
+            medals: vec![
+                danmaku_candidate(1, Some(0), 8),
+                danmaku_candidate(2, Some(2), 8),
+            ],
             selected: [1, 2].into(),
             ..Default::default()
         };
         let plan = DanmakuPreview::new(&view, &[0], 8, TaskScope::Filtered, "晚上好").unwrap();
         let check_changed = |changed: &MedalState| {
-            assert_ne!(DanmakuPreview::new(changed, &[0], 8, TaskScope::Filtered, "晚上好").unwrap(), plan);
+            assert_ne!(
+                DanmakuPreview::new(changed, &[0], 8, TaskScope::Filtered, "晚上好").unwrap(),
+                plan
+            );
         };
         let mut changed = view.clone();
         changed.medals[0].tasks.danmaku.as_mut().unwrap().current = 2;
         check_changed(&changed);
-        changed = view.clone(); changed.medals[0].live = Some(1); check_changed(&changed);
-        changed = view.clone(); changed.medals[0].detail_verified = false; check_changed(&changed);
-        changed = view.clone(); changed.medals[0].tasks.danmaku.as_mut().unwrap().done = true; check_changed(&changed);
-        changed = view.clone(); changed.uid = 9; check_changed(&changed);
-        changed = view.clone(); changed.revision += 1; check_changed(&changed);
-        assert_ne!(DanmakuPreview::new(&view, &[0], 9, TaskScope::Filtered, "晚上好").unwrap(), plan);
-        assert_ne!(DanmakuPreview::new(&view, &[0], 8, TaskScope::AllSelected, "晚上好").unwrap(), plan);
-        assert_ne!(DanmakuPreview::new(&view, &[1], 8, TaskScope::Filtered, "晚上好").unwrap(), plan);
+        changed = view.clone();
+        changed.medals[0].live = Some(1);
+        check_changed(&changed);
+        changed = view.clone();
+        changed.medals[0].detail_verified = false;
+        check_changed(&changed);
+        changed = view.clone();
+        changed.medals[0].tasks.danmaku.as_mut().unwrap().done = true;
+        check_changed(&changed);
+        changed = view.clone();
+        changed.uid = 9;
+        check_changed(&changed);
+        changed = view.clone();
+        changed.revision += 1;
+        check_changed(&changed);
+        assert_ne!(
+            DanmakuPreview::new(&view, &[0], 9, TaskScope::Filtered, "晚上好").unwrap(),
+            plan
+        );
+        assert_ne!(
+            DanmakuPreview::new(&view, &[0], 8, TaskScope::AllSelected, "晚上好").unwrap(),
+            plan
+        );
+        assert_ne!(
+            DanmakuPreview::new(&view, &[1], 8, TaskScope::Filtered, "晚上好").unwrap(),
+            plan
+        );
     }
 
     fn p(x: f32, y: f32) -> Point<Pixels> {
@@ -874,17 +1072,26 @@ mod tests {
     #[test]
     fn drag_across_recycled_rows_uses_filtered_order_and_column() {
         // 只显示奇数 UID 并分成两列，第二列应为 3、7、11……。只提供末行边界，再反向框选取消，校验中间行的还原。
-        let medals: Vec<_> = (1..=500).map(|anchor| Medal { anchor, ..Default::default() }).collect();
+        let medals: Vec<_> = (1..=500)
+            .map(|anchor| Medal {
+                anchor,
+                ..Default::default()
+            })
+            .collect();
         let visible: Vec<_> = (0..500).step_by(2).collect();
         let rect = Bounds::from_corners(p(11., 0.), p(16., 8.));
         let mut selected = BTreeSet::from([2, 498]);
         for (start, last, add) in [(1, 101, true), (101, 1, false)] {
-            let hits = [(last, Bounds::from_corners(p(0., 0.), p(10., 10.))),
-                        (last+2, Bounds::from_corners(p(10., 0.), p(20., 10.)))];
+            let hits = [
+                (last, Bounds::from_corners(p(0., 0.), p(10., 10.))),
+                (last + 2, Bounds::from_corners(p(10., 0.), p(20., 10.))),
+            ];
             let targets = super::extend_drag(start, 2, &visible, &medals, &hits, rect);
             assert!(apply_box(&mut selected, &targets, rect, add));
             let mut expected = BTreeSet::from([2, 498]);
-            if add { expected.extend((3..=103).step_by(4)); }
+            if add {
+                expected.extend((3..=103).step_by(4));
+            }
             assert_eq!(selected, expected);
         }
     }

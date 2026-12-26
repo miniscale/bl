@@ -150,7 +150,27 @@ fn hidden_backup_sync_options_package_preview_merge_conflicts_and_close() {
                         app.update(cx,|ui,cx|ui.webdav.directory.update(cx,|s,cx|s.set_value("https://example.invalid/",window,cx)));
                         assert!(super::http_warning(app.read(cx).webdav.saved.as_ref().map(|saved|&saved.config)).is_some(),"未保存HTTPS草稿不能隐藏实际HTTP连接的警示");
                         app.update(cx,|ui,cx|ui.webdav.directory.update(cx,|s,cx|s.set_value(config.directory.clone(),window,cx)));
-                        let b=target("preferences",&app,window,cx);click(b.center(),window,cx);
+                        // 翻页等待帧仍显示原控件，但不能改变选择或启动第二次操作。
+                        let b=target("preferences",&app,window,cx);
+                        app.update(cx, |ui, cx| {
+                            ui.backup_sync.busy = true;
+                            assert!(ui.sync_controls_disabled(cx));
+                            ui.backup_sync.paging_conflicts = true;
+                            assert!(ui.sync_disabled(cx) && !ui.sync_controls_disabled(cx));
+                            assert!(ui.data_directory_gate(cx).blocks_exit());
+                            cx.notify();
+                        });
+                        draw(window, cx);
+                        assert_eq!(BOUNDS.with(|m| m.borrow()["preferences"]), b);
+                        click(b.center(), window, cx);
+                        assert!(!app.read(cx).backup_sync.draft.preferences);
+                        app.update(cx, |ui, cx| {
+                            ui.backup_sync.paging_conflicts = false;
+                            ui.backup_sync.busy = false;
+                            cx.notify();
+                        });
+                        draw(window, cx);
+                        click(b.center(),window,cx);
                         assert!(app.read(cx).backup_sync.draft.preferences);assert!(!app.read(cx).backup_sync.saved.as_ref().unwrap().preferences);
                         let b=target("save",&app,window,cx);click(b.center(),window,cx);
                         assert!(crate::backup_bundle::Options::load(&crate::store::dir()).unwrap().preferences);

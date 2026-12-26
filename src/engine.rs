@@ -6,6 +6,8 @@
 //! 停止时可取消只读任务。已开始的参与提交会继续等到响应完成或请求报错，再按结果更新账本。
 use crate::{api::{Api,CooldownActive,LIVE,LocalCancellation,MAIN,num,text},ledger::{Ledger,LedgerEntry,Record,SUBMITTED_STATUSES},model::{Config,RoomSnapshot,Shared,now},policy};
 use crate::logging::LogEvent;
+use crate::{medal::SharedMedals,red_scope::Decision,ui_layout::RoomLabel};
+use std::collections::BTreeMap;
 use crate::lottery_result::{self, Change};
 use anyhow::{ensure,Context,Result};
 use serde_json::{Value,json};
@@ -31,11 +33,13 @@ struct ConfirmedLive {live:u64,received:std::time::Instant}
 /// 发布新版本时保留原有唤醒器，使持有旧快照的调度循环也能及时获知设置变化。
 #[derive(Clone)]
 struct RuntimeState {config:Arc<Config>,room_generations:Arc<HashMap<u64,u64>>,room_identities:Arc<HashMap<u64,(u64,u64)>>,
+    red_uid:u64,red_wall:SharedMedals,red_groups:Arc<BTreeMap<u64,RoomLabel>>,
     safety:connectivity::Safety,
     room_live:Arc<HashMap<u64,ConfirmedLive>>,next_generation:u64,revision:u64,wake:Arc<tokio::sync::Notify>}
 impl RuntimeState {
     fn new(config:Config)->Self {
         let mut state=Self{config:Arc::new(config),room_generations:Arc::new(HashMap::new()),room_identities:Default::default(),
+            red_uid:0,red_wall:Default::default(),red_groups:Default::default(),
             safety:Default::default(),room_live:Default::default(),next_generation:0,revision:0,wake:Default::default()};
         state.update_generations();state
     }
@@ -69,10 +73,11 @@ pub struct Runner {stop:Arc<AtomicBool>,thread:Option<std::thread::JoinHandle<()
 struct ManualJoin {key:ResultKey, source:u64, generation:u64, end:u64}
 impl Runner {
     /// 成功返回表示监控线程已创建。账本准备和登录检查在后台完成，界面通过共享视图获知结果。
-    pub fn start(mut config:Config,api:Api,view:Shared,recovered:Option<Ledger>)->Result<Self>{
+    pub fn start(mut config:Config,api:Api,view:Shared,recovered:Option<Ledger>,wall:SharedMedals,labels:&BTreeMap<u64,RoomLabel>)->Result<Self>{
         // 在创建线程前验证配置，避免无效设置被发布到共享视图。
         config.validate()?;
         let config=runtime_config(config);
+        {let mut state=config.lock().unwrap();state.red_wall=wall;state.red_groups=Arc::new(labels.clone());}
         let initial=config.lock().unwrap().config.clone();
         {
             let mut state=view.lock().unwrap();
@@ -120,6 +125,9 @@ impl Runner {
         ensure!(view.running,"请先启动监控并等待账号验证");
         let source=view.rooms.iter().find(|r|r.id==row.room&&r.live.is_some()&&cfg.room_generations.contains_key(&r.source)).context("请先监控这个房间并等待状态确认")?.source;
         self.manual.try_send(ManualJoin{key:result_key(row),source,generation:cfg.room_generations[&source],end:row.end}).map_err(|_|anyhow::anyhow!("参与队列已满或监控已停止"))
+    }
+    pub fn update_red_groups(&self, labels:&BTreeMap<u64,RoomLabel>) {
+        self.config.lock().unwrap().red_groups=Arc::new(labels.clone());
     }
     /// 先验证并发布配置，再更新监控请求间隔和视图日志设置。现有线程继续工作。
     pub fn update_config(&self,config:Config)->Result<()> {
@@ -347,6 +355,14 @@ fn publish_room_identity_at(config:&RuntimeConfig,room:&mut Room,info:&RoomInfo,
     if !stale.is_empty() {state.prune_live();}
     true
 }
+fn red_scope_block(cfg:&RuntimeState,room:&Room)->Option<&'static str> {
+    if room.manual {return None;}
+    match cfg.red_scope.decide(room.source,room.id,room.anchor,cfg.red_uid,&cfg.red_wall,&cfg.red_groups,&cfg.room_identities,now()) {
+        Decision::Allow=>None,
+        Decision::Deny=>Some("不在红包自动参与范围内"),
+        Decision::Unknown=>Some("红包自动参与范围未确认，请检查账号并刷新勋章墙"),
+    }
+}
 /// 每次写入前按当前配置检查来源代次、时间、关键词和资格过滤。
 /// 手动参与可绕过自动参与开关。涉及新增关注的请求还要核对自动关注开关。
 fn write_guard(config:&RuntimeConfig,room:&Room,kind:&str,title:&str,end:u64,follow:bool,v:&Value)->Result<()> {
@@ -357,6 +373,7 @@ fn write_guard(config:&RuntimeConfig,room:&Room,kind:&str,title:&str,end:u64,fol
         LocalCancellation(if kind=="red" {"未开播红包检查已关闭，取消未发送请求"} else {"房间已下播，取消未发送请求"}));
     let block=if room.manual {filter_block(&cfg,title,end,now())}else{participation_block(&cfg,kind,title,end,now())};
     if let Some(reason)=block.or_else(||requirement_block(&cfg,kind,v)) {anyhow::bail!(LocalCancellation(reason));}
+    if kind=="red" {if let Some(reason)=red_scope_block(&cfg,room) {anyhow::bail!(LocalCancellation(reason));}}
     ensure!(!follow||cfg.auto_follow,LocalCancellation("自动关注已关闭，取消未发送请求"));Ok(())
 }
 // 闭包固定本次复核得到的活动资料，配置则留到实际发送前再读。限速等待期间两者的生命周期不同。
@@ -613,6 +630,7 @@ async fn run(config:RuntimeConfig,api:Api,mut ledger:Ledger,stop:Arc<AtomicBool>
     let nav=api.nav().await?;let uid=num(&nav["mid"]);
     ensure!(uid>0&&nav["isLogin"]==true,"登录失效，请保存有效Cookie");
     api.check_uid(uid)?;
+    config.lock().unwrap().red_uid=uid;
     {let mut v=view.lock().unwrap();v.account=text(&nav["uname"]).to_owned();v.running=true;v.revision+=1;}
     event_log(&view,LogEvent::Monitor,"账号已确认，启动房间监控");
     for target in ledger.follow_reviews(uid)? {
@@ -1384,7 +1402,9 @@ async fn handle_entry(api:&Api,cfg:&RuntimeConfig,uid:u64,r:&Room,kind:&str,id:u
     let list_end=policy::end_at(&v);
     let ended=num(&v["lot_status"])==2 || (list_end>0 && list_end<=now());
     let mut red_verified=false;
-    if kind=="red"&&!ended&&num(&v["user_status"])!=1&&!lottery_result::has_winners(kind,&v)&&(r.manual||cfg.lock().unwrap().auto_red) {
+    if kind=="red"&&!ended&&num(&v["user_status"])!=1&&!lottery_result::has_winners(kind,&v)&&(r.manual||{
+        let current=cfg.lock().unwrap();current.auto_red&&red_scope_block(&current,r).is_none()
+    }) {
         // 只为可能参与的活动查询详情。空详情与返回其他场次、请求失败分开处理。
         let detail_api=if list_end>0&&!r.manual {api.before(list_end.min(previous.as_ref().map(|row|row.end).filter(|end|*end>0).unwrap_or(list_end)))}else{api.clone()};
         let response=detail_api.get(LIVE,"/xlive/lottery-interface/v1/popularityRedPocket/RedPocketGetInfo",&[("room_id",r.id.to_string()),("lot_id",id.to_string())]).await;

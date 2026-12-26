@@ -240,12 +240,21 @@ async fn danmaku_acceptance_and_confirmation_require_separate_evidence() {
         let state = worker.state.lock().unwrap();
         let s = &state.stats;
         assert_eq!((s.sent, s.accepted, s.confirmed), (1, accepted, confirmed));
-        assert_eq!(requests.iter().filter(|r| r.contains(WALL)).count(), 1 + accepted);
+        assert_eq!(
+            requests.iter().filter(|r| r.contains(WALL)).count(),
+            1 + accepted
+        );
         if accepted == 1 {
             let row = &state.medals[0];
-            assert_eq!((row.intimacy, row.today_feed, row.day_limit), (42, 12, 20000));
+            assert_eq!(
+                (row.intimacy, row.today_feed, row.day_limit),
+                (42, 12, 20000)
+            );
             assert!(row.tasks.danmaku.as_ref().unwrap().done);
-            assert_eq!(row.confirmed_danmaku(worker.day).is_some_and(|p| p.done), confirmed == 1);
+            assert_eq!(
+                row.confirmed_danmaku(worker.day).is_some_and(|p| p.done),
+                confirmed == 1
+            );
         }
         assert_eq!(s.rejected, usize::from(code != 0));
         assert_eq!((s.ok, s.failed), (accepted, 1 - accepted));
@@ -258,13 +267,22 @@ async fn danmaku_acceptance_and_confirmation_require_separate_evidence() {
 }
 
 #[tokio::test]
-async fn intermediate_detail_updates_only_the_current_host_without_wall_and_never_regresses_rewards() {
+async fn intermediate_detail_updates_only_the_current_host_without_wall_and_never_regresses_rewards(
+) {
     // 中间每次只读当前主播详情：同日同等级的奖励只增不减，字段缺失时保留已有值；跨日和升级由其他用例覆盖。
     // 此处用调用轨迹锁定只查当前主播，防止恢复为每次进度变化都额外补查整墙。
-    let detail = |n, info| (DETAIL, json!({"code":0,"data":{"medal_info":info,
-        "task_info":[{"jump_type":"sendDanmu","sub_title":format!("{n}/10")}]}}));
+    let detail = |n, info| {
+        (
+            DETAIL,
+            json!({"code":0,"data":{"medal_info":info,
+        "task_info":[{"jump_type":"sendDanmu","sub_title":format!("{n}/10")}]}}),
+        )
+    };
     let (endpoint, server) = server(vec![
-        detail(7, json!({"level":7,"intimacy":97,"next_intimacy":100,"today_feed":7})),
+        detail(
+            7,
+            json!({"level":7,"intimacy":97,"next_intimacy":100,"today_feed":7}),
+        ),
         detail(8, json!({"today_feed":8})),
         detail(9, json!({"level":7,"intimacy":98,"today_feed":9})),
         detail(10, json!({})),
@@ -274,7 +292,16 @@ async fn intermediate_detail_updates_only_the_current_host_without_wall_and_neve
     {
         let state = worker.state.lock().unwrap();
         let row = &state.medals[0];
-        assert_eq!((row.anchor, row.level, row.intimacy, row.next_intimacy, row.today_feed), (9, 7, 97, 100, 7));
+        assert_eq!(
+            (
+                row.anchor,
+                row.level,
+                row.intimacy,
+                row.next_intimacy,
+                row.today_feed
+            ),
+            (9, 7, 97, 100, 7)
+        );
     }
     for (n, intimacy, feed) in [(8, 98, 8), (9, 99, 9), (10, 100, 10)] {
         worker.count_write(9, &Ok(()), true);
@@ -283,13 +310,24 @@ async fn intermediate_detail_updates_only_the_current_host_without_wall_and_neve
         let state = worker.state.lock().unwrap();
         assert_eq!(state.medals.len(), 1);
         let row = &state.medals[0];
-        assert_eq!((row.anchor, row.level, row.intimacy, row.next_intimacy, row.today_feed), (9, 7, intimacy, 100, feed));
+        assert_eq!(
+            (
+                row.anchor,
+                row.level,
+                row.intimacy,
+                row.next_intimacy,
+                row.today_feed
+            ),
+            (9, 7, intimacy, 100, feed)
+        );
         assert_eq!((row.wall_day, row.task_day), (worker.day, worker.day));
         assert!(row.detail_verified);
     }
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 4);
-    assert!(requests.iter().all(|request| request.contains(DETAIL) && request.contains("target_id=9&")));
+    assert!(requests
+        .iter()
+        .all(|request| request.contains(DETAIL) && request.contains("target_id=9&")));
     assert!(requests.iter().all(|request| !request.contains(WALL)));
 }
 
@@ -297,32 +335,65 @@ async fn intermediate_detail_updates_only_the_current_host_without_wall_and_neve
 async fn danmaku_floor_survives_stale_manual_wall_and_adopts_authoritative_reward_jump_once() {
     // 视频中今日获得可从6直接追到8：本地先显示7，权威读数8替换下限，不得再额外叠加成本地9。
     let info = |intimacy, feed| json!({"level":7,"intimacy":intimacy,"next_intimacy":100,"today_feed":feed,"day_limit":100000});
-    let snapshot = |intimacy, feed| wall(json!([{"target_id":9,"room_id":8,"live_status":0,"medal_info":info(intimacy, feed)}]));
-    let detail = |n, intimacy, feed| (DETAIL, json!({"code":0,"data":{"medal_info":info(intimacy, feed),
-        "task_info":[{"jump_type":"sendDanmu","sub_title":format!("{n}/10")}]}}));
-    let (endpoint, server) = server(vec![detail(3,40,6), snapshot(40,6), snapshot(42,8), detail(4,42,8)]);
+    let snapshot = |intimacy, feed| {
+        wall(json!([{"target_id":9,"room_id":8,"live_status":0,"medal_info":info(intimacy, feed)}]))
+    };
+    let detail = |n, intimacy, feed| {
+        (
+            DETAIL,
+            json!({"code":0,"data":{"medal_info":info(intimacy, feed),
+        "task_info":[{"jump_type":"sendDanmu","sub_title":format!("{n}/10")}]}}),
+        )
+    };
+    let (endpoint, server) = server(vec![
+        detail(3, 40, 6),
+        snapshot(40, 6),
+        snapshot(42, 8),
+        detail(4, 42, 8),
+    ]);
     let mut worker = worker(endpoint);
     worker.detail(9).await.unwrap();
     worker.count_write(9, &Ok(()), true);
     {
         let state = worker.state.lock().unwrap();
         let row = &state.medals[0];
-        assert_eq!((row.tasks.danmaku.as_ref().unwrap().current, row.intimacy, row.today_feed), (4,41,7));
+        assert_eq!(
+            (
+                row.tasks.danmaku.as_ref().unwrap().current,
+                row.intimacy,
+                row.today_feed
+            ),
+            (4, 41, 7)
+        );
     }
     worker.load_wall(7, false).await.unwrap();
     {
         let state = worker.state.lock().unwrap();
         let row = &state.medals[0];
-        assert_eq!((row.tasks.danmaku.as_ref().unwrap().current, row.intimacy, row.today_feed), (4,41,7));
+        assert_eq!(
+            (
+                row.tasks.danmaku.as_ref().unwrap().current,
+                row.intimacy,
+                row.today_feed
+            ),
+            (4, 41, 7)
+        );
         assert_eq!(row.confirmed_danmaku(worker.day).unwrap().current, 3);
     }
     worker.load_wall(7, false).await.unwrap();
     worker.detail(9).await.unwrap();
     let state = worker.state.lock().unwrap();
     let row = &state.medals[0];
-    assert_eq!((row.tasks.danmaku.as_ref().unwrap().current, row.intimacy, row.today_feed), (4,42,8));
+    assert_eq!(
+        (
+            row.tasks.danmaku.as_ref().unwrap().current,
+            row.intimacy,
+            row.today_feed
+        ),
+        (4, 42, 8)
+    );
     assert_eq!(row.confirmed_danmaku(worker.day).unwrap().current, 4);
-    assert_eq!((state.stats.accepted, state.stats.confirmed), (1,0));
+    assert_eq!((state.stats.accepted, state.stats.confirmed), (1, 0));
     assert_eq!(server.join().unwrap().len(), 4);
 }
 
@@ -331,18 +402,36 @@ async fn like_upgrade_survives_delayed_wall_and_danmaku_upgrade_uses_wall() {
     // 点赞先在详情取得升级再遇旧墙，弹幕则仅在收尾墙取得升级；二者最终都必须保留新等级的完整进度。
     for like in [true, false] {
         let task = if like { "like" } else { "sendDanmu" };
-        let before = json!({"level":7,"intimacy":99,"next_intimacy":100,"today_feed":10,"day_limit":20000});
-        let after = json!({"level":8,"intimacy":2,"next_intimacy":150,"today_feed":13,"day_limit":20000});
-        let snapshot = |info: &Value| wall(json!([{"target_id":9,"live_status":u8::from(like),"room_id":8,"medal_info":info}]));
-        let mut replies = vec![nav(7), snapshot(&before),
-            (DETAIL, json!({"code":0,"data":{"task_info":[{"jump_type":task,"sub_title":"9/10"}]}}))];
+        let before =
+            json!({"level":7,"intimacy":99,"next_intimacy":100,"today_feed":10,"day_limit":20000});
+        let after =
+            json!({"level":8,"intimacy":2,"next_intimacy":150,"today_feed":13,"day_limit":20000});
+        let snapshot = |info: &Value| {
+            wall(
+                json!([{"target_id":9,"live_status":u8::from(like),"room_id":8,"medal_info":info}]),
+            )
+        };
+        let mut replies = vec![
+            nav(7),
+            snapshot(&before),
+            (
+                DETAIL,
+                json!({"code":0,"data":{"task_info":[{"jump_type":task,"sub_title":"9/10"}]}}),
+            ),
+        ];
         let mut recheck = json!({"task_info":[{"jump_type":task,"sub_title":"10/10"}]});
         let action = if like {
-            replies.extend([("webHeartBeat", json!({"code":0})), ("likeReportV3", json!({"code":0}))]);
+            replies.extend([
+                ("webHeartBeat", json!({"code":0})),
+                ("likeReportV3", json!({"code":0})),
+            ]);
             recheck["medal_info"] = after.clone();
             Action::Like
         } else {
-            replies.extend([(ROOM, json!({"code":0,"data":{"roomid":8,"liveStatus":0}})), ("/msg/send", json!({"code":0,"data":{}}))]);
+            replies.extend([
+                (ROOM, json!({"code":0,"data":{"roomid":8,"liveStatus":0}})),
+                ("/msg/send", json!({"code":0,"data":{}})),
+            ]);
             Action::Danmaku("晚上好".into())
         };
         replies.push((DETAIL, json!({"code":0,"data":recheck})));
@@ -395,7 +484,10 @@ async fn unknown_write_response_is_not_a_rejection_or_a_reason_to_retry() {
         (1, 0, 0)
     );
     assert!(state.stats.summary().contains("结果未知 1条"));
-    assert_eq!((state.medals[0].intimacy, state.medals[0].today_feed), (0,0));
+    assert_eq!(
+        (state.medals[0].intimacy, state.medals[0].today_feed),
+        (0, 0)
+    );
     assert!(state.medals[0].local_danmaku_day.is_none());
 }
 
@@ -421,7 +513,11 @@ fn cold_entry_checks_opt_in_but_manual_refresh_never_starts_a_like() {
                 anchor: 9,
                 task_day: completed_on.unwrap_or_default(),
                 tasks: Tasks {
-                    like: completed_on.map(|_| Progress { current: 1, target: 1, done: true }),
+                    like: completed_on.map(|_| Progress {
+                        current: 1,
+                        target: 1,
+                        done: true,
+                    }),
                     ..Default::default()
                 },
                 ..Default::default()

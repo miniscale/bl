@@ -89,6 +89,7 @@ impl Waiting {
         if let Some(old) = previous.filter(|row| row.end > 0) { end = end.min(old.end); }
         // 已参与、已提交或带开奖名单的消息必须立即交给引擎，不能被随机等待窗口延后处理证据。
         if !enabled(&cfg, key.red) || cfg.join_window_seconds == 0 || end <= time
+            || (key.red && red_scope_block(&cfg, room).is_some())
             || num(&value["lot_status"]) == 2 || server_joined(kind, value)
             || lottery_result::has_winners(kind, value) || previous.is_some_and(|p| submitted(&p.status)) {
             self.cancel(key);

@@ -259,6 +259,18 @@ impl DashboardLayout {
     }
 }
 
+/// 只影响本机红包提醒，不参与抽奖授权；奖池和截止时间均使用秒/百分之一电池。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RedAlertPreferences {
+    pub enabled: bool,
+    pub rooms: Vec<u64>,
+    pub groups: Vec<String>,
+    pub minimum_pool: u64,
+    pub ending_seconds: u64,
+    pub quiet_minutes: Option<(u16, u16)>,
+}
+
 /// 各记录页和勋章墙分别保存展示模式，旧版偏好文件缺失字段取默认值。
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
@@ -278,6 +290,7 @@ pub struct Preferences {
     pub room_search: String,
     pub room_group: Option<RoomGroup>,
     pub room_labels: BTreeMap<u64, RoomLabel>,
+    pub red_alerts: RedAlertPreferences,
     pub soon_first: bool,
     pub daily_backup: bool,
     pub medal_filters: MedalFilters,
@@ -300,6 +313,7 @@ impl Default for Preferences {
             room_search: String::new(),
             room_group: None,
             room_labels: BTreeMap::new(),
+            red_alerts: Default::default(),
             soon_first: false,
             daily_backup: false,
             medal_filters: Default::default(),
