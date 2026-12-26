@@ -745,6 +745,7 @@ struct LotteryApp {
     // 表单和高级 JSON 各自记录草稿状态，应用其中一份前必须处理另一份，避免相互覆盖。
     dirty: bool,
     json_dirty: bool,
+    json_saving: bool,
     account_tab: AccountTab,
     footer: Footer,
     account: String,
@@ -1000,8 +1001,8 @@ fn apply_theme(config: &Config, cx: &mut App) {
     Theme::update(cx, |theme| {
         theme.font_family = "Microsoft YaHei UI".into();
         theme.font_size = px(config.ui_font_size as f32);
-        // 仅在实际溢出时绘制滚动条，无需等到悬停或滚动才显示。
-        theme.scrollbar_mode = ScrollbarMode::Always;
+        // 滚动或指向轨道时显示，闲置后淡出；无滚轮时也能直接找到并拖动滑块。
+        theme.scrollbar_mode = ScrollbarMode::Hover;
         let colors = &mut theme.colors;
         let primary = rgb(accent).into();
         let hover = rgb(hover).into();
@@ -1037,6 +1038,7 @@ fn apply_theme(config: &Config, cx: &mut App) {
         colors.accent = p.tint;
         colors.accent_foreground = p.accent;
     });
+    crate::ui_scroll::apply_scrollbar_theme(cx);
 }
 
 impl LotteryApp {
@@ -1384,6 +1386,7 @@ impl LotteryApp {
             json_input,
             dirty: false,
             json_dirty: false,
+            json_saving: false,
             account_tab: AccountTab::Login,
             footer,
             account: String::new(),
@@ -1890,6 +1893,53 @@ impl LotteryApp {
         })();
         self.report(result, "主题已保存", cx);
     }
+    fn json_save_as_disabled(&self) -> bool {
+        self.preview || self.exiting || self.restore_busy || self.json_saving
+    }
+
+    fn save_json_as(&mut self, cx: &mut Context<Self>) {
+        if self.json_save_as_disabled() {
+            return;
+        }
+        let stamp = crate::model::local_time().replace(['-', ':', ' '], "");
+        let name = format!("bili-config-{stamp}.json");
+        let selected = cx.prompt_for_new_path(Path::new(""), Some(&name));
+        self.save_json_selection(async move { selected.await.context("另存为窗口意外关闭")? }, cx);
+    }
+
+    /// 等待文件选择前取编辑区快照，不走配置应用路径，也不清除草稿标记。
+    fn save_json_selection(
+        &mut self,
+        selected: impl std::future::Future<Output = Result<Option<std::path::PathBuf>>> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.json_input.read(cx).value().to_string();
+        self.json_saving = true;
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let result = match selected.await {
+                Ok(Some(path)) => cx
+                    .background_executor()
+                    .spawn(async move { store::save_json_copy(path, &text) })
+                    .await
+                    .map(Some),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error.context("无法选择 JSON 保存位置")),
+            };
+            let _ = weak.update(cx, |ui, cx| {
+                ui.json_saving = false;
+                match result {
+                    Ok(Some(path)) => {
+                        ui.report(Ok(()), format!("编辑区副本已保存到 {}", path.display()), cx)
+                    }
+                    Ok(None) => cx.notify(),
+                    Err(error) => ui.report(Err(error), "", cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     fn save_json(&mut self, exit_after: bool, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.json_input.read(cx).value();
         let result = (|| -> Result<()> {
@@ -2217,7 +2267,10 @@ impl LotteryApp {
         }
     }
     fn ready_to_exit(&self, cx: &App) -> bool {
-        !self.data_directory_gate(cx).blocks_exit() && !self.inbox.history_busy() && !self.maintenance.busy()
+        !self.data_directory_gate(cx).blocks_exit()
+            && !self.inbox.history_busy()
+            && !self.maintenance.busy()
+            && !self.json_saving
     }
     fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restore_busy {

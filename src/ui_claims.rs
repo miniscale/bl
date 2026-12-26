@@ -217,7 +217,7 @@ pub(in crate::ui) fn open(
                 })
                 .footer(editor_footer(&state, &panel, host.clone()));
         }
-        let mut body = col().text_sm().gap_2().pr_3();
+        let mut body = col().text_sm().gap_2();
         if panel.saved {
             body = body.child(text("跟进已保存到本机").text_color(p.green));
         }
@@ -622,7 +622,6 @@ fn editor_body(state: &Handle, editor: &Editor, busy: bool, p: Palette) -> Div {
     col()
         .gap_3()
         .text_sm()
-        .pr_3()
         .child(
             summary(&editor.original, p, false)
                 .bg(p.soft)

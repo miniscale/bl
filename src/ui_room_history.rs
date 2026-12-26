@@ -430,7 +430,7 @@ pub(super) fn panel(
                 .flex_shrink_0()
                 .gap_2()
                 .pl_2()
-                .pr_4()
+                .pr_1()
                 .py_1()
                 .border_b_1()
                 .border_color(p.line)
@@ -487,7 +487,7 @@ pub(super) fn panel(
         )
         .child(
             scroll_area("room-stream-history", scroll, list)
-                .child(crate::ui_scroll::viewport_corners(None))
+                .child(crate::ui_scroll::viewport_corners(None).right_3())
                 .flex_1()
                 .min_h_0(),
         );

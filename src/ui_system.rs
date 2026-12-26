@@ -1,5 +1,5 @@
 //! 系统状态：复用一秒定时器和已有只读快照。切到本页不会初始化账号、启动采样或联网。
-use super::view::{row, text};
+use super::view::{row, text, tool_title};
 use super::*;
 use crate::ui_layout::Palette;
 
@@ -63,16 +63,12 @@ fn milliseconds(duration: Duration) -> String {
 }
 
 fn section(title: &'static str, p: Palette) -> Div {
-    div()
-        .flex()
-        .flex_col()
+    p.panel_frame(div().flex().flex_col())
         .flex_shrink_0()
         .w_full()
         .gap_2()
-        .p_3()
-        .rounded_lg()
-        .bg(p.soft)
-        .child(text(title).font_weight(FontWeight::BOLD))
+        .p_4()
+        .child(tool_title(title))
 }
 
 fn report_view(report: &Report) -> Stateful<Div> {

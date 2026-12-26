@@ -1,5 +1,5 @@
 //! 运行工具 · 本机参与分析。输入是草稿，月历、账号翻页和导出均使用上一次查询的快照。
-use super::view::{row, text};
+use super::view::{row, text, tool_title};
 use super::*;
 use crate::lottery_info::battery_value;
 use crate::ui_layout::Palette;
@@ -191,7 +191,7 @@ impl LotteryApp {
             );
         }
         let mut body = column().text_sm().text_color(p.ink)
-            .child(text("本机参与结果与主播房间分析").font_weight(FontWeight::SEMIBOLD))
+            .child(tool_title("本机参与结果与主播房间分析"))
             .child(text("按所有账号的记录最后更新日期统计，使用本地时间，含首尾，最多 366 天。每个账号的同一活动只计当前状态。")
                 .text_xs().text_color(p.muted))
             .child(presets).child(actions);

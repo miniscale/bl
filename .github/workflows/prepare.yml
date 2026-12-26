@@ -64,18 +64,35 @@ jobs:
           run=$(gh api -X POST "$API/actions/workflows/release.yml/dispatches" \
             -H 'X-GitHub-Api-Version: 2026-03-10' -f ref=main \
             -f "inputs[target]=$GITHUB_SHA" -f "inputs[parent]=$GITHUB_RUN_ID" --jq .workflow_run_id)
-          [[ $run =~ ^[1-9][0-9]*$ ]]
+          [[ $run =~ ^[1-9][0-9]*$ ]] || { echo '::error::Dispatch returned no valid workflow_run_id.'; exit 1; }
           echo "Worker: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
+          # A newly dispatched run can return 404 before it is readable. Retry
+          # only the GET for this ID, never the POST that creates the worker.
+          worker="$API/actions/runs/$run"
+          failures=0
+          reason='Public window expired.'
           while (( SECONDS < 7200 )); do
-            result=$(gh api "$API/actions/runs/$run" --jq 'if .status == "completed" then .conclusion else "pending" end')
+            if ! result=$(gh api "$worker" --jq 'if .status == "completed" then .conclusion else "pending" end'); then
+              ((++failures))
+              if (( failures >= 5 )); then
+                reason="Could not read release run $run after $failures consecutive attempts."
+                break
+              fi
+              delay=$((2 ** failures))
+              echo "::warning::Cannot read release run $run; retrying in ${delay}s ($failures/5)."
+              sleep "$delay"
+              continue
+            fi
+            failures=0
             case "$result" in
               success) exit 0 ;;
               pending) sleep 30 ;;
-              *) echo "::error::Release run ended: $result"; exit 1 ;;
+              *) echo "::error::Release run $run ended: $result"; exit 1 ;;
             esac
           done
-          gh api -X POST "$API/actions/runs/$run/cancel" --silent || true
-          echo '::error::Public window expired; closing it.'; exit 1
+          echo "::error::$reason Requesting cancellation and closing the public window."
+          gh api -X POST "$worker/cancel" --silent || echo "::warning::Could not cancel release run $run; check it manually."
+          exit 1
 
   restore-private:
     needs: [prepare, dispatch]

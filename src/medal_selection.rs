@@ -291,7 +291,7 @@ impl MedalPanel {
                     }).child(checkbox);
                     // label 的身份包含调用点及文本；相同状态/进度会重复，须先按主播 UID 隔离整行子树。
                     let item = div()
-                        .px_2().pr_4().py_1().h(row_height).text_sm().flex().items_center().gap_2()
+                        .pl_2().pr_1().py_1().h(row_height).text_sm().flex().items_center().gap_2()
                         .child(checkbox)
                         .child(col().flex_1().min_w_0().gap_1()
                             .child(div().truncate().text_color(if row.hidden { c.amber } else { c.ink })

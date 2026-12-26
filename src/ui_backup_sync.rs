@@ -53,7 +53,7 @@ impl BackupSync {
             load_error,
             local: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("本地 .blb 备份包路径（留空使用刚生成的包）")
+                    .placeholder(".blb 路径，留空使用刚生成的包")
             }),
             remote: cx
                 .new(|cx| InputState::new(window, cx).placeholder("bili-backup-<SHA256>.json")),
@@ -64,7 +64,7 @@ impl BackupSync {
             poisoned: false,
             reloading: false,
             prepared: None,
-            message: "先保存备份内容。同步只合并抽奖记录与中奖跟进；冲突由你选择。".into(),
+            message: "同步只合并抽奖记录与中奖跟进，冲突由你选择。".into(),
             failed: false,
             conflicts: Vec::new(),
             conflict_count: 0,
@@ -95,6 +95,8 @@ impl LotteryApp {
     }
     pub(super) fn backup_sync_controls(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let disabled = self.sync_controls_disabled(cx);
+        let needs_webdav = !self.webdav.network_ready() || self.webdav.dirty(cx);
+        let remote_disabled = disabled || needs_webdav;
         let dirty = self.backup_sync.saved.as_ref() != Some(&self.backup_sync.draft);
         let options = [
             (
@@ -118,16 +120,26 @@ impl LotteryApp {
                 self.backup_sync.draft.preferences,
             ),
         ];
-        let mut controls=col().pt_3().border_t_1().border_color(p.line).gap_2()
-            .child(text("备份内容与多设备同步").text_sm().font_weight(FontWeight::MEDIUM))
-            .child(text("完整 .db 安全副本继续保留；新 .blb 包只包含选中内容。凭据、WebView 登录资料、运行日志和头像不进入包。缺失组件不会清空本机数据。") .text_xs().text_color(p.muted));
+        let section = |title: &'static str| {
+            div()
+                .pt_3()
+                .border_t_1()
+                .border_color(p.line)
+                .child(text(title).text_sm().font_weight(FontWeight::SEMIBOLD))
+        };
+        let mut controls = col().gap_2()
+            .child(section("备份内容"))
+            .child(text("完整 .db 安全副本继续保留；.blb 包只包含选中内容。凭据、WebView 登录资料、运行日志和头像不进入包。缺失组件不会清空本机数据。")
+                .text_xs().text_color(p.muted));
         if self.backup_sync.poisoned {
-            controls = controls.child(
+            controls = controls.child(action_row().child(
                 Button::new("sync-safe-exit")
                     .label("安全退出，重启前请核对恢复状态")
+                    .disabled(self.json_saving)
                     .on_click(cx.listener(|ui, _, _, cx| {
                         // 所有维护写入已结束且仍锁住业务，不再刷新普通配置或偏好覆盖恢复记录。
                         if !ui.backup_sync.busy
+                            && !ui.json_saving
                             && !ui.backup_sync.applying
                             && !ui.restore_reloading
                             && !ui.backup_sync.reloading
@@ -137,10 +149,17 @@ impl LotteryApp {
                             cx.quit();
                         }
                     })),
-            );
+            ));
         }
+        let mut choices = action_row();
         for (name, label, checked) in options {
             let option = row()
+                .flex_1()
+                .min_w(rems(24.))
+                .rounded_lg()
+                .bg(p.soft)
+                .px_3()
+                .py_2()
                 .justify_between()
                 .flex_wrap()
                 .child(text(label).text_sm())
@@ -165,13 +184,12 @@ impl LotteryApp {
             #[cfg(test)]
             let option =
                 option.on_children_prepainted(move |bounds, _, _| tests::record(name, bounds[1]));
-            controls = controls.child(option);
+            choices = choices.child(option);
         }
-        let actions = row()
-            .flex_wrap()
-            .gap_2()
+        let actions = action_row()
             .child(
                 Button::new("bundle-options-save")
+                    .when(dirty, |button| button.primary())
                     .label("保存备份内容")
                     .disabled(disabled || !dirty || self.backup_sync.load_error.is_some())
                     .on_click(cx.listener(|ui, _, _, cx| ui.save_backup_options(cx))),
@@ -184,13 +202,9 @@ impl LotteryApp {
             )
             .child(
                 Button::new("bundle-upload")
-                    .label("备份所选内容到 WebDAV")
-                    .disabled(
-                        disabled
-                            || self.backup_sync.saved.is_none()
-                            || !self.webdav.network_ready()
-                            || self.webdav.dirty(cx),
-                    )
+                    .label("备份到 WebDAV")
+                    .tooltip("按已保存的备份选项生成备份包，并上传到 WebDAV。")
+                    .disabled(remote_disabled || self.backup_sync.saved.is_none())
                     .on_click(cx.listener(|ui, _, _, cx| ui.create_backup_bundle(true, cx))),
             );
         #[cfg(test)]
@@ -199,15 +213,85 @@ impl LotteryApp {
             tests::record("create", b[1]);
             tests::record("upload", b[2]);
         });
-        controls=controls.child(actions)
-            .child(text(if dirty{"备份内容有未保存修改；手动和自动任务仍使用已保存内容，退出会丢失草稿。"}else{"备份任务使用已保存选项；同一天修改选项并保存后，会重新生成选中组件。"}).text_xs().text_color(if dirty{p.amber}else{p.muted}))
-            .when_some(self.backup_sync.load_error.clone(),|d,e|d.child(text(e).text_sm().text_color(p.danger)))
-            .child(Input::new(&self.backup_sync.local).aria_label("可选备份包路径").disabled(disabled))
-            .child(Button::new("bundle-preview").label("预览本地备份包").disabled(disabled).on_click(cx.listener(|ui,_,_,cx|ui.preview_backup_bundle(false,cx))))
-            .child(Input::new(&self.backup_sync.remote).aria_label("WebDAV备份清单文件名").disabled(disabled))
-             .child(Button::new("bundle-download").label("下载并预览 WebDAV 备份").disabled(disabled || !self.webdav.network_ready() || self.webdav.dirty(cx)).on_click(cx.listener(|ui,_,_,cx|ui.preview_backup_bundle(true,cx))))
-             .child(Button::new("sync-prepare").label("准备 WebDAV 多设备同步").disabled(disabled || !self.webdav.network_ready() || self.webdav.dirty(cx)).on_click(cx.listener(|ui,_,_,cx|ui.prepare_device_sync(cx))))
-            .child(text("同步按完整账号/房间/类型/活动号合并，不以设备时间覆盖。先条件发布远端，再由你确认暂停本机任务并应用；同步不会导入取关授权或自动启动平台请求。") .text_xs().text_color(p.muted));
+        let preview_row = |label: &'static str,
+                           input: &Entity<InputState>,
+                           aria: &'static str,
+                           button: Button| {
+            action_row()
+                .child(text(label).text_sm().w(rems(4.5)).flex_shrink_0())
+                .child(div().flex_1().min_w(rems(16.)).child(
+                    Input::new(input).aria_label(aria).disabled(disabled),
+                ))
+                .child(button)
+        };
+        let local = preview_row(
+            "本地文件",
+            &self.backup_sync.local,
+            "可选备份包路径",
+            Button::new("bundle-preview")
+                .label("预览备份包")
+                .accessibility_label("预览本地备份包")
+                .disabled(disabled)
+                .on_click(cx.listener(|ui, _, _, cx| ui.preview_backup_bundle(false, cx))),
+        );
+        let remote = preview_row(
+            "WebDAV",
+            &self.backup_sync.remote,
+            "WebDAV 备份清单文件名",
+            Button::new("bundle-download")
+                .label("下载并预览")
+                .accessibility_label("下载并预览 WebDAV 备份")
+                .disabled(remote_disabled)
+                .on_click(cx.listener(|ui, _, _, cx| ui.preview_backup_bundle(true, cx))),
+        );
+        let sync = action_row()
+            .child(
+                Button::new("sync-prepare")
+                    .label("准备 WebDAV 同步")
+                    .disabled(remote_disabled)
+                    .on_click(cx.listener(|ui, _, _, cx| ui.prepare_device_sync(cx))),
+            )
+            .child(
+                Button::new("sync-conflicts-refresh")
+                    .icon(IconName::RefreshCw)
+                    .label(format!("查看同步冲突（{}）", self.backup_sync.conflict_count))
+                    .tooltip("刷新并查看本机待处理的同步冲突")
+                    .disabled(disabled)
+                    .on_click(cx.listener(|ui, _, _, cx| ui.refresh_sync_conflicts(0, cx))),
+            );
+        #[cfg(test)]
+        let local = local.on_children_prepainted(|b, _, _| {
+            tests::record("local", b[1]);
+            tests::record("preview", b[2]);
+        });
+        #[cfg(test)]
+        let remote = remote.on_children_prepainted(|b, _, _| {
+            tests::record("remote", b[1]);
+            tests::record("download", b[2]);
+        });
+        #[cfg(test)]
+        let sync = sync.on_children_prepainted(|b, _, _| {
+            tests::record("prepare", b[0]);
+            tests::record("conflicts", b[1]);
+        });
+        controls = controls.child(choices).child(actions)
+            .child(text(if dirty {
+                "备份内容有未保存修改；手动和自动任务仍使用已保存内容，退出会丢失草稿。"
+            } else {
+                "备份任务使用已保存选项；同一天修改选项并保存后，会重新生成选中组件。"
+            }).text_xs().text_color(if dirty { p.amber } else { p.muted }))
+            .when_some(self.backup_sync.load_error.clone(), |d, e| d.child(text(e).text_sm().text_color(p.danger)))
+            .child(section("预览备份包"))
+            .child(local)
+            .child(remote)
+            .when(needs_webdav && !self.preview, |d| {
+                d.child(text("使用云端备份和同步前，请在「WebDAV」页填写并保存有效配置。")
+                    .text_xs().text_color(p.muted))
+            })
+            .child(section("多设备同步"))
+            .child(text("按账号、房间、类型和活动号合并，不按设备时间覆盖。准备同步会先核对并更新远端，确认后才暂停任务并应用到本机。不会导入取关授权或自动发起平台请求。")
+                .text_xs().text_color(p.muted))
+            .child(sync);
         if let Some(plan) = &self.backup_sync.prepared {
             let summary=match plan {
                 Plan::Bundle(loaded)=>format!("已校验包：{}",loaded.manifest.components.iter().map(|c|format!("{} {}字节 SHA256 {}",component_label(&c.kind),c.size,&c.hash[..12])).collect::<Vec<_>>().join("；")),
@@ -217,9 +301,7 @@ impl LotteryApp {
             controls = controls
                 .child(text(summary).text_xs().text_color(p.accent))
                 .child({
-                    let actions = row()
-                        .flex_wrap()
-                        .gap_2()
+                    let actions = action_row()
                         .child(
                             Button::new("bundle-apply")
                                 .label("我已核对，暂停任务并合并到本机")
@@ -248,31 +330,15 @@ impl LotteryApp {
                     actions
                 });
         }
-        controls = controls
-            .child(
-                text(
-                    if self.backup_sync.busy && !self.backup_sync.paging_conflicts {
-                        "备份/同步任务进行中，请等待…".into()
-                    } else {
-                        self.backup_sync.message.clone()
-                    },
-                )
-                .text_xs()
-                .text_color(if self.backup_sync.failed {
-                    p.danger
-                } else {
-                    p.muted
-                }),
-            )
-            .child(
-                Button::new("sync-conflicts-refresh")
-                    .label(format!(
-                        "查看/刷新同步冲突（{}）",
-                        self.backup_sync.conflict_count
-                    ))
-                    .disabled(disabled)
-                    .on_click(cx.listener(|ui, _, _, cx| ui.refresh_sync_conflicts(0, cx))),
-            );
+        controls = controls.child(
+            text(if self.backup_sync.busy && !self.backup_sync.paging_conflicts {
+                "备份/同步任务进行中，请等待…".into()
+            } else {
+                self.backup_sync.message.clone()
+            })
+            .text_xs()
+            .text_color(if self.backup_sync.failed { p.danger } else { p.muted }),
+        );
         for conflict in &self.backup_sync.conflicts {
             let left = conflict.clone();
             let right = conflict.clone();
@@ -374,7 +440,7 @@ impl LotteryApp {
                     ),
             );
         }
-        // 依据真正用于请求的已保存配置；追加在末尾，保留既有控件的测试测量索引。
+        // 依据真正用于请求的已保存配置。
         if let Some(warning) = http_warning(self.webdav.saved.as_ref().map(|saved| &saved.config)) {
             let warning = col().child(text(warning).text_xs().text_color(p.amber));
             #[cfg(test)]
@@ -382,14 +448,6 @@ impl LotteryApp {
                 warning.on_children_prepainted(|b, _, _| tests::record("http-warning", b[0]));
             controls = controls.child(warning);
         }
-        #[cfg(test)]
-        let controls = controls.on_children_prepainted(|b, _, _| {
-            tests::record("local", b[8]);
-            tests::record("preview", b[9]);
-            tests::record("remote", b[10]);
-            tests::record("download", b[11]);
-            tests::record("prepare", b[12]);
-        });
         controls
     }
     fn save_backup_options(&mut self, cx: &mut Context<Self>) {

@@ -43,6 +43,8 @@ pub struct MedalPanel {
     logs: Shared,
     account: Rc<Account>,
     runner: Option<MedalRunner>,
+    // 回收工作线程和普通切页不清空日志；新批次或账号重置时替换。
+    batch_log: Option<medal::BatchLog>,
     saving: Option<CacheSave>,
     room_lookup: Option<RoomLookup>,
     rooms_dirty: bool,
@@ -845,6 +847,7 @@ impl MedalPanel {
             logs,
             account,
             runner: None,
+            batch_log: None,
             saving: None,
             room_lookup: None,
             rooms_dirty: false,
@@ -1135,6 +1138,7 @@ impl MedalPanel {
         self.times_retry_at = 0;
         self.monitor_revision = 0;
         self.last_refresh_attempt = None;
+        self.batch_log = None;
         self.view = MedalState::default();
         self.message_uid = 0;
         self.message_pending = false;
@@ -1500,13 +1504,15 @@ impl MedalPanel {
                 self.last_refresh_attempt = Some(crate::model::now());
             }
             let api = self.account.api()?;
-            self.runner = Some(MedalRunner::start(
+            let runner = MedalRunner::start(
                 api,
                 self.state.clone(),
                 self.logs.clone(),
                 action,
                 targets,
-            )?);
+            )?;
+            self.batch_log = Some(runner.batch_log.clone());
+            self.runner = Some(runner);
             if refresh {
                 // 进页或手动刷新成功启动后，允许失败头像再次入队。先收下已到达的结果，避免把成功的图片重新下载。
                 self.avatar_start_failed = false;
@@ -2432,7 +2438,20 @@ impl MedalPanel {
                             .medals
                             .iter()
                             .find(|item| item.anchor == anchor && item.link_room() == room)
-                            .map(|item| Self::medal_room_hint(item, panel.preview, &panel.logs))
+                            .map(|item| {
+                                let mut hint =
+                                    Self::medal_room_hint(item, panel.preview, &panel.logs);
+                                if panel.view_mode == ViewMode::Cards
+                                    && item.stream_times.last_live.is_some()
+                                {
+                                    hint.push('\n');
+                                    hint.push_str(&stream_time_label(
+                                        "最近开播",
+                                        item.stream_times.last_live,
+                                    ));
+                                }
+                                hint
+                            })
                     });
                     div()
                         .max_w(
@@ -2483,6 +2502,9 @@ impl MedalPanel {
                     )
                 },
             );
+        if self.view_mode == ViewMode::Cards {
+            return status_row;
+        }
         let last_live = medal.stream_times.last_live;
         col().gap_1().child(status_row).child(
             div()
@@ -3088,8 +3110,104 @@ impl MedalPanel {
         Some(measured_group("header-stats", bar))
     }
 
-    fn wall_status(&self, status: &str, busy: bool, c: Colors) -> Div {
-        div()
+    fn open_batch_log(&self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::WindowExt as _;
+        if self.suspended || self.closing || self.restore_busy || window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(log) = self.batch_log.clone() else {
+            return;
+        };
+        let rows = RefCell::new(crate::ui_scroll::LazyRows::<usize>::default());
+        let previous_end = Cell::new(0usize);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let c = Colors::new(cx);
+            let font = cx.theme().font_size;
+            let range = log.range();
+            let count = range.len();
+            let end = range.end;
+            let old_end = previous_end.replace(end);
+            let mut rows = rows.borrow_mut();
+            // 顶部跟随最新消息；用户向下翻阅时，新增记录不挤走正在阅读的行。
+            rows.remember(|index| old_end.checked_sub(index + 1));
+            rows.prepare_anchored(count, 1, font * 2.5, |id, _| end.checked_sub(id + 1));
+            let lines = log.clone();
+            let list = rows.render(move |index, _, _| {
+                let id = end - index - 1;
+                let Some(line) = lines.line(id) else {
+                    return div().into_any_element();
+                };
+                let (time, message) = crate::logging::split_log_line(&line).unwrap_or(("", &line));
+                row()
+                    .id(("medal-log-line", id))
+                    .items_start()
+                    .gap_2()
+                    .py_1()
+                    .text_sm()
+                    .child(
+                        label_with_id("time", time.to_owned())
+                            .text_xs()
+                            .text_color(c.muted)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        label_with_id("message", message.to_owned())
+                            .min_w_0()
+                            .flex_1()
+                            .text_color(c.ink),
+                    )
+                    .into_any_element()
+            });
+            let summary = if range.start == 0 {
+                format!("共 {count} 条")
+            } else {
+                format!("仅保留最近 {count} 条")
+            };
+            let height =
+                (font * 2.5 * count.clamp(3, 12) as f32).min(window.viewport_size().height * 0.52);
+            let footer = row().justify_end().child(
+                Button::new("medal-log-close")
+                    .label("关闭")
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+            );
+            dialog
+                .title("本次运行日志")
+                .width((font * 50.).min(window.viewport_size().width * 0.9))
+                .child(
+                    label(format!("{summary} · 最新在前"))
+                        .text_xs()
+                        .text_color(c.muted),
+                )
+                .child(
+                    crate::ui_scroll::with_vertical_scrollbar(
+                        "medal-log",
+                        "medal-log-scrollbar",
+                        &rows.state,
+                        list,
+                    )
+                    .flex_none()
+                    .h(height),
+                )
+                .footer(measured_group("medal-log-footer", footer))
+        });
+    }
+
+    fn wall_status(&self, status: &str, busy: bool, c: Colors, cx: &mut Context<Self>) -> Div {
+        let text = if self.view.paused {
+            format!("已暂停 · {status}")
+        } else {
+            status.to_owned()
+        };
+        #[cfg(test)]
+        TIMER_TEST_STATUS.with_borrow_mut(|slot| *slot = Some(text.clone()));
+        // 保存设置、打开房间等临时反馈不是任务进度，仍可用独立入口回看最近一轮。
+        let has_log = self.batch_log.is_some();
+        let clickable =
+            has_log && self.saving.is_none() && self.view.batch_timer != Default::default();
+        let status = div()
+            .id("medal-batch-status")
+            .min_w_0()
+            .flex_1()
             .text_xs()
             .text_color(if self.view.cached_at.is_some() {
                 c.amber
@@ -3098,16 +3216,38 @@ impl MedalPanel {
             } else {
                 c.blue
             })
-            .child(label({
-                let text = if self.view.paused {
-                    format!("已暂停 · {status}")
-                } else {
-                    status.to_owned()
-                };
-                #[cfg(test)]
-                TIMER_TEST_STATUS.with_borrow_mut(|slot| *slot = Some(text.clone()));
-                text
-            }))
+            .when(clickable, |target| {
+                target
+                    .role(Role::Button)
+                    .aria_label("查看本次运行日志")
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .focus_visible(|s| s.underline())
+                    .on_click(cx.listener(|panel, event, window, cx| {
+                        if crate::ui::detail_click(event, window, cx) {
+                            panel.open_batch_log(window, cx);
+                        }
+                    }))
+            })
+            .child(label(text).when(clickable, |text| text.cursor_pointer()));
+        measured_group(
+            "header-status",
+            row().gap_2().child(status).when(has_log, |bar| {
+                bar.child(
+                    Button::new("medal-run-log")
+                        .small()
+                        .compact()
+                        .link()
+                        .label("查看日志")
+                        .tooltip("查看本次勋章任务的运行日志")
+                        .on_click(cx.listener(|panel, _, window, cx| {
+                            panel.open_batch_log(window, cx)
+                        })),
+                )
+            }),
+        )
     }
 
     fn wall_filter_card(
@@ -3364,10 +3504,9 @@ impl MedalPanel {
         if let Some(stats) = self.wall_stats(c) {
             card = card.child(stats);
         }
-        card = card.child(self.wall_status(&status, busy, c));
+        card = card.child(self.wall_status(&status, busy, c, cx));
         let mut page = col()
             .w_full()
-            .pr_3()
             .pb_2()
             .flex_shrink_0()
             .text_color(c.ink)
@@ -3382,7 +3521,7 @@ impl MedalPanel {
 
     fn wall_footer(&self, c: Colors, cx: &mut Context<Self>) -> Div {
         let locked = self.operations_blocked() || self.view.refreshed_at == 0;
-        col().w_full().pr_3().pt_2().text_color(c.ink)
+        col().w_full().pt_2().text_color(c.ink)
             .child(
                 row()
                     .flex_shrink_0()
@@ -3421,12 +3560,14 @@ impl Render for MedalPanel {
         let width = if measured > 0. {
             measured
         } else {
-            ui_layout::content_width(f32::from(window.viewport_size().width), scale, false) * scale
+            // 首帧估算需扣除轨道留白，后续实测宽度已排除它。
+            (ui_layout::content_width(f32::from(window.viewport_size().width), scale, false) - 12.)
+                .max(0.) * scale
         };
         let mode = self.view_mode;
         let (columns, height) = match mode {
             ViewMode::Cards => (
-                ui_layout::card_columns(width - 12. * scale, scale, 288., 6),
+                ui_layout::card_columns(width, scale, 288., 6),
                 if self.show_task_details { 320. } else { 220. },
             ),
             ViewMode::List => (
@@ -3480,7 +3621,6 @@ impl Render for MedalPanel {
                 panel
                     .selectable_row(index, medals, locked, measured_rows.clone(), cx)
                     .w_full()
-                    .pr_3()
                     .text_color(c.ink)
                     .when(mode == ViewMode::Cards, |row| {
                         row.grid()

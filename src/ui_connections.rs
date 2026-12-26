@@ -1,5 +1,5 @@
 //! 工具页只消费有界内存快照。翻页、切换面板及窗口恢复均不触发联网。
-use super::view::{row, text};
+use super::view::{row, text, tool_title};
 use super::*;
 use crate::model::{ConnectionHealth, RoomConnection};
 use crate::ui_layout::Palette;
@@ -148,7 +148,7 @@ impl LotteryApp {
             "监控中 · 本机网络提示不可用"
         };
         let mut content = div().flex().flex_col().w_full().gap_3()
-            .child(row().flex_wrap().child(text("连接健康中心")).child(text(mode).text_color(p.muted)))
+            .child(row().flex_wrap().child(tool_title("连接健康中心")).child(text(mode).text_sm().text_color(p.muted)))
             .child(text(format!("{total} 个房间 · 已连接 {} / {} · 断线 {disconnects} 次 · 建连失败 {failures} 次 · 恢复检查 {checks} 次",
                 if running { connected } else { 0 }, self.config.websocket_limit)))
             .child(text("统计仅保留最近一轮监控。短号与原房间共享连接；主动停止不算断线。最后消息含认证和心跳回复，均为本机时间。")

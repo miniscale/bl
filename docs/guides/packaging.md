@@ -40,11 +40,28 @@ package.cmd -IsccPath "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 
 推送到 `main` 后，[准备工作流](../../.github/workflows/prepare.yml) 检查调度入口和提交，再将仓库设为公开，使用内置 `GITHUB_TOKEN` 的 `actions: write` 权限调度一条新的 [构建发布运行](../../.github/workflows/release.yml)。构建校验触发来源和完整提交 SHA，不支持直接手动调度或重跑第二阶段。准备工作流持有并发锁、监控对应运行 ID，在结束、失败或监控超时后尝试恢复并确认私有；快速连续推送时以最新排队提交为准。
 
-1. 安装 Rust MSVC 工具链和 Inno Setup，读取 `Cargo.toml` 的 `[package].version` 作为版本号。
-2. 运行 `package.cmd`：先执行 `cargo test --locked` 与 Release 构建、管理员/DPI 清单校验，再生成便携 ZIP、安装版安装包与 SHA-256 校验文件。
-3. 在同一台 Windows 运行器上核对提交、版本、文件清单、长度和 SHA-256，直接将上述三个附件上传至 `v<版本>` 的 GitHub Release，不经过 Actions Artifact 存储。发布说明取自 `CHANGELOG.md` 中对应版本的段落。
+若 `Worker:` 链接后出现 HTTP 404，新运行可能尚未可查。准备工作流只重试读取同一运行 ID，间隔 2、4、8、16 秒；查询成功后重置计数。连续 5 次读取失败或监控超时会请求取消该运行并进入恢复私有步骤。若仍失败，先确认仓库已恢复私有、原构建已结束，再重跑最新 `main` 提交的 **Prepare release**，不要单独重跑 **Build and Release**。工作流修复需通过包含修复的新提交触发，旧运行重跑仍使用旧定义。
 
-同一版本的 Release 只能由指向同一提交的运行更新；如果版本已绑定其他提交，发布会拒绝覆盖。构建和发布共用有 `contents: write` 权限的任务，不再具备独立任务的权限隔离。仅允许可信变更进入 `main`；检出不持久化凭据，Windows 任务仅在发布步骤显式设置 `GH_TOKEN`。
+1. 来源校验通过后，两个 Windows 作业检出同一提交，使用相同的 Rust MSVC 配置。只读测试作业运行 `build.cmd --test`（`cargo test --locked`）；构建作业安装 Inno Setup，读取 Cargo 版本，运行 `build.cmd --ci-release` 完成 `cargo build --release --locked` 和管理员/DPI 清单校验。此分支仅供 Actions 的 `build` 作业使用，不改变本地默认命令。
+2. 构建作业通过 [测试结果检查脚本](../../packaging/wait-release-tests.ps1) 等待本次运行、同一次尝试、同一提交的 `Windows x64 Tests` 作业及 `Run locked tests` 步骤成功。失败、取消、跳过或无法确认结果均不打包。若更改这两个名称，需同步修改检查脚本。
+3. 构建前若已存在发布 EXE 则拒绝继续。测试通过后，`package.cmd -SkipBuild` 只打包本次刚构建并校验的 EXE，不重复编译。仍在构建机核对提交、版本、文件清单、长度和 SHA-256，直接上传便携 ZIP、安装版和校验文件至 `v<版本>` 的 GitHub Release，不经过 Actions Artifact 存储。发布说明取自 `CHANGELOG.md` 中对应版本的段落。
+
+并行缩短的是等待时间，需要两个可并发的 Windows 运行器；排队会影响收益，总运行器分钟数可能略增。默认只恢复已有 Cargo 下载缓存，不写入新缓存。
+
+### 可选：复用已编译的第三方依赖
+
+在 GitHub 仓库的 **Settings → Secrets and variables → Actions → Variables** 新建仓库变量 `BILI_CI_DEPS_CACHE`，值设为 `true`。不需要 Secret，也不需要额外写权限。删除变量或设为 `false` 即回到原来的只读策略。只应在 `main` 和默认分支均可信、允许保存编译缓存时开启。
+
+- 第一次仍须正常编译。测试成功后保存测试依赖，发布成功后保存 Release 依赖。后续同配置的运行可分别命中；日志里的 `Verify and activate exact dependency cache` 显示复用的包数和未压缩体积。首次上传可能略慢，请对比第二次的测试与 Release 编译耗时，而非只看作业总时长。
+- [缓存脚本](../../packaging/ci_deps.py) 只选锁文件中来自 crates.io 的按包编译目录。每个配置最多 2.5 GiB（压缩前），占用 GitHub Actions Cache，不上传中间 Artifact。不保存本包、仓库内的补丁包、`dist`、Cargo 用户目录和临时测试数据。只改应用版本或源码不改变键；工具链、托管镜像、依赖、特性、编译配置或补丁目录变化会重新建缓存。
+- 只接受精确命中，在暂存区核对包名和内容摘要后才启用。未命中、恢复失败、布局不支持或校验失败时走普通编译；缓存步骤不决定测试或发布成功。若缓存异常，可在 **Actions → Caches** 删除对应 `windows-msvc-deps-v1-` 条目后重建。缓存不能代替对写入来源的信任。
+- 缓存逻辑可用 Python 3.11+ 运行 `python -B packaging/test_ci_deps.py` 离线测试。应用本身仍由 Cargo 重新构建，不跳过测试、清单或发布保护。
+
+### 发布保护与离线检查
+
+本地可用 `bash packaging/test-release-dispatch.sh`（Git Bash）检查调度重试和来源校验，用 `pwsh -NoProfile -File .\packaging\test-parallel-release.ps1` 检查测试结果判定，用 `pwsh -NoProfile -File .\packaging\test-release-guard.ps1` 检查标签和发布保护。这些测试均离线运行，不会发布。
+
+同一版本的 Release 只能由指向同一提交的运行更新；如果版本已绑定其他提交，发布会拒绝覆盖。构建和发布共用有 `contents: write` 和 `actions: read` 权限的任务。仅允许可信变更进入 `main`；检出不持久化凭据，Windows 任务仅在查询测试结果和发布步骤显式设置 `GH_TOKEN`。
 
 公开期间，即使 README 为空，所有公开分支和历史仍可访问。请勿强制取消负责恢复私有的准备运行；如果 runner 丢失、令牌失效或 GitHub API 不可用，需在仓库 Settings 中手动恢复私有。公开状态下创建的新运行是否使用免费计算额度，需结合账户账单验证；仓库恢复私有后，同仓库的 Release 也不再公开下载。
 

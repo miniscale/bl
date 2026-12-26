@@ -75,6 +75,7 @@ fn worker(endpoint: String) -> Worker {
     let stop = Arc::new(AtomicBool::new(false));
     // 预置 buvid3/buvid4 模拟登录会话已保存设备指纹，避免点赞前额外触发 SPI 请求打乱各用例的预定请求顺序。
     Worker {
+        batch_log: Default::default(),
         api: Api::new(
             "DedeUserID=7; bili_jct=mock; buvid3=mock; buvid4=fixture-buvid4".into(),
             stop.clone(),
@@ -1269,6 +1270,7 @@ fn danmaku_detail(current: u64) -> (&'static str, Value) {
 fn pause_handle(worker: &Worker) -> MedalRunner {
     // 复用真实控制原子量和通知但不启动线程；钩子可调用生产 pause/stop，避免测试复制一套暂停实现。
     MedalRunner {
+        batch_log: worker.batch_log.clone(),
         stop: worker.stop.clone(),
         paused: worker.paused.clone(),
         pause_epoch: worker.pause_epoch.clone(),
@@ -1891,6 +1893,102 @@ async fn cold_quick_like_uses_saved_deficit_and_skips_completed_hosts() {
         (2, 1, 1)
     );
     assert!(state.medals[0].note.contains("本地跳过"));
+}
+
+#[test]
+fn batch_log_keeps_local_skips_and_exclusions_separate_from_other_runs() {
+    let cache = TestCache::new();
+    let state = SharedMedals::default();
+    let logs = Shared::default();
+    logs.lock()
+        .unwrap()
+        .configure_logs(Arc::new(crate::model::Config {
+            log_medal: false,
+            ..Default::default()
+        }));
+    logs.lock().unwrap().log("无关监控日志");
+    {
+        let mut wall = state.lock().unwrap();
+        wall.uid = 7;
+        wall.refreshed_at = now();
+        wall.selected.insert(1);
+        wall.saved_selection = Some(Arc::new((1..=18).collect()));
+        wall.medals = (1..=18)
+            .map(|anchor| Medal {
+                anchor,
+                name: format!("主播{anchor}"),
+                room: anchor,
+                live: Some(u64::from(anchor <= 12)),
+                live_at: Some(Instant::now()),
+                task_day: beijing_day(now()),
+                tasks: Tasks {
+                    like: (anchor <= 12).then_some(Progress {
+                        current: 1,
+                        target: 1,
+                        done: true,
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .collect();
+    }
+    let run = |action, responses| {
+        let (endpoint, server) = server(responses);
+        let mut runner = MedalRunner::start_in(
+            worker(endpoint).api,
+            state.clone(),
+            logs.clone(),
+            action,
+            cache.0.clone(),
+        )
+        .unwrap();
+        runner.thread.take().unwrap().join().unwrap();
+        server.join().unwrap();
+        runner.batch_log.clone()
+    };
+    let text = |log: &BatchLog| {
+        log.range()
+            .map(|id| log.line(id).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    // 全部在本地判断，只核验登录；不依赖常规日志开关或全局队列。
+    let first = run(Action::LikeSaved, vec![nav(7)]);
+    let summary = text(&first);
+    assert!(
+        summary.contains("快捷点赞 12/12 位") && summary.contains("未入队 6 · 本轮结束 · 已耗时"),
+        "{summary}"
+    );
+    assert_eq!(summary.matches("已在本地跳过").count(), 12);
+    assert_eq!(summary.matches("未入队 · 未开播或轮播").count(), 6);
+    assert!(!summary.contains("无关监控日志"));
+    let second = run(
+        Action::Progress,
+        vec![nav(7), (DETAIL, json!({"code":-400}))],
+    );
+    let next = text(&second);
+    assert!(
+        next.contains("主播1：获取任务进度失败") && next.contains("异常 1"),
+        "{next}"
+    );
+    assert!(!next.contains("快捷点赞") && !next.contains("未开播或轮播"));
+    assert_eq!(text(&first), summary, "已打开的上轮日志不随新任务改变");
+}
+
+#[test]
+fn batch_log_redacts_before_truncating_and_keeps_stable_ids() {
+    let log = BatchLog::default();
+    log.push(&format!("{} Cookie: private", "长".repeat(500)));
+    assert!(log.line(0).unwrap().contains("已隐藏"));
+    log.push(&"长".repeat(500));
+    assert!(log.line(1).unwrap().ends_with('…'));
+    for _ in 1..crate::logging::MAX_LOG_LIMIT {
+        log.push("新日志");
+    }
+    assert_eq!(log.range(), 1..crate::logging::MAX_LOG_LIMIT + 1);
+    assert!(log.line(0).is_none());
+    assert!(log.line(1).unwrap().ends_with('…'));
 }
 
 #[test]

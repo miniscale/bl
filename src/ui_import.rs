@@ -258,7 +258,7 @@ pub(in crate::ui) fn preview(
                     host.commit_import(&plan, action, w, cx);
                 })
             };
-            let body = col().w_full().pr_3().gap_2().text_sm().text_color(p.ink)
+            let body = col().w_full().gap_2().text_sm().text_color(p.ink)
                 .child(text(if identical && json_preview { "配置值相同。确认将按已保存格式整理草稿，不写入配置。" }
                     else if identical { "与当前生效配置相同，无需导入。" }
                     else if json_preview { "确认后替换配置，监控中也会立即生效。缺少的设置按默认值处理，取消保留草稿。" }

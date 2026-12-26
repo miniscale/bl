@@ -104,7 +104,7 @@ fn click(bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
             && position.y >= px(0.)
             && position.x < window.viewport_size().width
             && position.y < window.viewport_size().height,
-        "隐藏进度开关必须位于真实窗口视口内：{bounds:?} / {:?}",
+        "点击目标必须位于真实窗口视口内：{bounds:?} / {:?}",
         window.viewport_size()
     );
     for event in [
@@ -448,4 +448,136 @@ fn hidden_completed_task_progress_draws_and_toggles_in_wall_layouts() {
             .detach();
         });
     assert!(finished.get(), "事件循环应完成布局与鼠标回归");
+}
+
+#[test]
+#[ignore = "需要 Windows 图形环境；隐藏窗口点击勋章墙进度和日志，无网络，单独运行"]
+fn hidden_medal_batch_log_opens_from_progress_and_stays_on_clicked_run() {
+    use gpui_kit::component::WindowExt as _;
+    let finished = Rc::new(Cell::new(false));
+    let done = finished.clone();
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let open = gpui_kit::open_window(
+                WindowOptions {
+                    show: false,
+                    focus: false,
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(960.), px(640.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        MedalPanel::new(
+                            Shared::default(),
+                            Rc::new(Account::new(true, &Default::default())),
+                            true,
+                            &ui_layout::Preferences::default(),
+                            &crate::room_open::RoomOpener::default(),
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            );
+            cx.spawn(async move |cx| {
+                let (handle, panel) = open.await.unwrap();
+                handle
+                    .update(cx, |_, window, _| window.resize(size(px(960.), px(640.))))
+                    .unwrap();
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let tree = |window: &Window| window.debug_a11y_tree_json().unwrap();
+                let target =
+                    |key: &str, i: usize| DETAIL_TEST_BOUNDS.with_borrow(|items| items[key][i]);
+                handle
+                    .update(cx, |_, window, cx| {
+                        window.bounds_changed(cx);
+                        let first = medal::BatchLog::default();
+                        first.push("主播甲：未入队 · 未开播或轮播");
+                        panel.update(cx, |panel, cx| {
+                            panel.view_mode = ViewMode::Cards;
+                            panel.batch_log = Some(first.clone());
+                            let mut state = panel.state.lock().unwrap();
+                            state.medals[0].stream_times.last_offline = Some(1_735_000_000);
+                            state.running = true;
+                            state.batch_timer.start(std::time::Instant::now());
+                            state.status =
+                                "快捷点赞 12/12 位 · 处理成功 0 / 跳过 12 / 异常 0 · 未入队 6"
+                                    .into();
+                            state.rows_changed();
+                            drop(state);
+                            panel.tick(window, cx, true);
+                        });
+                        draw(window, cx);
+                        assert!(
+                            tree(window).contains("星河放映厅") && tree(window).contains("直播中")
+                        );
+                        assert!(!tree(window).contains("最后下播"));
+                        click(target("header-status", 0), window, cx);
+                        assert!(
+                            window.has_active_dialog(cx) && tree(window).contains("主播甲：未入队")
+                        );
+                        first.push("主播乙：已在本地跳过");
+                        panel.update(cx, |panel, cx| {
+                            let mut state = panel.state.lock().unwrap();
+                            state.batch_timer.finish(std::time::Instant::now());
+                            state.running = false;
+                            state.status.push_str(" · 本轮结束");
+                            state.revision += 1;
+                            drop(state);
+                            panel.tick(window, cx, true);
+                        });
+                        draw(window, cx);
+                        assert!(tree(window).contains("主播乙：已在本地跳过"));
+                        let second = medal::BatchLog::default();
+                        second.push("下一轮的独立记录");
+                        panel.update(cx, |p, cx| {
+                            p.batch_log = Some(second);
+                            cx.notify();
+                        });
+                        draw(window, cx);
+                        assert!(
+                            tree(window).contains("主播甲：未入队")
+                                && !tree(window).contains("下一轮的独立记录")
+                        );
+                        click(target("medal-log-footer", 0), window, cx);
+                        assert!(!window.has_active_dialog(cx));
+                    })
+                    .unwrap();
+                // 等待 GPUI 关闭动画退出，避免把尚在退场的旧对话框当成新弹窗的内容。
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
+                handle
+                    .update(cx, |_, window, cx| {
+                        draw(window, cx);
+                        assert!(!tree(window).contains("主播甲：未入队"));
+                        click(target("header-status", 1), window, cx);
+                        assert!(
+                            window.has_active_dialog(cx)
+                                && tree(window).contains("下一轮的独立记录")
+                        );
+                        assert!(!tree(window).contains("主播甲：未入队"));
+                        window.close_dialog(cx);
+                        panel.update(cx, |p, cx| p.set_view_mode(ViewMode::List, cx));
+                        draw(window, cx);
+                        assert!(tree(window).contains("最后下播"));
+                        panel.update(cx, |p, cx| p.reset(window, cx).unwrap());
+                        assert!(panel.read(cx).batch_log.is_none());
+                        window.remove_window();
+                    })
+                    .unwrap();
+                done.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(finished.get());
 }

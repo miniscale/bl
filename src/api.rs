@@ -16,6 +16,7 @@ pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) A
 const NAV: &str = "/x/web-interface/nav";
 const BUVID3: &str = "/x/frontend/finger/spi";
 const MEDAL_LIKE: &str = "/xlive/app-ucenter/v1/like_info_v3/like/likeReportV3";
+const ONLINE_GOLD_RANK: &str = "/xlive/general-interface/v1/rank/getOnlineGoldRank";
 pub(crate) const MAX_MEDAL_CLICKS: u64 = 300;
 const ANCHOR_JOIN: &str = "/xlive/lottery-interface/v1/Anchor/Join";
 const RED_DRAW: &str = "/xlive/lottery-interface/v1/popularityRedPocket/RedPocketDraw";
@@ -804,6 +805,27 @@ impl Api {
         params.push(("req_biz", "web_room_componet".into()));
         self.get(LIVE, "/xlive/web-room/v1/index/getRoomBaseInfo", &params).await
     }
+    /// 详情单次匿名读取。沿用已有请求队列和冷却，不带账号凭据，也不采集榜单用户的响应正文。
+    pub(crate) async fn room_online_count(
+        account: Option<Self>, stop: Arc<AtomicBool>, room: u64, anchor: u64,
+    ) -> Result<u64> {
+        ensure!(room > 0 && anchor > 0, "房间号或主播 UID 无效");
+        let mut guest = Self::new(String::new(), stop)?;
+        if let Some(api) = account {
+            #[cfg(test)]
+            if let Some(endpoint) = api.test_endpoint { guest = guest.with_test_endpoint(endpoint); }
+            guest.gate = api.gate;
+            guest.request_gap_ms = api.request_gap_ms;
+            guest.cooldown = api.cooldown;
+        }
+        let data = guest.get(LIVE, ONLINE_GOLD_RANK, &[
+            ("ruid", anchor.to_string()), ("roomId", room.to_string()),
+            ("page", "1".into()), ("pageSize", "1".into()), ("platform", "web".into()),
+        ]).await?;
+        // 不能用 num：字段缺失、缩略文案和合法的 0 人必须区分。
+        let count = &data["onlineNum"];
+        count.as_u64().or_else(|| count.as_str()?.parse().ok()).context("在线人数缺失或无效")
+    }
     pub async fn medal_wall(&self, uid: u64) -> Result<Value> {
         ensure!(uid > 0, "勋章墙账号无效"); self.check_uid(uid)?;
         self.get(LIVE, "/xlive/web-ucenter/user/MedalWall", &[("target_id", uid.to_string())]).await
@@ -1318,7 +1340,7 @@ pub fn sign_query(params: &[(&str, String)], mix: &str, ts: u64) -> String {
     format!("{query}&w_rid={:x}", md5::compute(format!("{query}{mix}")))
 }
 // 使用本地回环服务或发送前失败验证限速、取消和提交边界，不访问真实账号接口。
-#[cfg(test)] mod tests {
+#[cfg(test)] pub(crate) mod tests {
     use super::*;
     // 对照天选参与、红包参与和只读查询，核对特殊成功码的适用范围及无效业务码的错误类型。
     #[test]
@@ -1354,7 +1376,7 @@ pub fn sign_query(params: &[(&str, String)], mix: &str, ts: u64) -> String {
             }
         });
     }
-    fn mock_sequence(bodies: &[&str]) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    pub(crate) fn mock_sequence(bodies: &[&str]) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -1382,6 +1404,47 @@ pub fn sign_query(params: &[(&str, String)], mix: &str, ts: u64) -> String {
         (endpoint, server)
     }
     #[test] fn cookie_parse() { assert_eq!(cookie_value("a=x; bili_jct=abc; SESSDATA=a=b", "SESSDATA"), Some("a=b")); }
+    #[tokio::test]
+    async fn room_online_count_respects_close_and_existing_cooldown_before_sending() {
+        let api = Api::new(String::new(), Default::default()).unwrap()
+            .with_test_endpoint("http://127.0.0.1:1".into());
+        let stop = Arc::new(AtomicBool::new(true));
+        let err = Api::room_online_count(Some(api.clone()), stop, 777, 9).await.unwrap_err();
+        assert!(err.is::<LocalCancellation>());
+        api.start_shared_cooldown();
+        let err = Api::room_online_count(Some(api.clone()), Default::default(), 777, 9).await.unwrap_err();
+        assert!(err.is::<CooldownActive>());
+        assert!(api.gate.lock().await.last.is_none());
+    }
+
+    #[test]
+    fn room_online_count_is_anonymous_and_only_uses_exact_rank_count() {
+        let (endpoint, server) = mock_sequence(&[
+            r#"{"code":0,"data":{"onlineNum":19238,"onlineNumText":"1万+","online":121711}}"#,
+            r#"{"code":0,"data":{"onlineNum":0}}"#,
+            r#"{"code":0,"data":{"onlineNum":"12345"}}"#,
+            r#"{"code":0,"data":{"onlineNumText":"1万+","online":121711,"WatchedCount":200000}}"#,
+            r#"{"code":0,"data":{"onlineNum":-1}}"#,
+            r#"{"code":0,"data":{"onlineNum":"1万+"}}"#,
+            r#"{"code":-101,"data":{"onlineNum":888}}"#,
+        ]);
+        let api = Api::new("DedeUserID=123; buvid3=fixture".into(), Default::default()).unwrap()
+            .with_test_endpoint(endpoint);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            for expected in [Some(19238), Some(0), Some(12345), None, None, None, None] {
+                let count = Api::room_online_count(Some(api.clone()), Default::default(), 777, 9).await;
+                assert_eq!(count.ok(), expected);
+            }
+        });
+        assert!(!api.login_unverified() && !api.take_login_check());
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 7);
+        for request in requests {
+            assert!(request.starts_with(&format!("GET {ONLINE_GOLD_RANK}?ruid=9&roomId=777&page=1&pageSize=1&platform=web HTTP/")));
+            assert!(!request.contains("DedeUserID") && !request.contains("fixture"));
+        }
+    }
     #[test]
     fn medal_like_fetches_and_persists_buvid3_and_buvid4_then_reuses_them() {
         let (endpoint, server) = mock_sequence(&[

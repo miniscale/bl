@@ -65,10 +65,16 @@ impl LotteryApp {
 
     pub(super) fn restore_controls(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let host = BackupsHost::new(cx.weak_entity());
+        let reload = host.clone();
         let page = backups_page_view(self, cx);
         let disabled = page.restore_controls_disabled;
         col().pt_3().border_t_1().border_color(p.line).gap_2()
-            .child(text("恢复数据库").text_sm().font_weight(FontWeight::MEDIUM))
+            .child(action_row().justify_between()
+                .child(text("可用备份").text_sm().font_weight(FontWeight::MEDIUM))
+                .child(Button::new("reload-backups").small().icon(IconName::RefreshCw)
+                    .label(if page.restore_list_busy { "正在检查…" } else { "重新检查备份" })
+                    .disabled(disabled || page.restore_list_busy)
+                    .on_click(move |_, _, cx| reload.reload(cx))))
             .child(text("选择已校验的手动或每日完整副本。先预览数据统计，再通过第二步确认替换本机数据。")
                 .text_xs().text_color(p.muted))
             .when(page.restore_list_busy, |d| d.child(text("正在检查有效备份…").text_sm().text_color(p.muted)))
@@ -82,18 +88,16 @@ impl LotteryApp {
                 let summary = restore_summary(backup);
                 let title = format!("{} · {}", backup.date, restore_source_label(&backup.source));
                 let host = host.clone();
-                col().gap_1().flex_shrink_0()
-                    .child(Button::new(format!("restore-backup-{}", backup.id)).ghost().w_full().justify_start()
-                        .label(title.clone()).accessibility_label(format!("预览并恢复：{summary}"))
+                action_row().justify_between().flex_shrink_0().py_2().border_t_1().border_color(p.line)
+                    .child(col().gap_1()
+                        .child(text(title).text_sm().font_weight(FontWeight::MEDIUM))
+                        .child(text(format!("{} 条记录 · 中奖 {} 次 · {} 个账号", backup.records, backup.wins, backup.accounts))
+                            .text_xs().text_color(p.muted)))
+                    .child(Button::new(format!("restore-backup-{}", backup.id)).small()
+                        .label("预览副本").accessibility_label(format!("预览并恢复：{summary}"))
                         .disabled(disabled)
                         .on_click(move |_, window, cx| host.preview(id.clone(), window, cx)))
-                    .child(text(format!("{} 条记录 · 中奖 {} 次 · {} 个账号", backup.records, backup.wins, backup.accounts))
-                        .text_xs().text_color(p.muted))
             }))
-            .child(Button::new("reload-backups").small()
-                .label(if page.restore_list_busy { "正在检查…" } else { "重新检查备份" })
-                .disabled(disabled || page.restore_list_busy)
-                .on_click(move |_, _, cx| host.reload(cx)))
     }
 }
 

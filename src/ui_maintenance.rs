@@ -1,8 +1,9 @@
 //! 系统维护：只有显式操作才扫描本机；所有 I/O 和副本验证都在持有读租约的后台任务中执行。
-use super::view::{row, text};
+use super::view::{form_panel, form_row, row, section_heading, text, tool_title};
 use super::*;
 use crate::database::backups::maintenance::{self as backend, Candidate};
 use crate::ui_layout::Palette;
+use gpui_kit::assets::IconName;
 use std::{collections::BTreeMap, path::PathBuf};
 
 pub(super) const TAB: usize = 13;
@@ -149,18 +150,20 @@ impl Maintenance {
         self.reports.insert(op, message);
     }
 
-    fn feedback(&self, op: Operation, p: Palette) -> Div {
-        let mut body = div().flex().flex_col().gap_1().min_w_0();
-        if let Some(message) = self.reports.get(&op) {
-            let (message, color) = match message {
-                Ok(report) => (report, p.ink),
-                Err(reason) => (reason, p.danger),
-            };
-            body = body
+    fn feedback(&self, op: Operation, p: Palette) -> Option<Div> {
+        let (message, color) = match self.reports.get(&op)? {
+            Ok(report) => (report, p.ink),
+            Err(reason) => (reason, p.danger),
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .min_w_0()
                 .text_color(color)
-                .children(message.lines().map(|line| text(line.to_owned())));
-        }
-        body
+                .children(message.lines().map(|line| text(line.to_owned()))),
+        )
     }
 }
 
@@ -231,10 +234,7 @@ impl LotteryApp {
             .flex()
             .flex_col()
             .gap_2()
-            .child(self.maintenance.feedback(Operation::Plan, p));
-        if self.preview {
-            return body;
-        }
+            .children(self.maintenance.feedback(Operation::Plan, p));
         if self.maintenance.running == Some(Operation::Plan) {
             return body.child(text("正在登记下次启动操作…"));
         }
@@ -243,10 +243,11 @@ impl LotteryApp {
             "回退不会合并两份账本，原目录缺少迁移后的记录，请先备份核对。"
         } else {
             "选择本机私有父目录，下次启动确认后新建 BiliLotteryRust-Data 子目录，复制主库、配置与偏好。凭据、日志、备份、导出及图片留在原处，迁移后请重新登录。"
-        }).text_xs().text_color(p.muted));
+        }).text_sm().text_color(p.muted));
         body.child(
             row()
                 .flex_wrap()
+                .justify_end()
                 .gap_2()
                 .child(
                     Button::new("directory-plan")
@@ -306,22 +307,18 @@ impl LotteryApp {
         )
     }
 
-    fn cache_actions(&self, disabled: bool, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn cache_actions(&self, disabled: bool, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
         let state = &self.maintenance;
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(state.feedback(Operation::Clean, p));
         if state.running == Some(Operation::Clean) {
-            return body.child(text("正在逐个复核并清理旧图片…"));
+            return Some(div().child(text("正在逐个复核并清理旧图片…")));
         }
         let count = state.images.as_ref().map_or(0, |preview| preview.count());
         if count == 0 {
-            return body;
+            return state.feedback(Operation::Clean, p);
         }
+        let body = row().flex_wrap().gap_2().justify_end();
         if !state.confirm_cleanup {
-            return body.child(
+            return Some(body.child(
                 Button::new("maintenance-clean-review")
                     .small()
                     .label(format!("清理旧图片（本批 {count} 个）"))
@@ -332,10 +329,12 @@ impl LotteryApp {
                             cx.notify();
                         }
                     })),
-            );
+            ));
         }
-        body = body.child(text(format!("仅永久删除本次扫描中满 30 天未修改的 {count} 个缓存文件。占用、链接或改动过的文件会跳过。图片可能需要重新下载。" )).text_color(p.amber));
-        body.child(
+        let body = body.child(text(format!(
+            "仅永久删除本次扫描中满 30 天未修改的 {count} 个缓存文件。占用、链接或改动过的文件会跳过。图片可能需要重新下载。"
+        )).text_color(p.amber));
+        Some(body.child(
             row()
                 .gap_2()
                 .flex_wrap()
@@ -357,7 +356,7 @@ impl LotteryApp {
                             cx.notify();
                         })),
                 ),
-        )
+        ))
     }
 
     fn maintenance_backups(&self, disabled: bool, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -470,11 +469,10 @@ impl LotteryApp {
                     .text_color(p.muted),
                 ),
         )
-        .child(state.feedback(Operation::Verify, p))
+        .children(state.feedback(Operation::Verify, p))
     }
 
-    pub(super) fn maintenance_view(&self, cx: &mut Context<Self>) -> Div {
-        let p = Palette::new(cx);
+    pub(super) fn maintenance_view(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let disabled = self.maintenance_blocked(cx);
         let notice = if self.preview {
             "示例预览不读取本机目录、数据库或备份。"
@@ -483,13 +481,11 @@ impl LotteryApp {
         } else {
             "仅在点击后读取本机数据。结果为当次快照，数据变更后请重新检查。"
         };
-        let mut page = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .gap_3()
-            .text_sm()
-            .child(text(notice).text_color(p.muted));
+        let mut page = form_panel(p).child(
+            section_heading(IconName::Database, "系统维护", p)
+                .py_1()
+                .child(text(notice).flex_1().min_w_0().text_sm().text_color(p.muted)),
+        );
         for (op, id, title, description, label) in [
             (
                 Operation::Images,
@@ -520,41 +516,48 @@ impl LotteryApp {
                 "盘点目录",
             ),
         ] {
-            let section = div()
-                .flex()
-                .flex_col()
-                .flex_shrink_0()
-                .w_full()
-                .gap_2()
-                .p_3()
-                .rounded_lg()
-                .bg(p.soft)
+            let line = row()
+                .gap_4()
                 .child(
-                    row()
-                        .flex_wrap()
-                        .justify_between()
-                        .child(text(title).font_weight(FontWeight::SEMIBOLD))
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(tool_title(title))
                         .child(
-                            Button::new(id)
-                                .small()
-                                .label(if self.maintenance.running == Some(op) {
-                                    "处理中…"
-                                } else {
-                                    label
-                                })
-                                .disabled(disabled)
-                                .on_click(
-                                    cx.listener(move |ui, _, _, cx| ui.run_maintenance(op, cx)),
-                                ),
+                            text(description)
+                                .text_sm()
+                                .text_color(p.muted)
+                                .max_w(rems(48.)),
                         ),
                 )
-                .child(text(description).text_xs().text_color(p.muted))
-                .child(self.maintenance.feedback(op, p))
-                .when(op == Operation::Directory, |d| {
+                .child(
+                    Button::new(id)
+                        .small()
+                        .label(if self.maintenance.running == Some(op) {
+                            "处理中…"
+                        } else {
+                            label
+                        })
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |ui, _, _, cx| ui.run_maintenance(op, cx))),
+                );
+            let section = form_row(("maintenance-row", op as usize), p)
+                .flex_col()
+                .items_stretch()
+                .gap_2()
+                .border_t_1()
+                .border_color(p.line)
+                .text_sm()
+                .child(line)
+                .children(self.maintenance.feedback(op, p))
+                .when(op == Operation::Directory && !self.preview, |d| {
                     d.child(self.directory_actions(disabled, p, cx))
                 })
                 .when(op == Operation::Images, |d| {
-                    d.child(self.cache_actions(disabled, p, cx))
+                    d.children(self.cache_actions(disabled, p, cx))
                 })
                 .when(
                     op == Operation::List && !self.maintenance.candidates.is_empty(),

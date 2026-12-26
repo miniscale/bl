@@ -1,5 +1,5 @@
 //! 工具页资源采样、长测与脱敏诊断导出。
-use super::view::{row, text};
+use super::view::{row, text, tool_title};
 use super::*;
 use crate::ui_layout::Palette;
 use stats::{elapsed_text, Alerts, Growth, Metric, Summary, MAX_GAP};
@@ -277,10 +277,14 @@ impl LotteryApp {
         resources.started.get_or_insert_with(Instant::now);
         let latest = resources.latest_at(Instant::now());
         let status = |name: &'static str, value: String| {
-            row()
-                .gap_2()
-                .child(text(name).text_color(p.muted))
-                .child(text(value).text_color(p.ink))
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(rems(6.))
+                .gap_1()
+                .child(text(name).text_sm().text_color(p.muted))
+                .child(text(value).font_weight(FontWeight::SEMIBOLD))
         };
         let test_text = if let Some(start) = resources.test_started {
             let duration = resources
@@ -321,11 +325,9 @@ impl LotteryApp {
             );
         }
         let alerts = resources.alerts.active();
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(text("资源观察").text_color(p.ink))
+        let metrics = row()
+            .flex_wrap()
+            .items_start()
             .child(status("CPU", show_cpu(latest.and_then(|s| s.cpu_percent))))
             .child(status(
                 "内存",
@@ -354,8 +356,15 @@ impl LotteryApp {
                     .and_then(|s| s.cache_bytes)
                     .map(bytes)
                     .unwrap_or_else(|| "未知".into()),
-            ))
+            ));
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(tool_title("资源观察"))
+            .child(metrics)
             .child(text(Growth::measure(&resources.samples).description()).text_sm())
+            .child(tool_title("资源告警").pt_3().border_t_1().border_color(p.line))
             .child(rules)
             .child(
                 text("点击阈值切换；开启后后台也会采样，持续超限 60 秒在前台提示。仅本次运行。 ")
@@ -365,7 +374,15 @@ impl LotteryApp {
             .when(!alerts.is_empty(), |body| {
                 body.child(text(format!("持续超限：{alerts}")).text_color(p.amber))
             })
-            .child(text(test_text).text_color(p.muted))
+            .child(
+                row()
+                    .flex_wrap()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(p.line)
+                    .child(tool_title("长测与诊断"))
+                    .child(text(test_text).text_sm().text_color(p.muted)),
+            )
             .child(
                 row()
                     .gap_2()

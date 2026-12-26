@@ -15,6 +15,9 @@ use std::{
 thread_local! {
     pub(super) static PAGE_BOUNDS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
     pub(super) static ACCOUNT_TABS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
+    pub(super) static TOOLS_TABS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
+    pub(super) static MAINTENANCE_ROWS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
+    pub(super) static JSON_ACTIONS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
     pub(super) static WEBDAV_BOUNDS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
     pub(super) static WEBDAV_ACTIONS: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
     pub(super) static WEBDAV_SWITCH: Cell<Vec<Bounds<Pixels>>> = const { Cell::new(Vec::new()) };
@@ -44,6 +47,146 @@ pub(super) fn activate_another_row(
         window.draw(cx).clear(cx);
     }
     assert!(window.has_active_dialog(cx), "{key} 应能打开悬停行详情");
+}
+
+// 单独挂载正式导航，限制可用高度以稳定触发溢出，不依赖显示器尺寸或短窗口断点。
+#[test]
+#[ignore = "需要 Windows 图形环境，离线验证侧栏滚动和闲置隐藏"]
+fn hidden_sidebar_scrollbar_gutter_drag_and_idle() {
+    use crate::ui_layout::{font_scale, rem_size, sidebar_width, Palette};
+    use crate::ui_scroll::TRACK_WIDTH;
+    use gpui_kit::{
+        div, prelude::*, Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+        PlatformInput, ScrollDelta, ScrollEvent,
+    };
+
+    struct Sidebar(Entity<LotteryApp>);
+    impl Render for Sidebar {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let nav = self.0.update(cx, |ui, cx| ui.sidebar(Palette::new(cx), false, 825, cx));
+            div().flex().w(px(400.)).h(px(440.)).child(nav)
+        }
+    }
+
+    let finished = Rc::new(Cell::new(false));
+    let done = finished.clone();
+    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+        gpui_kit::init(cx);
+        let options = WindowOptions { show: false, focus: false, ..Default::default() };
+        let open = gpui_kit::open_window(options, cx, |window, cx| {
+            let app = cx.new(|cx| {
+                let (config, shared, _) = preview::sample();
+                let mut ui = LotteryApp::new(config, shared, None, true, None, window, cx);
+                ui.native = None;
+                ui
+            });
+            cx.new(|_| Sidebar(app))
+        });
+        cx.spawn(async move |cx| {
+            let (handle, probe) = open.await.unwrap();
+            // Windows 隐窗在第一次尺寸通知之前可能没有可命中的客户区。
+            handle.update(cx, |_, window, _| window.resize(size(px(640.), px(520.)))).unwrap();
+            cx.background_executor().timer(Duration::from_millis(80)).await;
+            let (scroll, edge, motion) = handle.update(cx, |_, window, cx| {
+                window.bounds_changed(cx);
+                let app = probe.read(cx).0.clone();
+                let scroll = app.read(cx).sidebar_scroll.clone();
+                let mut edge = px(0.);
+                for font in [12, 14, 18] {
+                    for collapsed in [true, false] {
+                        app.update(cx, |ui, cx| {
+                            ui.config.ui_font_size = font;
+                            ui.ui_preferences.sidebar_collapsed = collapsed;
+                            super::apply_theme(&ui.config, cx);
+                            window.set_rem_size(px(rem_size(font)));
+                            scroll.set_offset(Default::default());
+                            cx.notify();
+                        });
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                        let nav = scroll.bounds();
+                        edge = px(sidebar_width(collapsed) * font_scale(font) - 1.);
+                        let gap = edge - nav.right();
+                        let inset = px(if collapsed { 8. } else { 12. } * font_scale(font));
+                        assert!((gap - inset.max(TRACK_WIDTH)).abs() <= px(1.),
+                            "字号 {font} 折叠 {collapsed}：右侧间距 {gap:?}，内容 {nav:?}");
+                        assert!(scroll.max_offset().y > px(0.) && nav.size.height > px(80.));
+                        assert_eq!(scroll.children_count(), 10);
+                        for i in 0..scroll.children_count() {
+                            assert!(scroll.bounds_for_item(i).unwrap().right() <= edge - TRACK_WIDTH + px(1.));
+                        }
+                    }
+                }
+                let bar = gpui_kit::base::Theme::global(cx).scrollbar;
+                assert_eq!(bar.mode(), gpui_kit::component::scroll::ScrollbarMode::Hover);
+                let position = scroll.bounds().center();
+                window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent {
+                    position, ..Default::default()
+                }), cx);
+                window.dispatch_event(PlatformInput::Scroll(ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-24.))),
+                    ..Default::default()
+                }), cx);
+                window.refresh();
+                window.draw(cx).clear(cx);
+                assert!(scroll.offset().y < px(0.), "滚轮未移动内容：窗口 {:?} 导航 {:?} 最大偏移 {:?}",
+                    window.viewport_size(), scroll.bounds(), scroll.max_offset());
+                // 旧轨道会截走按钮最右侧的按下事件。滚动条正在显示时也要能切页。
+                let pending = scroll.bounds_for_item(1).unwrap();
+                let target = point(pending.right() - px(4.), pending.center().y + scroll.offset().y);
+                assert!(scroll.bounds().contains(&target));
+                click_at(target, window, cx);
+                assert!(app.read(cx).page == Page::Pending, "右侧点击应由导航按钮处理");
+                (scroll, edge, bar.motion())
+            }).unwrap();
+            // 隐窗需要显式绘制淡出开始和结束帧。隐藏后直接按下不能触发跳页。
+            for delay in [motion.idle(), motion.exit()] {
+                cx.background_executor().timer(delay + Duration::from_millis(50)).await;
+                handle.update(cx, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                }).unwrap();
+            }
+            handle.update(cx, |_, window, cx| {
+                let nav = scroll.bounds();
+                let x = edge - TRACK_WIDTH * 0.5;
+                let start = point(x, nav.top() + px(25.));
+                let end = point(x, nav.bottom() - px(5.));
+                let mut send = |event| {
+                    window.dispatch_event(event, cx);
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                };
+                let down = |position| PlatformInput::MouseDown(MouseDownEvent {
+                    position, button: MouseButton::Left, click_count: 1, ..Default::default()
+                });
+                let up = PlatformInput::MouseUp(MouseUpEvent {
+                    position: end, button: MouseButton::Left, click_count: 1, ..Default::default()
+                });
+                let before = scroll.offset();
+                send(down(end));
+                send(up.clone());
+                assert_eq!(scroll.offset(), before, "已淡出的轨道不应拦截按下");
+                send(PlatformInput::MouseMove(MouseMoveEvent { position: start, ..Default::default() }));
+                send(down(start));
+                send(PlatformInput::MouseMove(MouseMoveEvent {
+                    position: end, pressed_button: Some(MouseButton::Left), ..Default::default()
+                }));
+                send(up);
+                assert!((scroll.offset().y + scroll.max_offset().y).abs() <= px(1.), "右侧轨道应能拖到底");
+                let bottom = scroll.offset().y;
+                send(PlatformInput::Scroll(ScrollEvent {
+                    position: end, delta: ScrollDelta::Pixels(point(px(0.), px(30.))), ..Default::default()
+                }));
+                assert!(scroll.offset().y > bottom, "指针停在滑块上时也应响应滚轮");
+                assert_eq!(nav, scroll.bounds());
+                done.set(true);
+            }).unwrap();
+            cx.update(|cx| cx.quit());
+        }).detach();
+    });
+    assert!(finished.get());
 }
 
 // 通过真实输入分派区分标题拖选与点击，并核实退出确认不会丢弃尚未关闭的详情弹窗。
@@ -297,6 +440,62 @@ fn check_page_feedback(app: &Entity<LotteryApp>, window: &mut Window, cx: &mut A
     eprintln!("feedback: rooms/logs={with_toast:?}, log entries={count}");
 }
 
+// 最小窗口、最大字号下，工具换行后仍可点击，长内容滚动不会带走导航。
+fn check_tools_navigation(app: &Entity<LotteryApp>, window: &mut Window, cx: &mut App) {
+    app.update(cx, |ui, cx| {
+        let mut config = ui.config.clone();
+        config.ui_font_size = crate::model::MAX_UI_FONT_SIZE;
+        config.theme_mode = "dark".into();
+        ui.persist(config, window, cx).unwrap();
+        ui.ui_preferences.sidebar_collapsed = false;
+        ui.tools_tab = 0;
+        ui.navigate(Page::Tools, window, cx);
+    });
+    let scroll = app.read(cx).tools_scroll.clone();
+    window.refresh();
+    window.draw(cx).clear(cx);
+    let tabs = TOOLS_TABS.take();
+    assert_eq!(tabs.len(), super::maintenance::TAB + 1);
+    let last = tabs[super::maintenance::TAB];
+    assert!(last.top() > tabs[0].top(), "大字号下应自动换行");
+    let viewport = scroll.bounds();
+    assert!(viewport.size.height > px(0.));
+    let size = window.viewport_size();
+    let right = size.width.min(px(crate::model::MIN_WINDOW_WIDTH as f32));
+    for tab in &tabs {
+        assert!(
+            tab.left() >= viewport.left()
+                && tab.right() <= right
+                && tab.size.width > px(0.)
+                && tab.size.height > px(0.)
+                && tab.top() >= px(0.)
+                && tab.bottom() <= viewport.top(),
+            "工具页签越界：{tab:?}，客户区 {size:?}，正文 {viewport:?}"
+        );
+    }
+    scroll.set_offset(point(px(0.), -scroll.max_offset().y));
+    window.refresh();
+    window.draw(cx).clear(cx);
+    assert!(scroll.offset().y < px(0.), "资源页需可向下滚动");
+    assert_eq!(TOOLS_TABS.take(), tabs);
+    MAINTENANCE_ROWS.take();
+    click_at(last.center(), window, cx);
+    assert_eq!(
+        app.read(cx).tools_tab,
+        super::maintenance::TAB,
+        "{last:?} / {size:?}"
+    );
+    assert_eq!(scroll.offset().y, px(0.));
+    let rows = MAINTENANCE_ROWS.take();
+    assert_eq!(rows.len(), 5, "维护说明及四个操作行");
+    for pair in rows.windows(2) {
+        assert!(pair[0].bottom() <= pair[1].top());
+        assert_eq!(pair[0].left(), pair[1].left());
+        assert_eq!(pair[0].right(), pair[1].right());
+    }
+    assert_eq!(app.read(cx).data_reads.active(), 0);
+}
+
 // 批量选择只作用于当前筛选结果；筛选或直播快照变化后，隐藏房间必须从选择中移除。
 // 独立复测批量状态，不依赖记录详情的无障碍树或鼠标命中测试。
 #[test]
@@ -311,6 +510,10 @@ fn hidden_room_batch_selection() {
             let options = WindowOptions {
                 show: false,
                 focus: false,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(1200.), px(820.)),
+                ))),
                 ..Default::default()
             };
             let open = gpui_kit::open_window(options, cx, |window, cx| {
@@ -324,9 +527,19 @@ fn hidden_room_batch_selection() {
             let done = done.clone();
             cx.spawn(async move |cx| {
                 let opened = open.await;
+                if let Ok((handle, _)) = &opened {
+                    // 等原生客户区同步后，再按实绘按钮的中心点分派鼠标事件。
+                    handle
+                        .update(cx, |_, window, _| window.resize(size(px(1200.), px(820.))))
+                        .unwrap();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(60))
+                        .await;
+                }
                 cx.update(|cx| {
                     if let Ok((handle, app)) = opened {
                         let _ = handle.update(cx, |_, window, cx| {
+                            window.bounds_changed(cx);
                             app.update(cx, |ui, cx| ui.refresh(window, cx));
                             check_room_batch_selection(&app, window, cx);
                             app.update(cx, |ui, cx| {
@@ -361,12 +574,15 @@ fn hidden_room_batch_selection() {
                                 });
                                 window.refresh();
                                 window.draw(cx).clear(cx);
+                                let tabs = TOOLS_TABS.take();
+                                assert_eq!(tabs.len(), if tab == 5 { 0 } else { 14 });
                                 let ui = app.read(cx);
                                 assert!(
                                     ui.page == Page::Tools && ui.preview && ui.runner.is_none()
                                 );
                                 assert_eq!(ui.data_reads.active(), 0);
                             }
+                            check_tools_navigation(&app, window, cx);
                             app.update(cx, |ui, cx| {
                                 ui.navigate(Page::Dashboard, window, cx);
                                 ui.focus_search(window, cx);
@@ -1195,7 +1411,7 @@ fn webdav_draw(window: &mut Window, cx: &mut App) {
     window.draw(cx).clear(cx);
 }
 
-fn webdav_click(position: gpui_kit::Point<Pixels>, window: &mut Window, cx: &mut App) {
+fn click_at(position: gpui_kit::Point<Pixels>, window: &mut Window, cx: &mut App) {
     use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
     for event in [
         PlatformInput::MouseMove(MouseMoveEvent {
@@ -1216,7 +1432,8 @@ fn webdav_click(position: gpui_kit::Point<Pixels>, window: &mut Window, cx: &mut
         }),
     ] {
         window.dispatch_event(event, cx);
-        webdav_draw(window, cx);
+        window.refresh();
+        window.draw(cx).clear(cx);
     }
 }
 
@@ -1325,13 +1542,13 @@ fn hidden_webdav_controls_draw_input_save_test_and_upload() {
                             assert_eq!(tabs.len(), 7);
                             let button = tabs[if index == 7 { 3 } else { index }];
                             assert!(button.bottom() <= app.read(cx).account_scroll.bounds().top());
-                            webdav_click(button.center(), window, cx);
+                            click_at(button.center(), window, cx);
                             assert_eq!(app.read(cx).account_tab, tab);
                             assert_eq!(app.read(cx).account_scroll.offset().y, px(0.));
                         }
                         assert_eq!(app.read(cx).webdav.directory.read(cx).value().to_string(), connection.directory);
                         let field = webdav_target(&app, 0, 7, window, cx);
-                        webdav_click(field.center(), window, cx);
+                        click_at(field.center(), window, cx);
                         eprintln!("WebDAV password after click: scroll={:?} focused={} presentation_disabled={}", app.read(cx).account_scroll.offset(), app.read(cx).webdav.password.read(cx).presentation().focus_handle().is_focused(window), app.read(cx).webdav.password.read(cx).presentation().is_disabled());
                         assert!(app.read(cx).webdav.password.read(cx).presentation().is_masked());
                         assert!(app.read(cx).webdav.password.read(cx).presentation().focus_handle().is_focused(window), "真实点击应聚焦密码输入框");
@@ -1349,19 +1566,19 @@ fn hidden_webdav_controls_draw_input_save_test_and_upload() {
                         let toggle = webdav_target(&app, 2, 1, window, cx);
                         assert!(!app.read(cx).data_directory_gate(cx).backup_controls_blocked() && !app.read(cx).preview && !app.read(cx).exiting);
                         eprintln!("WebDAV {mode} 首次开关点击前：bounds={toggle:?} draft={} saved={}", app.read(cx).webdav.automatic_draft, app.read(cx).webdav.saved.is_some());
-                        webdav_click(toggle.center(), window, cx);
+                        click_at(toggle.center(), window, cx);
                         assert!(app.read(cx).webdav.automatic_draft, "WebDAV 开关真实点击必须更新草稿，bounds={toggle:?}");
                         assert!(app.read(cx).webdav.saved.is_none(), "WebDAV 开关草稿不得自动保存");
                         // 再次点击关闭，避免测试连接阶段启动每日任务；开关只有保存后生效。
                         let toggle = webdav_target(&app, 2, 1, window, cx);
-                        webdav_click(toggle.center(), window, cx);
+                        click_at(toggle.center(), window, cx);
                         assert!(!app.read(cx).webdav.automatic_draft);
                         let save = webdav_target(&app, 1, 0, window, cx);
-                        webdav_click(save.center(), window, cx);
+                        click_at(save.center(), window, cx);
                         assert!(!app.read(cx).webdav.dirty(cx));
                         assert_eq!(crate::webdav::load(&crate::store::dir()).unwrap().unwrap().config, connection);
                         let test = webdav_target(&app, 1, 1, window, cx);
-                        webdav_click(test.center(), window, cx);
+                        click_at(test.center(), window, cx);
                         assert!(app.read(cx).webdav.busy);
                         assert!(app.read(cx).data_directory_gate(cx).blocks_exit());
                         assert!(app.read(cx).data_directory_gate(cx).blocks_restore());
@@ -1386,9 +1603,9 @@ fn hidden_webdav_controls_draw_input_save_test_and_upload() {
                             ui.webdav.password.update(cx, |s, cx| s.set_value(upload.password.clone(), window, cx));
                         });
                         let save = webdav_target(&app, 1, 0, window, cx);
-                        webdav_click(save.center(), window, cx);
+                        click_at(save.center(), window, cx);
                         let backup = webdav_target(&app, 1, 2, window, cx);
-                        webdav_click(backup.center(), window, cx);
+                        click_at(backup.center(), window, cx);
                         assert!(app.read(cx).webdav.busy);
                     })?;
                     let upload_deadline = Instant::now() + Duration::from_secs(130);
@@ -1424,10 +1641,10 @@ fn hidden_webdav_controls_draw_input_save_test_and_upload() {
                             ui.webdav.password.update(cx, |s, cx| s.set_value(automatic.password.clone(), window, cx));
                         });
                         let toggle = webdav_target(&app, 2, 1, window, cx);
-                        webdav_click(toggle.center(), window, cx);
+                        click_at(toggle.center(), window, cx);
                         assert!(app.read(cx).webdav.automatic_draft);
                         let save = webdav_target(&app, 1, 0, window, cx);
-                        webdav_click(save.center(), window, cx);
+                        click_at(save.center(), window, cx);
                         app.update(cx, |ui, cx| {
                             assert!(ui.webdav.saved.as_ref().unwrap().config.automatic);
                             assert!(!ui.ui_preferences.daily_backup);

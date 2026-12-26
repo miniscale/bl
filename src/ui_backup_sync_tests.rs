@@ -79,6 +79,110 @@ fn click(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
     }
 }
 #[test]
+#[ignore = "需要 Windows 图形环境；离线隐藏窗口，使用临时文件模拟另存为选择结果，单独运行"]
+fn hidden_account_compact_actions_and_json_copy() {
+    use super::super::render_tests::{JSON_ACTIONS, WEBDAV_MINIMUM_VIEWPORT};
+    use crate::ui::AccountTab;
+    let sandbox = crate::webdav::tests::Sandbox::new();
+    let path = sandbox.0.join("未应用的草稿.json");
+    let finished = Rc::new(Cell::new(false));
+    let done = finished.clone();
+    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+        gpui_kit::init(cx);
+        let options = WindowOptions { show: false, focus: false, ..Default::default() };
+        let open = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| {
+            let (config, shared, _) = crate::ui::preview::sample();
+            let mut ui = LotteryApp::new(config, shared, None, true, None, window, cx);
+            ui.native = None;
+            ui
+        }));
+        cx.spawn(async move |cx| {
+            let (handle, app) = open.await.unwrap();
+            for (narrow, font) in [(false, 14), (true, 18)] {
+                WEBDAV_MINIMUM_VIEWPORT.set(narrow);
+                handle.update(cx, |_, window, cx| {
+                    app.update(cx, |ui, cx| {
+                        ui.ui_preferences.sidebar_collapsed = false;
+                        ui.config.ui_font_size = font;
+                        window.set_rem_size(px(crate::ui_layout::rem_size(font)));
+                        ui.navigate(Page::Account, window, cx);
+                        ui.select_account_tab(AccountTab::Sync, window, cx);
+                    });
+                    BOUNDS.with_borrow_mut(|b| b.clear());
+                    draw(window, cx);
+                    let area = app.read(cx).account_scroll.bounds();
+                    let compact = |b: Bounds<Pixels>| {
+                        assert!(b.size.width > px(0.) && b.size.width < area.size.width * 0.5,
+                            "按钮不应拉满整行：{b:?} / {area:?}");
+                        assert!(b.left() >= area.left() && b.right() <= area.right());
+                    };
+                    BOUNDS.with_borrow(|b| {
+                        for name in ["save", "create", "upload", "preview", "download", "prepare", "conflicts"] {
+                            compact(b[name]);
+                        }
+                        for (field, button) in [("local", "preview"), ("remote", "download")] {
+                            assert!(b[field].size.width > px(0.));
+                            assert!(b[field].right() <= b[button].left() || b[field].bottom() <= b[button].top());
+                            if !narrow { assert_eq!(b[field].top(), b[button].top()); }
+                        }
+                        assert_eq!(b["records"].top() == b["medals"].top(), !narrow);
+                    });
+                    app.update(cx, |ui, cx| ui.select_account_tab(AccountTab::Json, window, cx));
+                    draw(window, cx);
+                    let buttons = JSON_ACTIONS.take();
+                    assert_eq!(buttons.len(), 2);
+                    compact(buttons[0]);
+                    compact(buttons[1]);
+                    assert!(buttons[0].right() <= buttons[1].left());
+                    assert_eq!(buttons[0].top(), buttons[1].top());
+                    assert!(app.read(cx).json_save_as_disabled());
+                }).unwrap();
+            }
+            WEBDAV_MINIMUM_VIEWPORT.set(false);
+            let draft = "{\n  \"rooms\": [123],\n  \"备注\": ";
+            let original = cx.update(|cx| app.read(cx).config.clone());
+            for (index, choice) in [None, Some(path.clone()), Some(path.clone())].into_iter().enumerate() {
+                handle.update(cx, |_, window, cx| {
+                    app.update(cx, |ui, cx| {
+                        ui.footer = Default::default();
+                        ui.json_input.update(cx, |s, cx| s.set_value(draft, window, cx));
+                        ui.json_dirty = true;
+                        ui.dirty = true;
+                        ui.preview = false;
+                        assert!(!ui.json_save_as_disabled());
+                        ui.save_json_selection(std::future::ready(Ok(choice)), cx);
+                        assert!(ui.json_save_as_disabled() && !ui.ready_to_exit(cx));
+                        ui.preview = true;
+                        if index == 1 {
+                            ui.json_input.update(cx, |s, cx| s.set_value("{}", window, cx));
+                        }
+                    });
+                }).unwrap();
+                for _ in 0..200 {
+                    if !cx.update(|cx| app.read(cx).json_saving) { break; }
+                    cx.background_executor().timer(Duration::from_millis(10)).await;
+                }
+                cx.update(|cx| {
+                    let ui = app.read(cx);
+                    assert!(!ui.json_saving && ui.json_dirty && ui.dirty);
+                    assert_eq!(ui.config, original);
+                    assert_eq!(ui.json_input.read(cx).value().as_str(), if index == 1 { "{}" } else { draft });
+                    if index == 0 {
+                        assert!(ui.footer.current.is_none() && !path.exists());
+                    } else {
+                        assert_eq!(std::fs::read_to_string(&path).unwrap(), draft);
+                        assert_eq!(ui.footer.current.as_ref().unwrap().is_error(), index == 2);
+                    }
+                });
+            }
+            done.set(true);
+            cx.update(|cx| cx.quit());
+        }).detach();
+    });
+    assert!(finished.get(), "账号页回归未完成");
+}
+
+#[test]
 fn backup_sync_http_warning_covers_authenticated_and_anonymous_saved_endpoints() {
     let mut config = crate::webdav::Config {
         directory: "http://example.invalid/backups/".into(),
@@ -118,6 +222,10 @@ fn hidden_backup_sync_options_package_preview_merge_conflicts_and_close() {
     std::env::set_var("LOCALAPPDATA", &sandbox.0);
     let dir = crate::store::dir();
     drop(crate::database::open(&dir).unwrap());
+    // 尚未生成配置时也不得将草稿写入运行目录，绕过应用前的差异确认。
+    let config_path = dir.join("config.json");
+    assert!(crate::store::save_json_copy(config_path.clone(), "{}").is_err());
+    assert!(!config_path.exists());
     let result = Rc::new(RefCell::new(None::<String>));
     let report = result.clone();
     let finished = Rc::new(Cell::new(false));

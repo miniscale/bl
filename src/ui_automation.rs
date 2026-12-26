@@ -1,5 +1,5 @@
 //! 每周监控时间表与天选跟进提醒。设置单独原子保存，默认不启用自动操作。
-use super::view::text;
+use super::view::{text, tool_title};
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
@@ -296,7 +296,7 @@ impl LotteryApp {
         let settings = self.automation.settings.clone();
         let days = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
         let mut body = col().gap_3();
-        body = body.child(label("每周自动监控"));
+        body = body.child(tool_title("每周自动监控"));
         body = body.child(text(if settings.enabled {
             "已启用。只在选定时段内启动；时段结束后自动暂停。"
         } else {
@@ -420,7 +420,7 @@ impl LotteryApp {
                 );
             }
         }
-        body = body.child(label("天选跟进提醒"));
+        body = body.child(tool_title("天选跟进提醒"));
         body = body.child(
             row()
                 .gap_2()

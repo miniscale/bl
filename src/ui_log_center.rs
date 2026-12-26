@@ -1009,6 +1009,8 @@ impl LotteryApp {
         card(p)
             .gap_2()
             .p_3()
+            // 右侧与列表正文对齐：列表外框 0.25rem，加独立滚动条区 0.75rem。
+            .pr_4()
             .flex_shrink_0()
             .child(
                 row()
@@ -1631,8 +1633,22 @@ mod tests {
             return;
         }
         assert!(scroll.max_offset().y > px(0.));
-        // 在隐藏窗口内点击轨道，验证滑块与正文绑定的是同一个滚动句柄。
-        let position = point(bounds.right() - px(4.), bounds.bottom() - px(8.));
+        // 轨道位于正文外；先悬停唤出自动隐藏的滚动条，再点轨道底部。
+        let right = bounds.right() + window.rem_size() * crate::ui_scroll::GUTTER_REM;
+        let position = point(
+            right - crate::ui_scroll::TRACK_WIDTH * 0.5,
+            bounds.bottom() - px(8.),
+        );
+        assert!(position.x > bounds.right());
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                position,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.refresh();
+        window.draw(cx).clear(cx);
         click(window, cx, position);
         assert!(scroll.offset().y < px(0.));
     }

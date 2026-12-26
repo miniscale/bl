@@ -19,6 +19,29 @@ thread_local! {
 }
 
 #[test]
+fn audience_query_requires_live_room_identity_and_network_access() {
+    let mut snapshot = crate::model::RoomSnapshot {
+        source: 7,
+        id: 777,
+        anchor: 9,
+        live: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(super::audience_target(&snapshot, true), Some((777, 9)));
+    assert_eq!(super::audience_target(&snapshot, false), None);
+    for live in [None, Some(0), Some(2), Some(3)] {
+        snapshot.live = live;
+        assert_eq!(super::audience_target(&snapshot, true), None);
+    }
+    snapshot.live = Some(1);
+    for (room, anchor) in [(0, 9), (777, 0)] {
+        snapshot.id = room;
+        snapshot.anchor = anchor;
+        assert_eq!(super::audience_target(&snapshot, true), None);
+    }
+}
+
+#[test]
 fn detail_live_uses_newest_online_observation_without_reusing_previous_session() {
     use super::reconcile_detail_live;
     let now = std::time::Instant::now();
@@ -628,8 +651,58 @@ fn hidden_room_detail_real_click_scroll_escape_and_close() {
                         keystroke: Keystroke::parse("escape").unwrap(), is_held: false, prefer_character_input: false,
                     }), cx);
                     draw(window, cx);
-                    window.remove_window();
+                    if window.has_active_dialog(cx) { window.close_dialog(cx); }
                 })?;
+
+                // 只给这组详情注入回环服务；不关闭全局预览保护。不同响应可检测重绘误发或重开复用旧数。
+                let (endpoint, server) = crate::api::tests::mock_sequence(&[
+                    r#"{"code":0,"data":{"onlineNum":19238,"onlineNumText":"1万+"}}"#,
+                    r#"{"code":0,"data":{"onlineNum":0}}"#,
+                    r#"{"code":0,"data":{"online":121711}}"#,
+                ]);
+                let api = crate::api::Api::new(String::new(), Default::default())?.with_test_endpoint(endpoint);
+                for (room, anchor, expected) in [
+                    (20001, 9, "在线人数=19238 人（打开时）"),
+                    (20001, 9, "在线人数=0 人（打开时）"),
+                    (20002, 8, "在线人数=暂不可用"),
+                ] {
+                    let stop = handle.update(cx, |_, window, cx| {
+                        DETAIL_LINES.with_borrow_mut(Vec::clear);
+                        let stop = app.update(cx, |_, cx| {
+                            let snapshot = crate::model::RoomSnapshot {
+                                source: 7, id: room, anchor, live: Some(1), ..Default::default()
+                            };
+                            let audience = super::load_room_audience(&snapshot, true, Some(api.clone()), window, cx).unwrap();
+                            let stop = audience.stop.clone();
+                            super::open_room_detail(snapshot, super::Connection::Polling, Some(audience), None, None, None, window, cx);
+                            stop
+                        });
+                        draw(window, cx);
+                        assert!(DETAIL_LINES.with_borrow(|lines| lines.iter().any(|line| line == "在线人数=获取中…")));
+                        stop
+                    })?;
+                    let started = std::time::Instant::now();
+                    loop {
+                        cx.background_executor().timer(Duration::from_millis(20)).await;
+                        let ready = handle.update(cx, |_, window, cx| {
+                            DETAIL_LINES.with_borrow_mut(Vec::clear);
+                            draw(window, cx);
+                            DETAIL_LINES.with_borrow(|lines| lines.iter().any(|line| line == expected))
+                        })?;
+                        if ready { break; }
+                        anyhow::ensure!(started.elapsed() < Duration::from_secs(4), "未显示 {expected}");
+                    }
+                    handle.update(cx, |_, window, cx| {
+                        window.close_dialog(cx);
+                        draw(window, cx);
+                    })?;
+                    assert!(stop.load(std::sync::atomic::Ordering::Relaxed));
+                }
+                let requests = server.join().unwrap();
+                assert!(requests[0].contains("ruid=9&roomId=20001"));
+                assert!(requests[1].contains("ruid=9&roomId=20001"));
+                assert!(requests[2].contains("ruid=8&roomId=20002"));
+                handle.update(cx, |_, window, _| window.remove_window())?;
                 Ok(())
             }.await;
             if let Err(err) = result { *report.borrow_mut() = Some(format!("{err:#}")); }

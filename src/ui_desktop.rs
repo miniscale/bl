@@ -1,6 +1,6 @@
 //! 本机热键记在显示偏好中，不跟随配置导入、方案切换或监控状态。迷你窗只在本次运行展示。
 use super::{
-    view::{row, text},
+    view::{row, text, tool_title},
     LotteryApp, Page,
 };
 use crate::ui_layout::Palette;
@@ -133,14 +133,9 @@ impl LotteryApp {
 
     pub(super) fn desktop_view(&self, cx: &mut Context<Self>) -> Div {
         let p = Palette::new(cx);
-        let mut body = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(text("桌面控制"));
+        let mut body = div().w_full().flex().flex_col().gap_3();
         if !self.desktop_available() {
-            return body.child(
+            return p.panel_frame(body).p_4().child(tool_title("桌面控制")).child(
                 text(if self.preview {
                     "示例预览不创建悬浮窗，也不注册全局热键。"
                 } else {
@@ -151,8 +146,8 @@ impl LotteryApp {
         }
         let blocked = !self.desktop_editable();
         body = body.child(
-            p.panel_frame(div().flex().flex_col().p_3().gap_2())
-                .child(row().flex_wrap().gap_2().child(text("迷你悬浮窗"))
+            p.panel_frame(div().flex().flex_col().p_4().gap_2())
+                .child(row().flex_wrap().justify_between().gap_2().child(tool_title("迷你悬浮窗"))
                     .child(Button::new("toggle-mini")
                         .small()
                         .label(if self.desktop.visible { "隐藏悬浮窗" } else { "显示悬浮窗" })
@@ -167,8 +162,8 @@ impl LotteryApp {
             body = body.child(text(error.clone()).text_color(p.amber));
         }
         let mut keys = p
-            .panel_frame(div().flex().flex_col().p_3().gap_2())
-            .child(text("全局热键"))
+            .panel_frame(div().flex().flex_col().p_4().gap_2())
+            .child(tool_title("全局热键"))
             .child(
                 text(
                     "在其他应用中也可使用，仅在本机记住开关。若组合键被占用，请先解除冲突再重试。",
@@ -183,7 +178,10 @@ impl LotteryApp {
             let mut controls = row()
                 .flex_wrap()
                 .gap_2()
-                .child(text(key.label()))
+                .pt_2()
+                .border_t_1()
+                .border_color(p.line)
+                .child(text(key.label()).flex_1().min_w_0())
                 .child(
                     text(if active {
                         "已注册"

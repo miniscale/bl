@@ -195,7 +195,7 @@ fn line(entry: &Entry, p: Palette) -> impl IntoElement {
         .id(format!("room-record-{}", item.record.key()))
         .gap_1()
         .pl_2()
-        .pr_4()
+        .pr_1()
         .py_2()
         .border_b_1()
         .border_color(p.line)

@@ -113,6 +113,7 @@ impl LotteryApp {
             col()
                 .flex_1()
                 .min_w(rems(15.))
+                .items_center()
                 .gap_1()
                 .child(button)
                 .child(text(summary).text_center().text_xs().text_color(p.muted))

@@ -1,6 +1,6 @@
 //! 本机中奖台账：只读分页，天选复用跟进编辑器，红包只允许显式切换核对标记。
 use super::feature_host::ClaimsHost;
-use super::view::{row, text};
+use super::view::{row, text, tool_title};
 use super::*;
 use crate::{
     database::{
@@ -418,8 +418,8 @@ impl LotteryApp {
         // 有旧页时避免搜索、筛选和行按钮集体变灰；实际读写仍须通过 prizes_active。
         let loading = state.loading && state.list.is_none();
         let disabled = blocked || !self.prizes_available() || loading;
-        let mut content = div().flex().flex_col().gap_3().pr_3()
-            .child(text("中奖奖品 · 本机所有账号").font_weight(FontWeight::SEMIBOLD).flex_shrink_0())
+        let mut content = div().flex().flex_col().gap_3()
+            .child(tool_title("中奖奖品 · 本机所有账号").flex_shrink_0())
             .child(text("账号代号为该账号在本库首条中奖记录的序号。标记仅供核对，不发起领奖；到账以官方记录为准。")
                 .text_xs().text_color(p.muted).flex_shrink_0())
             .child(text("天选快捷标注写在跟进备注开头，保留原文。标为待收货或已收货会同时标为实物并更新跟进进度。")

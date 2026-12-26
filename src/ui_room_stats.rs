@@ -103,7 +103,7 @@ pub(super) fn panel(stats: &Stats, days: &Rc<Cell<usize>>, scroll: &ScrollHandle
         .child(text("日期").w(rems(3.)))
         .child(text("开播次数").flex_1().text_color(p.green))
         .child(text("抽奖记录").flex_1().text_color(p.blue));
-    let body = col().pr_3().gap_1().child(summary)
+    let body = col().gap_1().child(summary)
         .child(text("本机全部账号，含今天。开播按观测时间，抽奖按最后更新时间；中奖率仅计已知开奖结果。").text_color(p.muted))
         .when(peak == 0,|body| body.child(text("这段时间暂无开播或抽奖记录").p_2().text_color(p.muted)))
         .when(peak > 0,|body| body.child(labels).children(slice.iter().rev().map(|d| {

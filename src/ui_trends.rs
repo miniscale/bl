@@ -86,7 +86,7 @@ impl LotteryApp {
                 );
             #[cfg(test)]
             let actions = actions.on_children_prepainted(|bounds, _, _| tests::ACTIONS.set(bounds));
-            let body = col().gap_2().text_sm().text_color(p.ink).pr_3().child(
+            let body = col().gap_2().text_sm().text_color(p.ink).child(
                 text("本机所有账号，按记录最后更新的本地日期统计，含今天，不受列表筛选影响。")
                     .text_color(p.muted),
             );

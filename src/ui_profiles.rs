@@ -1,6 +1,6 @@
 //! 仅保存展示偏好，不复制完整配置、登录信息、自动策略或清理规则。
 use super::{
-    view::{row, text},
+    view::{row, text, tool_title},
     LotteryApp, Page,
 };
 use crate::{model::Config, store, ui_layout::Palette};
@@ -320,7 +320,7 @@ impl LotteryApp {
             .flex_col()
             .w_full()
             .gap_3()
-            .child(text("配置方案 · 仅切换显示偏好"));
+            .child(tool_title("配置方案 · 仅切换显示偏好"));
         if self.preview {
             return body.child(text("预览模式不读取或写入本机方案。"));
         }
@@ -339,7 +339,7 @@ impl LotteryApp {
         if let Some(err) = &self.profiles.error {
             return body
                 .child(text(err.clone()).text_color(p.amber))
-                .child(reload);
+                .child(row().child(reload));
         }
         let blocked = self.profiles_blocked();
         let save = Button::new("profiles-save")
@@ -429,8 +429,13 @@ impl LotteryApp {
             );
         }
         let differences = current.differences(&item.values);
-        let mut preview = p
-            .panel_frame(div().flex().flex_col().p_3().gap_2())
+        let mut preview = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_3()
+            .border_t_1()
+            .border_color(p.line)
             .child(text(format!("{}：{}", item.name, item.values.summary())).text_sm())
             .child(
                 text(if differences.is_empty() {

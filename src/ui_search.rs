@@ -1,5 +1,5 @@
 //! 全局搜索：仅显式提交才生成快照；历史检索与历史页共用只读索引。
-use super::view::{row, shortcuts::matches_setting, text};
+use super::view::{row, shortcuts::matches_setting, text, tool_title};
 use super::*;
 use crate::{
     database::{HistoryReader, Query},
@@ -287,7 +287,7 @@ impl LotteryApp {
             .gap_3()
             .text_sm()
             .child(
-                row().child(text("全局搜索 · Ctrl+K").text_lg()).child(
+                row().flex_wrap().child(tool_title("全局搜索 · Ctrl+K")).child(
                     text(if self.preview {
                         "示例预览 · 仅检索内存样例"
                     } else {

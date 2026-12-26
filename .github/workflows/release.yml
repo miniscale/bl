@@ -34,42 +34,48 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ $PARENT =~ ^[1-9][0-9]*$ && $TARGET == "$GITHUB_SHA" ]]
+          reject() { echo "::error::$1"; exit 1; }
+          [[ $PARENT =~ ^[1-9][0-9]*$ ]] || reject 'Invalid prepare run ID.'
+          [[ $TARGET == "$GITHUB_SHA" ]] || reject 'Target commit differs from the dispatched main commit.'
           api="repos/$GITHUB_REPOSITORY"
-          parent=$(gh api "$api/actions/runs/$PARENT" --jq '[.event,.path,.head_branch,.head_sha,.status]|join(":")')
-          [[ $parent == "push:.github/workflows/prepare.yml:main:$GITHUB_SHA:in_progress" ]]
-          [[ $(gh api "$api" --jq .visibility) == public ]]
+          parent=$(gh api "$api/actions/runs/$PARENT" --jq '[.event,.path,.head_branch,.head_sha,.status]|join(":")') || reject "Cannot read prepare run $PARENT."
+          [[ ${parent%:*} == "push:.github/workflows/prepare.yml:main:$GITHUB_SHA" ]] || reject "Run $PARENT is not a prepare.yml push to main at $GITHUB_SHA."
+          [[ ${parent##*:} == in_progress ]] || reject "Prepare run $PARENT is not in progress (status: ${parent##*:})."
+          visibility=$(gh api "$api" --jq .visibility) || reject 'Cannot read repository visibility.'
+          [[ $visibility == public ]] || reject "Repository is not public. Check the dispatch job of prepare run $PARENT."
 
-  build:
-    name: Windows x64 Build, Package and Release
+  test:
+    name: Windows x64 Tests
     needs: validate
     runs-on: windows-latest
     timeout-minutes: 110
     permissions:
-      contents: write
+      contents: read
     env:
-      TARGET_SHA: ${{ github.sha }}
       CARGO_TERM_COLOR: always
 
     steps:
-      # Official ref: https://api.github.com/repos/actions/checkout/git/ref/tags/v4.2.2
-      - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # Official ref: https://api.github.com/repos/actions/checkout/git/ref/tags/v7.0.1
+      - &checkout
+        name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
       # Official ref: https://api.github.com/repos/dtolnay/rust-toolchain/git/ref/heads/stable
-      - name: Setup Rust (MSVC)
+      - &rust-msvc
+        name: Setup Rust (MSVC)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable snapshot
         with:
           toolchain: stable
           targets: x86_64-pc-windows-msvc
 
-      # Official ref: https://api.github.com/repos/actions/cache/git/ref/tags/v4.2.3
-      # Restore only; do not save new caches.
-      - name: Restore Cargo registry cache
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      # Official ref: https://api.github.com/repos/actions/cache/git/ref/tags/v6.1.0
+      # Existing Cargo home caches remain read-only.
+      - &cargo-registry
+        name: Restore Cargo registry cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -77,6 +83,81 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
+
+      # Opt in separately to compiled dependencies. Never restore directly
+      # over Cargo output, and never use a prefix match for compiled code.
+      - &deps-key
+        name: Fingerprint Windows dependencies
+        if: vars.BILI_CI_DEPS_CACHE == 'true'
+        id: deps
+        continue-on-error: true
+        shell: pwsh
+        env:
+          DEPS_INPUTS: ${{ hashFiles('vendor/**', '.cargo/**', 'build.cmd', 'msvc-env.cmd', 'packaging/ci_deps.py') }}
+        run: python packaging/ci_deps.py key
+
+      - &deps-restore
+        name: Restore compiled crates.io packages to staging
+        if: steps.deps.outputs.key != ''
+        id: restored
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &deps-archive
+          path: target/ci-deps
+          key: ${{ steps.deps.outputs.key }}
+
+      - &deps-activate
+        name: Verify and activate exact dependency cache
+        if: steps.restored.outcome == 'success' && steps.restored.outputs.cache-hit == 'true'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          DEPS_KEY: ${{ steps.deps.outputs.key }}
+        run: python packaging/ci_deps.py activate
+
+      - name: Run locked tests
+        shell: cmd
+        run: call .\build.cmd --test
+
+      - &deps-stage
+        name: Stage third-party dependencies only
+        if: success() && steps.restored.outcome == 'success' && steps.restored.outputs.cache-hit != 'true'
+        id: staged
+        continue-on-error: true
+        shell: pwsh
+        env:
+          DEPS_KEY: ${{ steps.deps.outputs.key }}
+        run: python packaging/ci_deps.py stage
+
+      - &deps-save
+        name: Save compiled crates.io packages
+        if: success() && steps.staged.outputs.ready == 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *deps-archive
+
+  # Both jobs start after validation. Keep the EXE on this runner, and join
+  # the two paths before packaging instead of transferring an artifact.
+  build:
+    name: Windows x64 Build, Package and Release
+    needs: validate
+    runs-on: windows-latest
+    timeout-minutes: 110
+    permissions:
+      actions: read
+      contents: write
+    env:
+      TARGET_SHA: ${{ github.sha }}
+      CARGO_TERM_COLOR: always
+    steps:
+      - *checkout
+      - *rust-msvc
+      - *cargo-registry
+      - *deps-key
+      - *deps-restore
+      - *deps-activate
 
       - name: Resolve version from Cargo metadata
         id: version
@@ -105,10 +186,22 @@ jobs:
           "BILI_ISCC_EXE=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Using ISCC: $iscc"
 
-      - name: Test, build and package
+      - name: Build release and verify embedded manifest
+        shell: cmd
+        run: |
+          if exist "dist\bili-lottery-desktop.exe" exit /b 1
+          call .\build.cmd --ci-release
+
+      - name: Require successful tests for this run and commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./packaging/wait-release-tests.ps1
+
+      - name: Package the verified EXE from this job
         shell: pwsh
         run: |
-          & cmd.exe /d /c 'package.cmd'
+          & cmd.exe /d /c 'package.cmd -SkipBuild'
           if ($LASTEXITCODE -ne 0) { throw "package.cmd failed ($LASTEXITCODE)." }
 
       - name: Prepare release notes
@@ -306,3 +399,7 @@ jobs:
           } else {
             throw "Unable to determine whether release $tag exists (HTTP $($releaseQuery.Status)); refusing to create or overwrite a release. Output: $($releaseQuery.Raw)"
           }
+
+      # Do not put a cache upload on the path to publishing the release.
+      - *deps-stage
+      - *deps-save

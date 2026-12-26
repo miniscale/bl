@@ -159,11 +159,12 @@ impl LotteryApp {
         let history = &self.inbox.history;
         let p = Palette::new(cx);
         let owner = cx.weak_entity();
-        let scroll = self.tools_scroll.clone();
-        let mut content = col().gap_3();
+        let mut content = col()
+            .child(tool_title("通知历史"))
+            .child(text("通知历史仅保存通知类别、发生时间和已读状态；标题、正文、账号标识及日志不会写入。")
+                .text_sm().text_color(p.muted));
         content = content.child(
             row().flex_wrap().gap_2().items_center()
-                .child(text("通知历史仅保存通知类别、发生时间和已读状态；标题、正文、账号标识及日志不会写入。"))
                 .child(Button::new("history-enabled").label(if history.snapshot.as_ref().is_some_and(|s| s.enabled) { "已开启" } else { "已关闭" })
                     .disabled(self.preview || history.uid().is_none() || history.locked() || history.error.is_some() || history.snapshot.is_none())
                     .on_click(cx.listener(|ui, _, _, cx| { ui.inbox.history.toggle(); cx.notify(); })))

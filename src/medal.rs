@@ -17,7 +17,7 @@ use serde_json::Value;
 #[cfg(test)]
 use std::fs;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -1306,8 +1306,51 @@ pub fn validate_message(message: &str) -> Result<()> {
     );
     Ok(())
 }
+
+/// 每次启动分配独立的内存日志。工作线程、面板和已打开的弹窗共享同一批次，
+/// 不从全局历史按时间或文案反推归属，也不随整墙快照复制或落盘。
+#[derive(Clone, Default)]
+pub(crate) struct BatchLog(Arc<Mutex<BatchLines>>);
+
+#[derive(Default)]
+struct BatchLines {
+    first: usize,
+    lines: VecDeque<Box<str>>,
+}
+
+impl BatchLog {
+    pub(crate) fn push(&self, message: &str) {
+        let mut line = format!("[{}] {message}", crate::model::local_time());
+        crate::log_archive::redact(&mut line);
+        if line.len() > 1024 {
+            line.truncate(line.floor_char_boundary(1024));
+            line.push('…');
+        }
+        let mut log = self.0.lock().unwrap();
+        if log.lines.len() == crate::logging::MAX_LOG_LIMIT {
+            log.lines.pop_front();
+            log.first += 1;
+        }
+        log.lines.push_back(line.into_boxed_str());
+    }
+
+    // 使用批次内不变的序号，绘制期间即使新增或淘汰旧行也不会读到别的记录。
+    pub(crate) fn range(&self) -> std::ops::Range<usize> {
+        let log = self.0.lock().unwrap();
+        log.first..log.first + log.lines.len()
+    }
+
+    pub(crate) fn line(&self, id: usize) -> Option<String> {
+        let log = self.0.lock().unwrap();
+        log.lines
+            .get(id.checked_sub(log.first)?)
+            .map(|line| line.to_string())
+    }
+}
+
 /// 独立于抽奖监控的工作句柄，暂停可恢复，停止结束本轮；析构时等待线程收尾。
 pub struct MedalRunner {
+    pub(crate) batch_log: BatchLog,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     pause_epoch: Arc<AtomicU64>,
@@ -1375,7 +1418,9 @@ impl MedalRunner {
                 Ok(())
             }));
         let wake = Arc::new(tokio::sync::Notify::new());
+        let batch_log = BatchLog::default();
         let mut worker = Worker {
+            batch_log: batch_log.clone(),
             api,
             state: state.clone(),
             logs,
@@ -1416,6 +1461,7 @@ impl MedalRunner {
             state.status = format!("{}：正在验证账号…", action.title());
             state.stats = Stats::default();
             state.revision += 1;
+            batch_log.push(&state.status);
             if task_kind(&action).is_some() {
                 state.begin_task(&action);
             } else {
@@ -1493,6 +1539,7 @@ impl MedalRunner {
                 state.revision += 1;
                 if let Err(error) = saved {
                     state.status.push_str(&format!("；缓存保存失败：{error:#}"));
+                    worker.batch_log.push(&state.status_text());
                     worker.logs.lock().unwrap().log(state.status_text());
                     state.sync_task(Some(TaskPhase::Failed));
                 } else {
@@ -1512,6 +1559,7 @@ impl MedalRunner {
             }
         };
         Ok(Self {
+            batch_log,
             stop,
             paused,
             pause_epoch,
@@ -1535,6 +1583,11 @@ impl MedalRunner {
     }
     pub fn pause(&self, value: bool) {
         self.paused.store(value, Ordering::SeqCst);
+        self.batch_log.push(if value {
+            "已暂停勋章任务"
+        } else {
+            "已继续勋章任务"
+        });
         // 即使暂停和恢复都发生在同一次排队等待内，也不能复用暂停前的弹幕确认。
         if value {
             self.pause_epoch.fetch_add(1, Ordering::SeqCst);
@@ -1559,6 +1612,7 @@ impl Drop for MedalRunner {
 }
 struct Worker {
     // 一轮任务固定账号入口、日期与控制标记。网络等待在状态锁外进行，行更新再按主播 UID 回写。
+    batch_log: BatchLog,
     api: Api,
     state: SharedMedals,
     logs: Shared,
@@ -1576,6 +1630,7 @@ struct Worker {
 }
 impl Worker {
     fn log(&self, message: impl AsRef<str>) {
+        self.batch_log.push(message.as_ref());
         self.logs
             .lock()
             .unwrap()
@@ -1592,6 +1647,7 @@ impl Worker {
         }
     }
     fn progress_log(&self, message: impl AsRef<str>) {
+        self.batch_log.push(message.as_ref());
         self.logs
             .lock()
             .unwrap()
@@ -2048,11 +2104,12 @@ impl Worker {
         if quick && selected.is_empty() {
             anyhow::bail!("当前账号没有已保存的主播，请先勾选并保存选择");
         }
+        // 本地跳过和未入队者不会进入逐人执行循环；直接记录本轮的判断，不读取旧卡片备注。
+        let mut skipped = Vec::new();
         let mut medals = {
             let mut state = self.state.lock().unwrap();
             let mut queue = Vec::new();
             let mut missing_room = 0;
-            let mut notes_changed = false;
             for row in state
                 .medals
                 .iter_mut()
@@ -2061,7 +2118,11 @@ impl Worker {
                 if local_done.contains(&row.anchor) {
                     let task = if action.is_like() { "点赞" } else { "弹幕" };
                     row.note = format!("今日{task}任务已完成，已在本地跳过");
-                    notes_changed = true;
+                    skipped.push(format!(
+                        "{}：{}",
+                        crate::model::host_name(&row.name),
+                        row.note
+                    ));
                     continue;
                 }
                 let reason = match (&action, row.live) {
@@ -2083,7 +2144,11 @@ impl Worker {
                 };
                 if let Some(reason) = reason {
                     row.note = format!("未入队 · {reason}");
-                    notes_changed = true;
+                    skipped.push(format!(
+                        "{}：{}",
+                        crate::model::host_name(&row.name),
+                        row.note
+                    ));
                 } else {
                     let mut target = row.clone();
                     if action.is_like() {
@@ -2099,8 +2164,19 @@ impl Worker {
                     .auto_like_pending
                     .retain(|anchor| !selected.contains(anchor));
             }
-            if notes_changed {
+            if !skipped.is_empty() {
                 state.rows_changed();
+            }
+            if queue.len() + skipped.len() < selected.len() {
+                let present: HashSet<_> = state.medals.iter().map(|row| row.anchor).collect();
+                for id in selected.iter().filter(|id| !present.contains(id)) {
+                    let reason = if local_done.contains(id) {
+                        "今日已完成，已在本地跳过"
+                    } else {
+                        "未入队 · 不在最新勋章墙"
+                    };
+                    skipped.push(format!("UID {id}：{reason}"));
+                }
             }
             state.stats.total = queue.len() + local_done.len();
             state.stats.done = local_done.len();
@@ -2137,6 +2213,9 @@ impl Worker {
             selection.push_str(&format!("，本地跳过已完成任务 {} 位", local_done.len()));
         }
         self.progress_log(format!("{} · {selection}", action.title()));
+        for message in skipped {
+            self.batch_log.push(&message);
+        }
         {
             let mut state = self.state.lock().unwrap();
             if let Action::Danmaku(message) = &action {
@@ -2429,14 +2508,14 @@ impl Worker {
                         && m.free.unwrap_or(0) > 0
                         && !checked.contains(&m.anchor)
                 })
-                .map(|m| m.anchor)
+                .map(|m| (m.anchor, m.name.clone()))
                 .collect()
         };
         if anchors.is_empty() {
             return Ok(());
         }
         let (mut ok, mut failed) = (0, 0);
-        for anchor in &anchors {
+        for (anchor, name) in &anchors {
             self.ready().await?;
             if self.api.cooldown_seconds() > 0 {
                 break;
@@ -2448,10 +2527,18 @@ impl Worker {
                 state.revision += 1;
             }
             match self.detail(*anchor).await {
-                Ok(_) => ok += 1,
+                Ok(_) => {
+                    ok += 1;
+                    self.batch_log
+                        .push(&format!("{}：已同步明细", crate::model::host_name(name)));
+                }
                 Err(error) => {
                     self.ready().await?;
                     failed += 1;
+                    self.batch_log.push(&format!(
+                        "{}：同步明细失败：{error:#}",
+                        crate::model::host_name(name)
+                    ));
                     self.update(*anchor, |m| m.note = format!("同步明细失败：{error:#}"));
                 }
             }
@@ -2999,6 +3086,7 @@ mod tests {
             ..Default::default()
         };
         let worker = Worker {
+            batch_log: Default::default(),
             api: Api::new(
                 "DedeUserID=7; bili_jct=fixture; buvid3=mock; buvid4=fixture".into(),
                 stop.clone(),
@@ -3141,6 +3229,7 @@ mod tests {
     fn controls_close_on_terminal_phase_or_readonly_final_save_before_thread_reap() {
         let (done, wait) = std::sync::mpsc::channel::<()>();
         let mut runner = MedalRunner {
+            batch_log: Default::default(),
             stop: Default::default(),
             paused: Default::default(),
             pause_epoch: Default::default(),
@@ -3265,6 +3354,7 @@ mod tests {
         });
         let stop = Arc::new(AtomicBool::new(false));
         let worker = Worker {
+            batch_log: Default::default(),
             api: Api::new(
                 "DedeUserID=7; bili_jct=fixture; buvid3=fixture; buvid4=fixture".into(),
                 stop.clone(),
@@ -3576,6 +3666,7 @@ mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let paused = Arc::new(AtomicBool::new(true));
             let worker = Worker {
+                batch_log: Default::default(),
                 api: Api::new(String::new(), stop.clone()).unwrap(),
                 state: Arc::new(Mutex::new(MedalState::default())),
                 logs: Arc::new(Mutex::new(Default::default())),

@@ -14,6 +14,23 @@ use gpui_kit::{
     *,
 };
 
+/// 最小字号下 0.75rem 只有 9 个逻辑像素，轨道的点击范围也必须放得下。
+pub(crate) const TRACK_WIDTH: Pixels = px(9.);
+pub(crate) const GUTTER_REM: f32 = 0.75;
+
+/// 在组件主题同步之后调整底层样式，让长菜单、多行输入框也使用同宽的窄轨道。
+pub(crate) fn apply_scrollbar_theme(cx: &mut App) {
+    let bar = &mut gpui_kit::base::Theme::global_mut(cx).scrollbar;
+    let styles = bar
+        .styles()
+        .clone()
+        .track(|track| track.width(TRACK_WIDTH))
+        .thumb(|thumb| thumb.width(px(4.)).inset(px(2.)))
+        .thumb_hover(|thumb| thumb.width(px(6.)))
+        .thumb_active(|thumb| thumb.width(px(6.)));
+    *bar = bar.clone().with_styles(styles);
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static BUILT_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -196,13 +213,31 @@ pub fn with_vertical_scrollbar(
         .flex_col()
         .flex_1()
         .min_h_0()
+        .min_w_0()
         .w_full()
+        .pr(rems(GUTTER_REM))
         .overflow_hidden()
         .child(content)
+        // 不包裹滚动内容，以免影响弹窗按内容收紧、列表测高和滚轮事件。
+        // 仅把滚动条限制在右侧留白中，悬停变粗或淡出也不会改变列宽。
         .child(
-            Scrollbar::vertical(scroll_handle)
-                .id(scrollbar_id)
-                .viewport_from_layout(),
+            div()
+                .absolute()
+                .right_0()
+                .top_0()
+                .bottom_0()
+                .w(TRACK_WIDTH)
+                .overflow_hidden()
+                // 分离后轨道不再覆盖正文，指针留在滑块上时也要能继续滚动同一视口。
+                .child(gpui_kit::base::ScrollableMask::new(
+                    Axis::Vertical,
+                    scroll_handle,
+                ))
+                .child(
+                    Scrollbar::vertical(scroll_handle)
+                        .id(scrollbar_id)
+                        .viewport_from_layout(),
+                ),
         )
 }
 
@@ -235,7 +270,7 @@ pub fn dialog_scroll_area(
     scroll_area(id, scroll, content)
         .flex_initial()
         .max_h(max_height)
-        .child(viewport_corners(None))
+        .child(viewport_corners(None).right(rems(GUTTER_REM)))
 }
 
 /// 普通页面和虚拟列表共用回到顶部操作。
@@ -272,7 +307,13 @@ pub fn page_viewport(
 
 #[cfg(test)]
 mod tests {
-    use super::{px, row_range, LazyRows, ListOffset};
+    use super::{px, row_range, LazyRows, ListOffset, GUTTER_REM, TRACK_WIDTH};
+
+    #[test]
+    fn scrollbar_track_fits_smallest_content_gutter() {
+        let rem = px(crate::model::MIN_UI_FONT_SIZE as f32);
+        assert!(TRACK_WIDTH <= rem * GUTTER_REM);
+    }
 
     #[test]
     fn lazy_rows_cover_each_item_once_including_partial_last_row() {

@@ -17,7 +17,9 @@ if errorlevel 1 (
   echo Rust Cargo was not found. Install Rust, reopen your terminal, and run this file again.
   exit /b 1
 )
-rem --debug 直接走只编译分支；--test 运行测试后退出，空参数才继续制作发布副本。
+rem 仅发布工作流的 build 作业单独编译；同次运行的 test 作业必须在打包前通过。
+if /i "%~1"=="--ci-release" if "%GITHUB_ACTIONS%"=="true" if "%GITHUB_JOB%"=="build" goto release
+rem 本地仍默认先测试；--test 运行测试后退出，--debug 只编译调试版。
 if /i "%~1"=="--debug" goto debug
 if not "%~1"=="" if /i not "%~1"=="--test" (
   echo Usage: build.cmd [--test ^| --debug]
@@ -27,6 +29,7 @@ rem 默认先运行测试，再生成发布程序；未指定离线模式，依�
 cargo test --locked
 if errorlevel 1 exit /b 1
 if /i "%~1"=="--test" exit /b 0
+:release
 cargo build --release --locked
 if errorlevel 1 exit /b 1
 rem 发布副本从 Cargo 的实际目标目录获取，兼容调用方自定义 CARGO_TARGET_DIR。

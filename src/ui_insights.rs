@@ -1,5 +1,5 @@
 //! 工具页的本机主库快照。只响应显式查询，不在渲染或定时刷新中读库。
-use super::view::{row, text};
+use super::view::{row, text, tool_title};
 use super::*;
 use crate::{
     model::{local_timestamp, now},
@@ -253,7 +253,7 @@ impl LotteryApp {
         let disabled = self.preview
             || self.insights.loading
             || self.data_directory_gate(cx).restore_pending_or_busy();
-        let mut actions = row().flex_wrap().child(text("房间活跃度与数据库维护"));
+        let mut actions = row().flex_wrap().child(tool_title("房间活跃度与数据库维护"));
         for (id, days) in [("insights-week", 7), ("insights-month", 30)] {
             actions = actions.child(
                 Button::new(id)
@@ -263,7 +263,7 @@ impl LotteryApp {
                     .on_click(cx.listener(move |ui, _, _, cx| ui.query_insights(days, cx))),
             );
         }
-        let mut content = div().flex().flex_col().gap_3().pr_3();
+        let mut content = div().flex().flex_col().gap_3();
         if self.preview {
             content = content.child(text("预览模式不读取本机数据库。"));
         } else if self.insights.loading {

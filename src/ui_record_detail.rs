@@ -97,7 +97,7 @@ fn open_detail_with_owner(
         let p = Palette::new(cx);
         let font = cx.theme().font_size;
         let height = (window.viewport_size().height * 0.65).min(font * 26.);
-        let details = div().track_focus(&focus).pr_3().child(detail_body(&item, p));
+        let details = div().track_focus(&focus).child(detail_body(&item, p));
         let mut dialog = dialog.title(format!("{}详情", item.kind_label));
         #[cfg(test)]
         { dialog = dialog.entrance(gpui_kit::component::dialog::DialogEntrance::None); }
@@ -183,7 +183,7 @@ fn open_detail_with_owner(
                 .child(
                     scroll_area("record-detail-scroll", &scroll, details)
                         .w_0()
-                        .child(crate::ui_scroll::viewport_corners(None))
+                        .child(crate::ui_scroll::viewport_corners(None).right_3())
                         .min_w_0(),
                 )
                 .child(
@@ -291,7 +291,7 @@ fn winner_panel(
             .min_h(row_height)
             .gap_2()
             .pl_2()
-            .pr_4()
+            .pr_1()
             .py_1()
             .when(i + 1 < count, |d| d.border_b_1().border_color(p.line))
             .when(mine, |d| d.bg(p.wash(p.green)))
@@ -328,7 +328,7 @@ fn winner_panel(
     });
     panel.child(
         with_vertical_scrollbar("winner-list", "winner-scrollbar", &rows.state, list)
-            .child(crate::ui_scroll::viewport_corners(None)),
+            .child(crate::ui_scroll::viewport_corners(None).right_3()),
     )
 }
 
@@ -440,7 +440,10 @@ pub(super) fn check_winner_scroll(window: &mut Window, cx: &mut App) {
             assert_eq!(cells.len(), 3);
             assert!(cells[0].right() < cells[1].left());
             assert!(cells[1].right() < cells[2].left());
-            let inset = viewport.right() - cells[2].right();
+            // 奖品列到外沿的间距包含正文内边距和正文外独立的滚动条区。
+            let gutter = window.rem_size() * crate::ui_scroll::GUTTER_REM;
+            assert!(cells[2].right() < viewport.right());
+            let inset = viewport.right() + gutter - cells[2].right();
             assert!(
                 (px(10.)..=px(20.)).contains(&inset),
                 "{viewport:?} {cells:?}"

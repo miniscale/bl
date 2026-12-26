@@ -71,7 +71,7 @@ fn assert_distinct_progress_nodes(window: &Window) {
         .values()
         .filter(|node| {
             node["aria"]["role"] == "Label"
-                && node["aria"]["value"] == "未开播 · 弹幕任务 1/3 · 未完成"
+                && node["aria"]["value"] == "未开播 · 下播时间：暂无记录 · 弹幕任务 1/3 · 未完成"
         })
         .count();
     assert!(
@@ -104,6 +104,7 @@ fn hidden_danmaku_candidates_select_scroll_and_cancel() {
                 handle.update(cx, |_, window, cx| {
                     window.bounds_changed(cx);
                     Theme::change(theme, Some(window), cx);
+                    crate::ui_scroll::apply_scrollbar_theme(cx);
                     window.set_rem_size(px(18. * 16. / 14.));
                     panel.update(cx, |panel, cx| {
                         let day = medal::beijing_day(crate::model::now());

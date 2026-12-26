@@ -201,7 +201,6 @@ impl Usage {
             .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
         col()
             .gap_2()
-            .pr_3()
             .text_sm()
             .text_color(p.ink)
             .child(

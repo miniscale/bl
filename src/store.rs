@@ -104,6 +104,34 @@ pub(crate) fn export_config(config: &Config, directory: &Path) -> Result<PathBuf
         ))
     })
 }
+
+/// 编辑区可以包含尚未写完的 JSON；只保存 UTF-8 原文，不经过 Config 转换。
+pub(crate) fn save_json_copy(mut path: PathBuf, text: &str) -> Result<PathBuf> {
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        path.as_mut_os_string().push(".json");
+    }
+    // 即使首次启动尚未生成 config.json，也不能借另存为绕过配置校验。
+    let parent = path
+        .parent()
+        .context("请选择保存目录")?
+        .canonicalize()
+        .context("无法访问保存目录")?;
+    for data in [dir(), default_dir()] {
+        anyhow::ensure!(
+            !data.try_exists()? || !parent.starts_with(data.canonicalize()?),
+            "请将 JSON 副本保存在应用数据目录之外"
+        );
+    }
+    anyhow::ensure!(!path.try_exists()?, "文件已存在，请换一个文件名");
+    write_then_publish(&path, text.as_bytes(), |temp| {
+        crate::database::backups::rename_new(temp, &path)
+    })?;
+    Ok(path)
+}
+
 fn save_to(config: &Config, directory: PathBuf) -> Result<()> {
     // 校验副本以免修改调用方草稿；旧文件备份成功后才写临时文件并替换目标。
     let path = directory.join("config.json");
@@ -409,6 +437,21 @@ pub fn import_settings(text: &str, monitoring: bool) -> Result<(Config, Option<&
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn json_copy_preserves_unapplied_text_and_never_overwrites() {
+        let sandbox = crate::webdav::tests::Sandbox::new();
+        let draft = "  {\r\n  \"备注\": \"未完成的草稿\",\r\n";
+        let path = save_json_copy(sandbox.0.join("我的 草稿"), draft).unwrap();
+        assert_eq!(path, sandbox.0.join("我的 草稿.json"));
+        assert!(save_json_copy(path.clone(), "{}").is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), draft);
+        let upper = sandbox.0.join("副本.JSON");
+        assert_eq!(save_json_copy(upper.clone(), "{}\n").unwrap(), upper);
+        assert_eq!(fs::read_to_string(upper).unwrap(), "{}\n");
+        assert!(save_json_copy(sandbox.0.join("missing").join("draft"), draft).is_err());
+        assert_eq!(fs::read_dir(&sandbox.0).unwrap().count(), 2);
+    }
+
     #[test]
     fn export_never_overwrites_an_existing_copy() {
         let dir = std::env::temp_dir().join(format!(
