@@ -265,7 +265,7 @@ pub(super) fn confirm_restore(ui: &mut LotteryApp, cx: &mut Context<LotteryApp>)
     }
     dialog.waiting = true;
     drop(dialog);
-    ui.restore_busy = true;
+    ui.set_restore_busy(true, cx);
     ui.restore = LedgerRestore::StayPaused;
     ui.resume_at = None;
     if let Some(runner) = &ui.runner {
@@ -409,7 +409,10 @@ pub(super) fn tick_restore(ui: &mut LotteryApp, window: &mut Window, cx: &mut Co
         let result = task.await;
         let _ = cx.update(|window, cx| weak.update(cx, |ui, cx| match result {
             Ok(_) => {
-                let reset = ui.medal_panel.update(cx, |panel, cx| panel.reset(window, cx));
+                let room_opener = crate::room_open::RoomOpener::from_config(&ui.config);
+                let reset = ui.medal_panel.update(cx, |panel, cx| {
+                    panel.reset_with_preferences(&ui.ui_preferences, room_opener, window, cx)
+                });
                 if let Err(error) = reset {
                     let message = restore_failure("备份已替换，但重置勋章状态", &error,
                         "监控保持暂停。请重启程序后复核勋章墙与本地数据；在此之前不要再次恢复或改动数据目录。");
@@ -417,7 +420,7 @@ pub(super) fn tick_restore(ui: &mut LotteryApp, window: &mut Window, cx: &mut Co
                     let mut dialog = ui.restore_dialog.borrow_mut();
                     dialog.error = Some(message); dialog.applying = false; dialog.done = true;
                     drop(dialog);
-                    ui.restore_busy = false; ui.restore = LedgerRestore::Done; ui.restore_reloading = false;
+                    ui.set_restore_busy(false, cx); ui.restore = LedgerRestore::Done; ui.restore_reloading = false;
                     cx.notify();
                     return;
                 }
@@ -431,7 +434,7 @@ pub(super) fn tick_restore(ui: &mut LotteryApp, window: &mut Window, cx: &mut Co
                 let mut dialog = ui.restore_dialog.borrow_mut();
                 dialog.error = Some(message); dialog.applying = false;
                 drop(dialog);
-                ui.restore_busy = false; ui.restore = LedgerRestore::Done;
+                ui.set_restore_busy(false, cx); ui.restore = LedgerRestore::Done;
                 ui.footer.show(FeedbackKind::Error, "数据库恢复失败，监控保持暂停", Instant::now());
                 cx.notify();
             }

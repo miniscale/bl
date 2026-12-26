@@ -277,7 +277,8 @@ impl LotteryApp {
             .when_some(self.webdav.load_error.clone(), |d, error| d.child(text(error).text_sm().text_color(p.danger)))
             .child(actions)
             .child(text(status.to_owned()).text_xs().text_color(if self.webdav.failed { p.danger } else { p.muted }))
-            .child(text("上传上限 256 MiB，最长 120 秒；连接测试只确认目录可读，不验证写权限。直接 PUT 唯一新文件且不覆盖旧副本。失败时本地备份保留，远端可能残留不完整文件，请到服务器检查。")
+            .child(text(format!("单个组件压缩前后均不超过 {} MiB，组件原文总量和本地备份包各不超过 {} MiB。上传限时 120 秒，先校验并复用或补传对象，再按条件发布清单。连接测试只确认目录可读。上传失败时保留本地备份，远端可能留有未发布的对象。",
+                crate::backup_bundle::MAX_COMPONENT / (1024 * 1024), crate::backup_bundle::MAX_PACKAGE / (1024 * 1024)))
                 .text_xs().text_color(p.muted));
         #[cfg(test)]
         let body = body

@@ -345,7 +345,7 @@ impl View {
 /// records 仅保存内存工作集，record_total 还包括移出内存的旧记录。计算历史总数时不能只取向量长度。
 /// revision 标识一般更新。房间和账本各有独立版本号，界面可复用未变的列表。
 #[derive(Default)]
-pub struct View { pub records: Vec<crate::ledger::Record>, pub record_total: usize, pub notifications: VecDeque<crate::notification::Notice>, pub running: bool, pub account: String, pub rooms: Vec<RoomSnapshot>, pub rooms_revision: u64, pub logs: crate::logging::LogBuffer, pub revision: u64, pub records_revision: u64 }
+pub struct View { pub records: Vec<crate::ledger::Record>, pub record_total: usize, pub notifications: VecDeque<crate::notification::Notice>, pub account_generation: u64, pub running: bool, pub account: String, pub rooms: Vec<RoomSnapshot>, pub rooms_revision: u64, pub logs: crate::logging::LogBuffer, pub revision: u64, pub records_revision: u64 }
 pub fn local_time() -> String {
     // 直接读取 Windows 本地时间，使日志跟随系统时区及夏令时设置。
     unsafe {

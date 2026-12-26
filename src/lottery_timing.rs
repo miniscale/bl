@@ -46,13 +46,13 @@ impl Waiting {
         crate::record::set_planned_time(key, None);
     }
 
-    /// 按当前设置缩短等待，移除已关闭自动参与、已结束或房间代次已失效的计划。
+    /// 按当前设置缩短等待，移除已关闭自动参与、已结束或房间状态不再允许的计划。
     /// 每轮只取一项。已到点的活动先比开奖时间，再比唤醒时间，最后按活动键确定顺序。
     pub(super) fn pop(&mut self, cfg: &RuntimeState, time: u64) -> Option<ManualJoin> {
         let mut next = None;
         self.plans.retain(|key, plan| {
             let req = &plan.request;
-            if !enabled(cfg, key.red) || req.end <= time
+            if !enabled(cfg, key.red) || req.end <= time || !cfg.live_allows(key.room, None, key.red)
                 || cfg.room_generations.get(&req.source) != Some(&req.generation) {
                 crate::record::set_planned_time(*key, None);
                 return false;
@@ -82,7 +82,7 @@ impl Waiting {
         value: &Value, ledger: &mut LedgerEntry<'_>, view: &Shared) -> Result<bool> {
         let cfg = shared.lock().unwrap().clone();
         let key = ResultKey::from_parts(uid, room.id, kind, id);
-        if !room_current(&cfg, room) { self.cancel(key); return Ok(true); }
+        if !lottery_current(&cfg, room, kind, value) { self.cancel(key); return Ok(true); }
         let previous = ledger.previous();
         let time = now();
         let mut end = policy::end_at_at(value, time);
@@ -251,6 +251,29 @@ mod tests {
         waiting.plans.insert(key, plan(2, generation, 300, 155));
         cfg.join_window_seconds = 0;
         assert!(waiting.pop(&cfg, 130).is_some());
+    }
+
+    #[test]
+    fn offline_room_drops_waiting_plans_except_permitted_red() {
+        let cfg = runtime_config(Config { rooms: vec![42], auto_anchor: true, auto_red: true,
+            offline_red: true, join_window_seconds: 60, ..Default::default() });
+        let mut room = Room::new(42);
+        room.generation = cfg.lock().unwrap().room_generations[&42];
+        let mut waiting = Waiting::default();
+        for kind in ["red", "anchor"] {
+            let key = ResultKey::from_parts(9013, 42, kind, 7714);
+            let mut pending = plan(42, room.generation, 300, 155);
+            pending.request.key = key;
+            waiting.plans.insert(key, pending);
+        }
+        let offline = room_info(&json!({"room_id":42,"uid":7,"live_status":0})).unwrap();
+        assert!(publish_room_identity(&cfg, &mut room, &offline));
+        assert!(waiting.pop(&cfg.lock().unwrap(), 110).is_none());
+        assert_eq!(waiting.plans.len(), 1);
+        assert!(waiting.plans.keys().next().unwrap().red);
+        cfg.lock().unwrap().offline_red = false;
+        assert!(waiting.pop(&cfg.lock().unwrap(), 155).is_none());
+        assert!(waiting.is_empty());
     }
 
     #[test]

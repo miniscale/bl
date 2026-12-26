@@ -48,6 +48,14 @@ mod native;
 mod preview;
 #[path = "ui_room_batch.rs"]
 mod room_batch;
+#[path = "ui_resources.rs"]
+mod resources;
+#[path = "ui_automation.rs"]
+mod automation;
+#[path = "ui_insights.rs"]
+mod insights;
+#[path = "ui_profiles.rs"]
+mod profiles;
 #[path = "tray.rs"]
 mod tray;
 #[path = "ui_view.rs"]
@@ -153,6 +161,7 @@ enum Page {
     LogCenter,
     LogArchive,
     LogNetwork,
+    Tools,
 }
 impl Page {
     fn shows_live_logs(self) -> bool {
@@ -169,6 +178,7 @@ impl Page {
             Self::Medals => "勋章墙",
             Self::Account => "账号与数据",
             Self::Settings => "偏好设置",
+            Self::Tools => "运行工具",
             Self::LogCenter | Self::LogArchive | Self::LogNetwork => "日志中心",
         }
     }
@@ -641,6 +651,13 @@ struct LotteryApp {
     footer: Footer,
     account: String,
     rooms: Vec<RoomSnapshot>,
+    room_rows_cache: Option<(bool, Rc<Vec<crate::room_filter::RoomRow>>)>,
+    resources: resources::Resources,
+    automation: automation::Automation,
+    insights: insights::Insights,
+    profiles: profiles::Profiles,
+    tools_tab: usize,
+    tools_scroll: ScrollHandle,
     sidebar_room_count: usize,
     logs: Vec<LogEntry>,
     log_following: bool,
@@ -883,6 +900,12 @@ fn apply_theme(config: &Config, cx: &mut App) {
 }
 
 impl LotteryApp {
+    fn set_restore_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+        self.restore_busy = busy;
+        self.medal_panel.update(cx, |panel, _| panel.set_restore_busy(busy));
+        cx.notify();
+    }
+
     fn data_directory_gate(&self, cx: &App) -> DataDirectoryGate {
         DataDirectoryGate {
             runner: self.runner.is_some(),
@@ -1215,6 +1238,13 @@ impl LotteryApp {
             footer,
             account: String::new(),
             rooms: Vec::new(),
+            room_rows_cache: None,
+            resources: Default::default(),
+            automation: Default::default(),
+            insights: Default::default(),
+            profiles: Default::default(),
+            tools_tab: 0,
+            tools_scroll: ScrollHandle::new(),
             sidebar_room_count: 0,
             logs: Vec::new(),
             log_following,
@@ -1281,36 +1311,42 @@ impl LotteryApp {
             let result = task.await;
             let _ = weak.update(cx, |ui, cx| {
                 let auto_start = ui.restore.finish(result.is_ok());
+                if ui.restore_reloading || result.is_err() {
+                    ui.insights = Default::default();
+                    ui.automation.reset_after_restore();
+                }
                 ui.last_record_page = None;
                 ui.last_refresh = None;
                 let mut reload_error = None;
                 if ui.restore_reloading {
                     ui.restore_reloading = false;
-                    ui.restore_busy = false;
                     if ui.backup_sync.reloading {
                         ui.backup_sync.reloading = false;
-                        if let Err(error)=&result {
-                            ui.backup_sync.poisoned=true;
-                            ui.restore_busy=true;
-                            ui.backup_sync.failed=true;
-                            ui.backup_sync.message=format!("数据处理已结束，但账本重载失败：{error:#}。已禁止业务写入，请使用安全退出并重启。");
+                        if let Err(error) = &result {
+                            ui.backup_sync.poisoned = true;
+                            ui.backup_sync.failed = true;
+                            ui.backup_sync.message.push_str(&format!(" 账本重载失败：{error:#}。已禁止业务写入，请使用安全退出并重启。"));
+                        } else if ui.backup_sync.poisoned {
+                            ui.backup_sync.message.push_str(" 账本重载完成，但仍禁止业务写入，请使用安全退出并重启。");
                         } else {
                             ui.backup_sync.message.push_str(" 账本重载完成，监控保持暂停。");
                         }
                     } else {
-                    let mut state = ui.restore_dialog.borrow_mut();
-                    state.applying = false;
-                    state.done = result.is_ok();
-                    if let Err(error) = &result {
-                        let message = feature_host::restore_failure(
-                            "备份已替换，但重新载入参与记录",
-                            error,
-                            "监控保持暂停。请重启程序后检查；在此之前不要再次恢复或改动数据目录。",
-                        );
-                        state.error = Some(message.clone());
-                        reload_error = Some(message);
+                        let mut state = ui.restore_dialog.borrow_mut();
+                        state.applying = false;
+                        state.done = result.is_ok();
+                        if let Err(error) = &result {
+                            let message = feature_host::restore_failure(
+                                "备份已替换，但重新载入参与记录",
+                                error,
+                                "监控保持暂停。请重启程序后检查；在此之前不要再次恢复或改动数据目录。",
+                            );
+                            state.error = Some(message.clone());
+                            reload_error = Some(message);
+                        }
                     }
-                    }
+                    // 重载成功不能解除此前不完整提交留下的业务锁，安全退出入口仍可用。
+                    ui.set_restore_busy(ui.backup_sync.poisoned, cx);
                 }
                 match result {
                     Ok(ledger) => {
@@ -1351,6 +1387,7 @@ impl LotteryApp {
     }
 
     fn flush_ui_preferences(&mut self, exiting: bool, cx: &mut Context<Self>) {
+        if self.restore_busy { return; }
         let retrying = self.preference_write.retry_at.is_some();
         let result = self.preference_write.flush(Instant::now(), exiting, || {
             if self.preview {
@@ -1568,6 +1605,7 @@ impl LotteryApp {
             }
         }
         if next.rooms != self.config.rooms {
+            self.room_rows_cache = None;
             self.removed_room = None;
             self.wall_rooms_revision = None;
         }
@@ -1668,6 +1706,7 @@ impl LotteryApp {
         self.report(result, "已打开配置差异预览；确认后才会应用 JSON", cx);
     }
     fn room_filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.room_rows_cache = None;
         self.ui_preferences.room_search = self.room_search.read(cx).value().to_string();
         self.prune_room_batch_selection();
         self.preference_write.dirty = true;
@@ -1898,6 +1937,7 @@ impl LotteryApp {
     }
     /// 房间监控与勋章批次独立，退出时再统一结束。
     fn stop(&mut self, cx: &mut Context<Self>) {
+        self.automation.hold_current_window();
         self.restore.cancel_auto_start();
         self.resume_at = None;
         if let Some(runner) = &self.runner {
@@ -1964,6 +2004,7 @@ impl LotteryApp {
         self.log_scroll.reset(0);
         self.log_center.release_live_rows();
         self.rooms = Vec::new();
+        self.room_rows_cache = None;
         self.logs = Vec::new();
         self.last_logs_revision = None;
         self.last_rooms_revision = None;
@@ -2086,6 +2127,7 @@ impl LotteryApp {
             self.sign_in = None;
             self.clear_login_warning();
             self.restore.cancel_auto_start();
+            self.automation.hold_current_window();
             self.account_client.reset(&self.shared, &mut self.account);
             self.pending_medal_detail = None;
             self.pending_medal_room_lookup = None;
@@ -2343,6 +2385,10 @@ impl LotteryApp {
         }
         self.sync_visibility(window, cx);
         self.tick_login(cx);
+        if !self.exiting && !self.restore_busy {
+            self.tick_automation(cx);
+            self.tick_resources(cx);
+        }
         // 先处理唤回、退出和原生可见性变化。不要在持有后台状态锁时整理堆。
         if !self.exiting && self.idle_reclaim.take_due(Instant::now()) {
             native::reclaim_idle_memory();
@@ -2383,6 +2429,7 @@ impl LotteryApp {
         }
         if self.runner.as_ref().is_some_and(Runner::finished) {
             self.runner.take();
+            self.automation.hold_current_window();
             self.started_at = None;
             if !self.exiting && !self.footer.current.as_ref().is_some_and(Feedback::is_error) {
                 let message = if self.stopping {
@@ -2469,6 +2516,9 @@ impl LotteryApp {
                         if !finish_live_request(&mut ui.pending_live, &request) {
                             return;
                         }
+                        if !notice.is_current_for(&ui.shared.lock().unwrap()) {
+                            return;
+                        }
                         if !ui.config.rooms.contains(&source) || ui.exiting {
                             return;
                         }
@@ -2520,10 +2570,12 @@ impl LotteryApp {
                 self.dispatch_notice(notice, None, None, cx);
             }
         }
-        if !self.ui_suspended
-            && self
-                .last_refresh
-                .is_none_or(|last| last.elapsed().as_secs() >= self.config.ui_refresh_seconds)
+        // 降低展示快照频率，不影响托盘、通知、任务或网络调度。
+        let mut interval = self.config.ui_refresh_seconds;
+        if self.resources.eco() && !matches!(self.page, Page::Pending | Page::Active) {
+            interval = interval.max(if self.native.is_some_and(NativeWindow::notification_background) { 10 } else { 3 });
+        }
+        if !self.ui_suspended && self.last_refresh.is_none_or(|last| last.elapsed().as_secs() >= interval)
         {
             self.refresh(window, cx);
         }
@@ -2571,6 +2623,10 @@ impl LotteryApp {
         cx: &mut Context<Self>,
     ) {
         if self.exiting || self.preview || !notice.eligible(&self.config) {
+            return;
+        }
+        // 图片回调已归还资源槽；换号前出队的提醒不能写入新收件箱或再次派发。
+        if !notice.is_current_for(&self.shared.lock().unwrap()) {
             return;
         }
         let now = Instant::now();
@@ -2768,6 +2824,7 @@ impl LotteryApp {
             changed |= self.sidebar_room_count != count;
             self.sidebar_room_count = count;
         } else if refresh_rooms {
+            self.room_rows_cache = None;
             self.last_rooms_revision = Some(room_revision);
             changed |=
                 crate::room_filter::sync_rooms(&mut self.rooms, &self.config.rooms, &state.rooms);

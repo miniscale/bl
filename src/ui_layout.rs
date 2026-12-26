@@ -227,6 +227,8 @@ impl Default for Preferences {
     }
 }
 
+const MAX_PREFERENCES_BYTES: usize = 2 * 1024 * 1024;
+
 impl Preferences {
     // source 始终是配置中的原始房间号；未保存标记的房间也属于未分组，不能要求先有标签。
     pub fn matches_group(&self, source: u64) -> bool {
@@ -241,7 +243,7 @@ impl Preferences {
     /// 首次使用时文件可以不存在。读取失败或格式错误要交给调用方提示，避免将损坏误判为首次启动。
     pub fn load(directory: &Path) -> Result<Self> {
         let path = directory.join("ui-preferences.json");
-        let Some(data) = crate::store::read_limited(&path, 2 * 1024 * 1024)
+        let Some(data) = crate::store::read_limited(&path, MAX_PREFERENCES_BYTES)
             .context("读取界面显示偏好失败")?
         else {
             return Ok(Self::default());
@@ -250,11 +252,16 @@ impl Preferences {
     }
 
     pub fn save(&self, directory: &Path) -> Result<()> {
+        let data = serde_json::to_vec_pretty(self)?;
+        anyhow::ensure!(
+            data.len() <= MAX_PREFERENCES_BYTES,
+            "保存界面显示偏好失败：数据超过 {MAX_PREFERENCES_BYTES} 字节限制"
+        );
         // 通过临时文件替换，避免直接截断旧偏好；保存不触及监控配置。
         // 临时路径固定，调用方应串行保存；错误向上传递，由页面决定保留旧状态或稍后重试。
         fs::create_dir_all(directory).context("创建界面偏好目录失败")?;
         let temporary = directory.join("ui-preferences.tmp");
-        fs::write(&temporary, serde_json::to_vec_pretty(self)?).context("写入界面显示偏好失败")?;
+        fs::write(&temporary, data).context("写入界面显示偏好失败")?;
         fs::rename(temporary, directory.join("ui-preferences.json")).context("保存界面显示偏好失败")
     }
 }
@@ -494,6 +501,36 @@ mod tests {
             message.contains("读取界面显示偏好失败") && message.contains("2097152"),
             "{message}"
         );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn preferences_save_rejects_oversize_without_replacing_previous_file() {
+        let directory = std::env::temp_dir().join(format!(
+            "bili-ui-preferences-save-limit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = directory.join("ui-preferences.json");
+        let mut prefs = Preferences {
+            room_search: "直播\n".into(),
+            ..Default::default()
+        };
+        let size = serde_json::to_vec_pretty(&prefs).unwrap().len();
+        prefs.room_search.push_str(&"x".repeat(MAX_PREFERENCES_BYTES - size));
+        prefs.save(&directory).unwrap();
+        let saved = fs::read(&path).unwrap();
+        assert_eq!(saved.len(), MAX_PREFERENCES_BYTES);
+        prefs.room_search.push('x');
+        let error = prefs.save(&directory).unwrap_err();
+        assert!(error.to_string().contains("2097152"), "{error:#}");
+        assert!(!directory.join("ui-preferences.tmp").exists());
+        assert!(fs::read(&path).unwrap() == saved);
+        prefs.room_search.pop();
+        assert!(Preferences::load(&directory).unwrap() == prefs);
         fs::remove_dir_all(directory).unwrap();
     }
 

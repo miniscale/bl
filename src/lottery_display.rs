@@ -424,10 +424,10 @@ pub fn ordered_panels(rows: &[Record], now: u64, limit: usize, page: RecordPage)
 
 /// 中文标签解释原始状态，时间文案独立计算；未知状态不宣称已经参与。
 pub(crate) fn record_row(row: &Record, now: u64) -> RecordRow {
-    owned_row(row.clone(), now)
+    owned_row(row.clone(), now, planned_due(row, now))
 }
 
-fn owned_row(row: Record, now: u64) -> RecordRow {
+fn owned_row(row: Record, now: u64, due: Option<u64>) -> RecordRow {
     let kind = match row.kind.as_str() {
         "anchor" => "天选",
         "red" => "红包",
@@ -447,7 +447,7 @@ fn owned_row(row: Record, now: u64) -> RecordRow {
         _ => "未知状态（未确认参与）",
     };
     RecordRow {
-        timing: timing(&row, now),
+        timing: timing(&row, now, due),
         kind_label: kind.to_string(),
         status_label: status,
         record: row,
@@ -459,14 +459,14 @@ fn ticking(row: &Record, now: u64) -> bool {
     row.awaiting_result() && !row.result_expired(now)
 }
 
-fn timing(row: &Record, now: u64) -> String {
+fn timing(row: &Record, now: u64, due: Option<u64>) -> String {
     if row.end == 0 {
         "开奖时间未知".to_string()
     } else if row.result_expired(now) || row.status == "result_unknown" {
         "已停止补查 · 结果未知".to_string()
     } else if terminal(row) {
         "已结束".to_string()
-    } else if let Some(due) = planned_due(row, now) {
+    } else if let Some(due) = due {
         local_time(due)
             .map_or_else(|| "待参与".into(), |time| format!("计划参与 {time}"))
     } else if !row.awaiting_result() {
@@ -497,8 +497,10 @@ impl HistoryClock {
     pub fn load(&mut self, rows: Vec<Record>, now: u64) -> Vec<Rc<RecordRow>> {
         self.0.clear();
         rows.into_iter().enumerate().map(|(index, row)| {
-            if ticking(&row, now) { self.0.push(index); }
-            Rc::new(owned_row(row, now))
+            // 文案和计时下标共用同一次计划读取，避免取消恰好发生在两次读取之间。
+            let due = planned_due(&row, now);
+            if due.is_some() || ticking(&row, now) { self.0.push(index); }
+            Rc::new(owned_row(row, now, due))
         }).collect()
     }
 
@@ -507,12 +509,13 @@ impl HistoryClock {
         let mut changed = false;
         self.0.retain(|&index| {
             let Some(entry) = rows.get_mut(index) else { return false; };
-            let text = timing(&entry.record, now);
+            let due = planned_due(&entry.record, now);
+            let text = timing(&entry.record, now, due);
             if entry.timing != text {
                 Rc::make_mut(entry).timing = text;
                 changed = true;
             }
-            ticking(&entry.record, now)
+            due.is_some() || ticking(&entry.record, now)
         });
         changed
     }
@@ -606,6 +609,28 @@ mod tests {
         assert!(page[299].timing.contains("已停止补查"));
         assert!(clock.0.is_empty());
         assert!(clock.load(vec![], 200).is_empty());
+    }
+
+    #[test]
+    fn history_clock_tracks_shortened_plans_until_cancellation_or_due() {
+        let found = record("found", 300, 100, 8_765_432_102);
+        let key = crate::record::RecordId::new(&found);
+        let mut clock = HistoryClock::default();
+        for cancel in [true, false] {
+            crate::record::set_planned_time(key, Some(200));
+            let mut page = clock.load(vec![found.clone()], 100);
+            let mut next = None;
+            clock.schedule(&mut next, 100);
+            assert_eq!(next, Some(101));
+            crate::record::set_planned_time(key, Some(150));
+            assert!(clock.tick(&mut page, 101));
+            assert_eq!(page[0].timing, format!("计划参与 {}", local_time(150).unwrap()));
+            if cancel { crate::record::set_planned_time(key, None); }
+            assert!(clock.tick(&mut page, if cancel { 102 } else { 150 }));
+            assert_eq!(page[0].timing, format!("开奖 {}", local_time(300).unwrap()));
+            assert!(clock.0.is_empty());
+        }
+        crate::record::set_planned_time(key, None);
     }
 
     #[test]

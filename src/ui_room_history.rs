@@ -19,13 +19,23 @@ enum SummaryState {
 
 #[derive(Clone, Debug)]
 enum StreamState {
-    Loading { page: usize },
+    Loading { page: usize, total: usize },
     Ready(crate::database::StreamHistory),
-    Failed { page: usize },
+    Failed { page: usize, total: usize },
 }
 impl Default for StreamState {
     fn default() -> Self {
-        Self::Loading { page: 0 }
+        Self::Loading { page: 0, total: 0 }
+    }
+}
+
+impl StreamState {
+    fn pagination(&self) -> (usize, usize, bool) {
+        match self {
+            Self::Loading { page, total } => (*page, *total, true),
+            Self::Ready(history) => (history.page, history.total, false),
+            Self::Failed { page, total } => (*page, *total, false),
+        }
     }
 }
 
@@ -33,7 +43,40 @@ impl Default for StreamState {
 pub(super) struct RoomHistoryState {
     summary: SummaryState,
     stream: StreamState,
+    stream_generation: u64,
     times: Option<crate::model::StreamTimes>,
+}
+
+impl RoomHistoryState {
+    fn begin_stream_page(&mut self, page: usize) -> Option<u64> {
+        let (current, total, loading) = self.stream.pagination();
+        // 重绘前仍可能收到上一帧的点击，不能只依赖按钮禁用状态。
+        if loading || current.abs_diff(page) != 1 || page >= total.div_ceil(STREAM_PAGE_SIZE) {
+            return None;
+        }
+        self.stream_generation += 1;
+        self.stream = StreamState::Loading { page, total };
+        Some(self.stream_generation)
+    }
+
+    fn finish_stream_page(
+        &mut self,
+        generation: u64,
+        history: Option<crate::database::StreamHistory>,
+    ) -> bool {
+        let StreamState::Loading { page, total } = self.stream else {
+            return false;
+        };
+        if self.stream_generation != generation {
+            return false;
+        }
+        // 读库时记录数可能缩减，以同一快照返回的实际页码为准。
+        self.stream = match history {
+            Some(history) => StreamState::Ready(history),
+            None => StreamState::Failed { page, total },
+        };
+        true
+    }
 }
 
 // The lease covers both reads and is released only after the database work has finished.
@@ -60,7 +103,7 @@ pub(super) fn load_room_history(
     let Some(lease) = lease else {
         let mut current = state.borrow_mut();
         current.summary = SummaryState::Failed;
-        current.stream = StreamState::Failed { page: 0 };
+        current.stream = StreamState::Failed { page: 0, total: 0 };
         drop(current);
         return state;
     };
@@ -85,12 +128,16 @@ pub(super) fn load_room_history(
         drop(lease);
         (summary, stream, times)
     });
+    let generation = state.borrow().stream_generation;
     let target = Rc::downgrade(&state);
     window
         .spawn(cx, async move |cx| {
             let (summary, stream, times) = task.await;
             if let Some(target) = target.upgrade() {
                 let mut current = target.borrow_mut();
+                if !current.finish_stream_page(generation, stream.ok()) {
+                    return;
+                }
                 current.summary = match summary {
                     Ok(h) => SummaryState::Ready {
                         total: h.total,
@@ -99,10 +146,6 @@ pub(super) fn load_room_history(
                         legacy: h.legacy_battery_count,
                     },
                     Err(_) => SummaryState::Failed,
-                };
-                current.stream = match stream {
-                    Ok(history) => StreamState::Ready(history),
-                    Err(_) => StreamState::Failed { page: 0 },
                 };
                 current.times = times;
                 drop(current);
@@ -122,12 +165,15 @@ fn load_stream_page(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let Some(generation) = state.borrow_mut().begin_stream_page(page) else {
+        return;
+    };
     let Some(lease) = lease else {
-        state.borrow_mut().stream = StreamState::Failed { page };
+        state.borrow_mut().finish_stream_page(generation, None);
         window.refresh();
         return;
     };
-    state.borrow_mut().stream = StreamState::Loading { page };
+    window.refresh();
     let dir = store::dir();
     let task = cx.background_executor().spawn(async move {
         let result = crate::database::stream_history(&dir, room, anchor, page, STREAM_PAGE_SIZE);
@@ -139,11 +185,12 @@ fn load_stream_page(
         .spawn(cx, async move |cx| {
             let result = task.await;
             if let Some(target) = target.upgrade() {
-                target.borrow_mut().stream = match result {
-                    Ok(history) => StreamState::Ready(history),
-                    Err(_) => StreamState::Failed { page },
-                };
-                let _ = cx.update(|window, _| window.refresh());
+                if target
+                    .borrow_mut()
+                    .finish_stream_page(generation, result.ok())
+                {
+                    let _ = cx.update(|window, _| window.refresh());
+                }
             }
         })
         .detach();
@@ -251,21 +298,18 @@ pub(super) fn panel(
         (state.stream.clone(), state.times)
     };
     let times = merge_times(times, stored_times);
-    let (status, empty_message, rows, page, total, error) = match current {
-        StreamState::Loading { page } => (
+    let (page, total, loading) = current.pagination();
+    let (status, empty_message, rows, error) = match current {
+        StreamState::Loading { .. } => (
             "正在读取".to_owned(),
             Some("正在读取开下播历史…".to_owned()),
             Vec::new(),
-            page,
-            0,
             false,
         ),
-        StreamState::Failed { page } => (
+        StreamState::Failed { .. } => (
             "读取失败".to_owned(),
             Some("本机开下播历史暂不可读，请稍后重新打开详情。".to_owned()),
             Vec::new(),
-            page,
-            0,
             true,
         ),
         StreamState::Ready(history) => (
@@ -276,8 +320,6 @@ pub(super) fn panel(
             },
             (history.total == 0).then(|| "暂无已记录的开下播状态变化".to_owned()),
             history.rows,
-            history.page,
-            history.total,
             false,
         ),
     };
@@ -368,7 +410,7 @@ pub(super) fn panel(
                     status,
                     if error {
                         p.danger
-                    } else if total > 0 {
+                    } else if !loading && total > 0 {
                         p.green
                     } else {
                         p.muted
@@ -398,7 +440,7 @@ pub(super) fn panel(
                 .flex_1()
                 .min_h_0(),
         );
-    if total > 0 || page > 0 {
+    if total > 0 {
         let previous_owner = owner.clone();
         let next_owner = owner;
         let previous_state = state.clone();
@@ -414,7 +456,7 @@ pub(super) fn panel(
                     Button::new("room-stream-previous")
                         .small()
                         .label("上一页")
-                        .disabled(page == 0)
+                        .disabled(loading || page == 0)
                         .on_click(move |_, window, cx| {
                             if let Some(owner) =
                                 previous_owner.as_ref().and_then(|owner| owner.upgrade())
@@ -441,7 +483,7 @@ pub(super) fn panel(
                     Button::new("room-stream-next")
                         .small()
                         .label("下一页")
-                        .disabled(page + 1 >= page_count)
+                        .disabled(loading || page + 1 >= page_count)
                         .on_click(move |_, window, cx| {
                             if let Some(owner) =
                                 next_owner.as_ref().and_then(|owner| owner.upgrade())
@@ -466,7 +508,33 @@ pub(super) fn panel(
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_times, pair_sessions, summary, SummaryState};
+    use super::{
+        merge_times, pair_sessions, summary, RoomHistoryState, SummaryState, STREAM_PAGE_SIZE,
+    };
+
+    #[test]
+    fn stream_paging_keeps_total_blocks_reentry_and_rejects_stale_results() {
+        let mut state = RoomHistoryState::default();
+        let total = 2 * STREAM_PAGE_SIZE + 1;
+        let first = crate::database::StreamHistory {
+            total,
+            ..Default::default()
+        };
+        assert!(state.finish_stream_page(0, Some(first.clone())));
+        let second = state.begin_stream_page(1).unwrap();
+        assert_eq!(state.stream.pagination(), (1, total, true));
+        assert!(state.begin_stream_page(0).is_none());
+        assert!(state.begin_stream_page(2).is_none());
+        assert!(state.finish_stream_page(second, None));
+        assert_eq!(state.stream.pagination(), (1, total, false));
+        let back = state.begin_stream_page(0).unwrap();
+        assert!(!state.finish_stream_page(0, Some(first.clone())));
+        assert!(!state.finish_stream_page(second, None));
+        assert_eq!(state.stream.pagination(), (0, total, true));
+        assert!(state.finish_stream_page(back, Some(first)));
+        assert!(!state.finish_stream_page(back, None));
+        assert_eq!(state.stream.pagination(), (0, total, false));
+    }
 
     #[test]
     fn pairs_each_offline_event_with_its_preceding_live_session() {

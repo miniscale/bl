@@ -109,6 +109,23 @@ fn query_parts(db: &Connection) -> Result<(String, String, &'static str)> {
     Ok((select, from, stage))
 }
 
+// 提醒只取同一快照中的计数，不读取、排序或反序列化中奖正文。
+pub(crate) fn reminder_counts(dir: &Path) -> Result<(usize, usize)> {
+    count_open(&read_only(dir)?)
+}
+
+fn count_open(db: &Connection) -> Result<(usize, usize)> {
+    let tx = db.unchecked_transaction()?;
+    let (_, from, stage) = query_parts(&tx)?;
+    let totals = tx.query_row(
+        &format!("SELECT count(CASE WHEN {stage}=?1 THEN 1 END), count(CASE WHEN {stage}=?2 THEN 1 END) {from}"),
+        [Stage::Pending as i64, Stage::Waiting as i64],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    tx.commit()?;
+    Ok(totals)
+}
+
 fn read_page(db: &Connection, filter: Option<Stage>, page: usize) -> Result<ClaimPage> {
     // 总数、页码修正和记录使用同一快照。没有跟进记录的中奖也必须参与筛选。
     let tx = db.unchecked_transaction()?;
@@ -260,6 +277,18 @@ mod tests {
             updated: 2,
             info: Default::default(),
         }
+    }
+
+    #[test]
+    fn reminder_totals_support_old_and_current_databases() -> Result<()> {
+        let db = database(&[win(1), win(2), win(3), Record { kind: "red".into(), ..win(4) }])?;
+        assert_eq!(super::count_open(&db)?, (3, 0));
+        assert!(!has_table(&db)?);
+        super::ensure_schema(&db)?;
+        db.execute_batch("INSERT INTO lottery_claims SELECT uid,room,kind,lot,1,'' FROM lottery_records WHERE lot='2';
+            INSERT INTO lottery_claims SELECT uid,room,kind,lot,2,'' FROM lottery_records WHERE lot='3';")?;
+        assert_eq!(super::count_open(&db)?, (1, 1));
+        Ok(())
     }
 
     #[test]

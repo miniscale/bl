@@ -59,6 +59,11 @@ CREATE TABLE IF NOT EXISTS lottery_search_meta(version INTEGER PRIMARY KEY);
 INSERT OR IGNORE INTO lottery_search_meta VALUES(2);" }; }
 const SEARCH_TABLES: &str = search_tables_sql!();
 const SEARCH_INDEX: &str = search_index_sql!();
+// 早期 v1 副本可能缺少这些附表；新建与可写打开共用定义，预览不改源库。
+macro_rules! room_medal_tables_sql { () => { "
+CREATE TABLE IF NOT EXISTS medal_cache(uid TEXT PRIMARY KEY, payload BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS medal_tasks(at INTEGER NOT NULL, uid TEXT NOT NULL, action TEXT NOT NULL, stats TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS rooms(source TEXT PRIMARY KEY, room TEXT NOT NULL, name TEXT NOT NULL, title TEXT NOT NULL);" }; }
 const SCHEMA: &str = concat!("
 CREATE TABLE lottery_records(
   seq INTEGER PRIMARY KEY, uid TEXT NOT NULL, room TEXT NOT NULL, kind TEXT NOT NULL, lot TEXT NOT NULL,
@@ -66,10 +71,8 @@ CREATE TABLE lottery_records(
   legacy INTEGER NOT NULL DEFAULT 0, payload TEXT NOT NULL CHECK(json_valid(payload)), UNIQUE(uid,room,kind,lot));
 CREATE INDEX recent ON lottery_records(updated DESC, seq);
 CREATE INDEX by_status ON lottery_records(status,updated DESC,seq);
-CREATE INDEX by_end ON lottery_records(ends);
-CREATE TABLE medal_cache(uid TEXT PRIMARY KEY, payload BLOB NOT NULL);
-CREATE TABLE medal_tasks(at INTEGER NOT NULL, uid TEXT NOT NULL, action TEXT NOT NULL, stats TEXT NOT NULL);
-CREATE TABLE rooms(source TEXT PRIMARY KEY, room TEXT NOT NULL, name TEXT NOT NULL, title TEXT NOT NULL);
+CREATE INDEX by_end ON lottery_records(ends);",
+room_medal_tables_sql!(), "
 CREATE TABLE operation_logs(at INTEGER NOT NULL, uid TEXT NOT NULL, room TEXT NOT NULL, kind TEXT NOT NULL, lot TEXT NOT NULL, status TEXT NOT NULL);
 CREATE INDEX log_age ON operation_logs(at);",
 search_tables_sql!(), search_index_sql!(), "
@@ -225,6 +228,7 @@ fn prepare_existing(db:&mut Connection)->Result<()> {
     verify(db)?;
     configure_database(db)?;
     ensure_history_search(db)?;
+    db.execute_batch(room_medal_tables_sql!())?;
     ensure_follow_tables(db)?;
     ensure_history_suppressions(db)?;
     ensure_stream_times(db)?;
@@ -752,7 +756,7 @@ fn backup_to(db:&Connection,output:&Path)->Result<()> {
         ensure!(result=="ok","备份完整性校验失败");
         check.execute_batch("PRAGMA journal_mode=DELETE;")?;
         drop(check);
-        fs::rename(&temp,output)?;
+        backups::rename_new(&temp,output)?;
         Ok(())
     })();
     if result.is_err() {let _=fs::remove_file(&temp);}
@@ -1056,12 +1060,16 @@ pub fn export_history(dir: &Path, query: &Query, time: u64) -> Result<(PathBuf, 
     fs::create_dir_all(&folder)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
     let path = folder.join(format!("records-{stamp}.csv"));
+    let count = export_history_to(&db, query, time, &path)?;
+    Ok((path, count))
+}
+
+fn export_history_to(db: &Connection, query: &Query, time: u64, path: &Path) -> Result<usize> {
     let partial = path.with_extension("partial");
     let file = fs::File::create_new(&partial)?;
-    let result = stream_history_csv(&db, query, time, BufWriter::new(file)).and_then(|count| {
-        ensure!(!path.try_exists()?, "导出文件已存在，请重试");
-        fs::rename(&partial, &path)?;
-        Ok((path, count))
+    let result = stream_history_csv(db, query, time, BufWriter::new(file)).and_then(|count| {
+        backups::rename_new(&partial, path).context("发布导出文件失败，请检查目标是否已存在或被占用")?;
+        Ok(count)
     });
     if result.is_err() { let _ = fs::remove_file(&partial); }
     result
@@ -2043,6 +2051,22 @@ mod tests {
         let restored=Connection::open(saved)?;
         assert_eq!(lookup(&restored,u64::MAX,7,"red",1)?.unwrap().status,"uncertain");
         assert_eq!(lookup(&db,u64::MAX,7,"red",1)?.unwrap().status,"win");Ok(())
+    }
+    #[test]
+    fn backup_and_history_publication_never_replace_existing_files() -> Result<()> {
+        let dir=Sandbox::new();
+        let db=open(&dir.0)?;
+        let backup=dir.0.join("existing.db");
+        let csv=dir.0.join("existing.csv");
+        fs::write(&backup,b"other backup")?;
+        fs::write(&csv,b"other export")?;
+        assert!(backup_to(&db,&backup).is_err());
+        assert_eq!(fs::read(&backup)?,b"other backup");
+        assert!(!backup.with_extension("partial").try_exists()?);
+        assert!(export_history_to(&db,&Query::default(),now(),&csv).is_err());
+        assert_eq!(fs::read(&csv)?,b"other export");
+        assert!(!csv.with_extension("partial").try_exists()?);
+        Ok(())
     }
     #[test]
     fn failed_backup_drops_the_connection_and_only_removes_its_own_partial() -> Result<()> {

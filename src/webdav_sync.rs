@@ -126,15 +126,19 @@ impl<'a> Remote<'a>{
                 let manifest:SyncManifest=serde_json::from_slice(&bytes).map_err(|_|anyhow::anyhow!("远端同步清单JSON无效"))?;
                 manifest.validate()?;
                 let local_bytes=bundle::canonical(&accumulated)?;
-                // 小清单确认内容相同时复用本机已校验内容，重复同步不下载大正文。
-                let bytes=if bundle::hash(&local_bytes)?==manifest.component.hash {
-                    manifest.component.verify(&bundle::compress(&local_bytes)?)?;
-                    local_bytes
-                } else { self.object(&manifest.component).await? };
+                // 同哈希只证明清单相同，不能证明对象仍在。强 ETag 可复用；缺失时条件补传并读回。
+                if bundle::hash(&local_bytes)?==manifest.component.hash {
+                    accumulated.validate_for_publish()?;
+                    self.upload_object(&manifest.component,&bundle::compress(&local_bytes)?).await?;
+                    return Ok(accumulated);
+                }
+                let bytes=self.object(&manifest.component).await?;
                 let data:Data=serde_json::from_slice(&bytes).map_err(|_|anyhow::anyhow!("远端同步记录格式无效"))?;
                 data.validate()?;accumulated=accumulated.union(&data)?;
                 current_tag=Some(tag);current_hash=Some(manifest.component.hash);
             }
+            // 每轮 412 后重新检查合并结果，再上传对象和条件发布清单。
+            accumulated.validate_for_publish()?;
             let (manifest,compressed)=SyncManifest::new(&accumulated)?;
             if current_hash.as_deref()==Some(&manifest.component.hash){return Ok(accumulated);}
             self.upload_object(&manifest.component,&compressed).await?;
@@ -206,3 +210,59 @@ pub(crate) fn download_bundle(config:&Config,name:&str)->Result<Loaded>{
 #[cfg(test)]
 #[path="webdav_sync_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+
+    #[test]
+    fn webdav_sync_same_hash_repairs_missing_object_and_rejects_changed_corrupt_bytes() -> Result<()> {
+        let fixture = tests::Fixture::new();
+        run(async {
+            let mut remote = Remote::new(&fixture.config)?;
+            let local = Data::default();
+            let (manifest, mut compressed) = SyncManifest::new(&local)?;
+            let name = format!("bili-object-{}.json.gz", manifest.component.hash);
+            let (_, original_tag) = remote.put(SYNC_NAME, &bundle::canonical(&manifest)?, ("If-None-Match", "*")).await?;
+            // 清单与本机相同，但对象不存在。补传后再同步应收到 304，不再上传。
+            remote.sync_data(&local).await?;
+            assert_eq!(remote.traffic.objects, 1);
+            let (stored, tag) = remote.get(&name, MAX_COMPONENT, false).await?.unwrap();
+            assert_eq!(stored, compressed);
+            remote.sync_data(&local).await?;
+            assert_eq!(remote.traffic.objects, 1);
+            assert!(!remote.traffic.manifest_written);
+            compressed[0] ^= 1;
+            let (status, _) = remote.put(&name, &compressed, ("If-Match", &tag)).await?;
+            assert!(status.is_success());
+            assert!(remote.sync_data(&local).await.is_err());
+            assert_eq!(remote.get(&name, MAX_COMPONENT, false).await?.unwrap().0, compressed);
+            assert_eq!(remote.get(SYNC_NAME, MAX_MANIFEST, false).await?.unwrap().1, original_tag.unwrap());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn webdav_sync_rejects_unapplicable_union_before_object_or_manifest_write() -> Result<()> {
+        let fixture = tests::Fixture::new();
+        let versions = |range: std::ops::Range<u64>| Data {
+            records: range.map(|updated| crate::record::Record {
+                uid: 1, room: 2, kind: "red".into(), id: 3, title: "奖品".into(),
+                status: "win".into(), detail: String::new(), end: 1, updated, info: Default::default(),
+            }).collect(),
+            ..Default::default()
+        };
+        run(async {
+            let mut origin = Remote::new(&fixture.config)?;
+            origin.sync_data(&versions(0..64)).await?;
+            let before = origin.get(SYNC_NAME, MAX_MANIFEST, false).await?;
+            let mut other = Remote::new(&fixture.config)?;
+            let error = other.sync_data(&versions(64..65)).await.unwrap_err();
+            assert!(error.to_string().contains("超过64"), "{error:#}");
+            assert_eq!(other.traffic.objects, 0);
+            assert!(!other.traffic.manifest_written);
+            assert_eq!(origin.get(SYNC_NAME, MAX_MANIFEST, false).await?, before);
+            Ok(())
+        })
+    }
+}

@@ -67,7 +67,7 @@ fn plain_dir(path: &Path) -> Result<()> {
 }
 
 // 不跟随悬空链接。只有确实不存在时才允许在该位置创建文件。
-fn exists(path: &Path) -> io::Result<bool> {
+pub(crate) fn exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -885,6 +885,23 @@ mod tests {
             assert_eq!(fs::read(&path)?, bytes);
             assert!(sidecars_safe(&path, false)?);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn restored_v1_supports_maintenance_rooms_and_medal_export_without_changing_source() -> Result<()> {
+        let dir = Sandbox::new();
+        let id = "daily-2024-03-04.db";
+        let path = legacy_restore_backup(&dir.0, id, "")?;
+        let bytes = fs::read(&path)?;
+        let preview = restore_preview(&dir.0, id)?;
+        restore_apply(&dir.0, id, &preview)?;
+        let mut db = crate::database::open_existing(&dir.0)?;
+        crate::database::maintenance(&mut db, 0, 1, 172800)?;
+        assert!(crate::database::saved_hosts(&db, &[1])?.is_empty());
+        let loaded = crate::backup_bundle::capture(&dir.0, &Default::default())?;
+        assert_eq!(loaded.values["medals"], serde_json::json!({"caches":[],"tasks":[]}));
+        assert_eq!(fs::read(&path)?, bytes);
         Ok(())
     }
 

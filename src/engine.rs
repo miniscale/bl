@@ -21,13 +21,19 @@ mod timing;
 mod auto_unfollow;
 use room_socket::{SocketEvent, SocketRetry};
 
+// 状态按规范号共享。房间轮询和参与复核分别收包，较早的响应不能在稍后出队时覆盖新观测。
+#[derive(Clone,Copy)]
+struct ConfirmedLive {live:u64,received:std::time::Instant}
+
 /// 同一版本的快照共享配置和房间代次表，取出快照后即可释放锁再等待网络。
 /// 发布新版本时保留原有唤醒器，使持有旧快照的调度循环也能及时获知设置变化。
 #[derive(Clone)]
-struct RuntimeState {config:Arc<Config>,room_generations:Arc<HashMap<u64,u64>>,room_identities:Arc<HashMap<u64,(u64,u64)>>,next_generation:u64,revision:u64,wake:Arc<tokio::sync::Notify>}
+struct RuntimeState {config:Arc<Config>,room_generations:Arc<HashMap<u64,u64>>,room_identities:Arc<HashMap<u64,(u64,u64)>>,
+    room_live:Arc<HashMap<u64,ConfirmedLive>>,next_generation:u64,revision:u64,wake:Arc<tokio::sync::Notify>}
 impl RuntimeState {
     fn new(config:Config)->Self {
-        let mut state=Self{config:Arc::new(config),room_generations:Arc::new(HashMap::new()),room_identities:Default::default(),next_generation:0,revision:0,wake:Default::default()};
+        let mut state=Self{config:Arc::new(config),room_generations:Arc::new(HashMap::new()),room_identities:Default::default(),
+            room_live:Default::default(),next_generation:0,revision:0,wake:Default::default()};
         state.update_generations();state
     }
     // 存活房间保留代次，新增房间分配新代次；移除后重加不能复用旧请求身份。
@@ -39,6 +45,14 @@ impl RuntimeState {
         for source in &self.config.rooms {
             if !generations.contains_key(source) {self.next_generation+=1;generations.insert(*source,self.next_generation);}
         }
+        self.prune_live();
+    }
+    fn prune_live(&mut self) {
+        let active=self.room_identities.values().map(|&(id,_)|id).collect::<HashSet<_>>();
+        Arc::make_mut(&mut self.room_live).retain(|id,_|active.contains(id));
+    }
+    fn live_allows(&self,id:u64,snapshot:Option<u64>,red:bool)->bool {
+        (red&&self.offline_red)||self.room_live.get(&id).map(|s|s.live).or(snapshot).is_none_or(|live|live==1)
     }
 }
 impl std::ops::Deref for RuntimeState {type Target=Config;fn deref(&self)->&Config {&self.config}}
@@ -287,13 +301,23 @@ fn room_current(cfg:&RuntimeState,room:&Room)->bool {
 }
 // 离线探测关闭后，排队中的旧发现也不能触发新的自动参与。手动操作和结果核对独立处理。
 fn discovery_current(cfg:&RuntimeState,room:&Room,kind:&str)->bool {
-    room_current(cfg,room)&&(!room.checked||room.live==1||(kind=="red"&&cfg.offline_red))
+    room_current(cfg,room)&&cfg.live_allows(room.id,room.checked.then_some(room.live),kind=="red")
+}
+// 已返回的列表也可能携带参与或开奖证据；同一身份下，停播不能丢掉这类回执。
+fn lottery_current(cfg:&RuntimeState,room:&Room,kind:&str,value:&Value)->bool {
+    discovery_current(cfg,room,kind)||(room_current(cfg,room)
+        &&(room.manual||server_joined(kind,value)||lottery_result::has_winners(kind,value)))
+}
+#[cfg(test)]
+fn publish_room_identity(config:&RuntimeConfig,room:&mut Room,info:&RoomInfo)->bool {
+    publish_room_identity_at(config,room,info,std::time::Instant::now())
 }
 // 已核实的身份变化与删除重加一样使旧请求失效，即使稍后又换回原主播也不能复用旧代次。
 // 同一规范房间的其他别名失效后由调度器重新查证，避免旧别名继续向原主播发请求。
-fn publish_room_identity(config:&RuntimeConfig,room:&mut Room,info:&RoomInfo)->bool {
+fn publish_room_identity_at(config:&RuntimeConfig,room:&mut Room,info:&RoomInfo,received:std::time::Instant)->bool {
     let mut state=config.lock().unwrap();
-    if !room_current(&state,room) {return false;}
+    if !room_current(&state,room)||state.room_live.get(&info.id).is_some_and(|s|s.received>received) {return false;}
+    Arc::make_mut(&mut state.room_live).insert(info.id,ConfirmedLive{live:info.live,received});
     let identity=(info.id,info.anchor);
     if state.room_identities.get(&room.source)==Some(&identity) {return true;}
     let stale=state.room_identities.iter().filter_map(|(&source,&(id,anchor))|{
@@ -311,6 +335,7 @@ fn publish_room_identity(config:&RuntimeConfig,room:&mut Room,info:&RoomInfo)->b
         room.generation=state.room_generations[&room.source];
     }
     Arc::make_mut(&mut state.room_identities).insert(room.source,identity);
+    if !stale.is_empty() {state.prune_live();}
     true
 }
 /// 每次写入前按当前配置检查来源代次、时间、关键词和资格过滤。
@@ -318,7 +343,8 @@ fn publish_room_identity(config:&RuntimeConfig,room:&mut Room,info:&RoomInfo)->b
 fn write_guard(config:&RuntimeConfig,room:&Room,kind:&str,title:&str,end:u64,follow:bool,v:&Value)->Result<()> {
     let cfg=config.lock().unwrap();
     ensure!(room_current(&cfg,room),LocalCancellation("房间已移除，取消未发送请求"));
-    ensure!(room.manual||!room.checked||room.live==1||kind!="red"||cfg.offline_red,LocalCancellation("未开播红包检查已关闭，取消未发送请求"));
+    ensure!(room.manual||cfg.live_allows(room.id,room.checked.then_some(room.live),kind=="red"),
+        LocalCancellation(if kind=="red" {"未开播红包检查已关闭，取消未发送请求"} else {"房间已下播，取消未发送请求"}));
     let block=if room.manual {filter_block(&cfg,title,end,now())}else{participation_block(&cfg,kind,title,end,now())};
     if let Some(reason)=block.or_else(||requirement_block(&cfg,kind,v)) {anyhow::bail!(LocalCancellation(reason));}
     ensure!(!follow||cfg.auto_follow,LocalCancellation("自动关注已关闭，取消未发送请求"));Ok(())
@@ -451,10 +477,14 @@ fn room_info(value:&Value)->Result<RoomInfo> {
 /// 兼容按短号或规范号索引的批量响应，取出条目后仍验证它确实属于请求房间。
 fn batch_room_info(value:&Value,room:&Room)->Result<RoomInfo> {
     let rows=value["by_room_ids"].as_object().context("批量房间响应结构未知")?;
-    let row=rows.get(&room.source.to_string()).or_else(||rows.get(&room.id.to_string()))
-        .or_else(||rows.values().find(|v|num(&v["short_id"])==room.source)).context("批量响应缺少房间")?;
+    // 旧规范号可能也是独立配置项。短号重新分配后，优先采信本批明确的映射。
+    let direct=rows.get(&room.source.to_string());
+    let row=direct.filter(|v|num(&v["room_id"])==room.source)
+        .or_else(||rows.values().find(|v|num(&v["short_id"])==room.source))
+        .or(direct).or_else(||rows.get(&room.id.to_string())).context("批量响应缺少房间")?;
     let info=room_info(row)?;
-    ensure!(info.id==room.source||info.id==room.id||num(&row["short_id"])==room.source,"批量响应房间不匹配");
+    ensure!(info.id==room.source||num(&row["short_id"])==room.source
+        ||(info.id==room.id&&row["short_id"].is_null()),"批量响应房间不匹配");
     Ok(info)
 }
 // 开播通知要求同一房间、同一主播从非直播转为直播。首次查询已在直播时不补发通知。
@@ -491,8 +521,10 @@ fn apply_room_info(room:&mut Room,info:RoomInfo,cfg:&Config,time:u64) {
     room.status_next=time.saturating_add(if room.idle {cfg.idle_poll_seconds}else{poll_interval(cfg,room.live)});
 }
 // 先排除正在轮询的规范房间，再在已到期项中优先处理弹幕提示。非直播房间只看红包时间。
-fn next_poll(rooms:&[Room],busy:&HashSet<u64>,time:u64)->Option<usize> {
-    rooms.iter().enumerate().filter(|(_,r)|r.checked&&r.due()<=time&&!busy.contains(&r.id))
+fn next_poll(rooms:&[Room],busy:&HashSet<u64>,time:u64,cfg:&RuntimeState)->Option<usize> {
+    // 另一别名或参与复核可先确认下播。跳过暂不可查的到期项，避免反复派发空任务。
+    rooms.iter().enumerate().filter(|(_,r)|r.checked&&r.due()<=time&&!busy.contains(&r.id)
+        &&(cfg.live_allows(r.id,Some(r.live),false)||(cfg.offline_red&&r.red_next<=time)))
         .min_by_key(|(_,r)|(!r.urgent(),r.due(),r.live!=1,r.source)).map(|(i,_)|i)
 }
 fn poll_started(rooms:&mut [Room],id:u64) {
@@ -698,7 +730,7 @@ async fn process_work(config:&RuntimeConfig,api:&Api,uid:u64,ledger:&mut Ledger,
             },
             Some(event)=work.recv()=>match event {
                 Work::Lottery{room,kind,value}=>{
-                    if !discovery_current(&config.lock().unwrap(),&room,kind) {continue;}
+                    if !lottery_current(&config.lock().unwrap(),&room,kind,&value) {continue;}
                     let id=match result_identity(kind,room.id,&value) {
                         Ok(Some(id))=>id,Ok(None)=>continue,
                         Err(e)=>{room_log(view,LogEvent::Always,room.id,&room.name,format_args!("抽奖处理：{e:#}"));continue;}
@@ -838,7 +870,7 @@ async fn monitor_rooms(config:&RuntimeConfig,api:&Api,uid:u64,stop:&Arc<AtomicBo
                         match info {
                             Ok(mut info)=>{
                                 // 先通过配置代次、短号和响应校验，再把本次实查结果交给勋章墙。
-                                if !publish_room_identity(config,room,&info) {continue;}
+                                if !publish_room_identity_at(config,room,&info,received) {continue;}
                                 api.record_room(info.id,info.anchor,info.live,received);
                                 fill_saved_host(&mut info,saved_hosts.remove(&source));
                                 let changed=!room.checked||room.live!=info.live||room.id!=info.id;
@@ -1023,7 +1055,7 @@ async fn monitor_rooms(config:&RuntimeConfig,api:&Api,uid:u64,stop:&Arc<AtomicBo
         }
         let mut poll_busy=poll_tasks.values().map(|(room,_)|room.id).collect::<HashSet<_>>();
         while !cooling_down&&polls.len()<ROOM_POLL_WORKERS {
-            let Some(index)=next_poll(&rooms,&poll_busy,now())else{break;};
+            let Some(index)=next_poll(&rooms,&poll_busy,now(),&config.lock().unwrap())else{break;};
             let mut room=rooms[index].clone();poll_started(&mut rooms,room.id);poll_busy.insert(room.id);
             // 仅快照中的到期时间归零，标记本次实际查询的类别，避免另一种计时器被重置。
             let time=now();if room.next<=time {room.next=0;}if room.red_next<=time {room.red_next=0;}
@@ -1072,9 +1104,10 @@ async fn queue_lotteries(room:&Room,kind:&'static str,mut values:Vec<Value>,work
     let received_at=now();
     for value in &mut values {freeze_lottery_time(value,received_at);}
     for value in values {
+        if !lottery_current(&config.lock().unwrap(),room,kind,&value){continue;}
         let permit=work.reserve().await.context("抽奖处理队列已关闭")?;
-        // 队列满时可能跨过多次配置发布。拿到容量后再看一次来源代次，失效时连同余下条目一起放弃。
-        if !discovery_current(&config.lock().unwrap(),room,kind){return Ok(());}
+        // 队列满时可能跨过多次配置或直播状态变更；逐条核对，避免遗漏后面的开奖证据。
+        if !lottery_current(&config.lock().unwrap(),room,kind,&value){continue;}
         permit.send(Work::Lottery{room:room.clone(),kind,value});
     }
     Ok(())
@@ -1171,7 +1204,7 @@ async fn poll_room(api:&Api,r:&Room,work:&mpsc::Sender<Work>,config:&RuntimeConf
     if !room_current(&config.lock().unwrap(),r){return result;}
     // 同一任务先查天选再查红包。仅过滤本地冷却拦截，真正触发冷却的那次错误仍需报告。
     let attempted=|outcome: &Result<bool>| !outcome.as_ref().is_err_and(|e|e.is::<CooldownActive>());
-    if r.live==1&&r.next==0 {
+    if r.live==1&&r.next==0&&discovery_current(&config.lock().unwrap(),r,"anchor") {
         result.anchor=Some(async {
             let value=api.anchor_check(r.id).await?;
             let found=num(&value["id"])>0;
@@ -1186,10 +1219,12 @@ async fn poll_room(api:&Api,r:&Room,work:&mpsc::Sender<Work>,config:&RuntimeConf
 }
 async fn poll_red(api:&Api,r:&Room,work:&mpsc::Sender<Work>,config:&RuntimeConfig)->Result<bool> {
     let red=api.get(LIVE,"/xlive/lottery-interface/v1/popularityRedPocket/RedPocketActiveList",&[("room_id",r.id.to_string())]).await?;
-    if !discovery_current(&config.lock().unwrap(),r,"red"){return Ok(false);}
+    if !room_current(&config.lock().unwrap(),r){return Ok(false);}
     check_red_room(&red,r.id)?;
     let fans=viewer_fans(&red,None);
     let mut list=red_rows(red)?;
+    // 局部空占位不能挤占批次名额或丢掉同批的开奖证据。全为空占位仍按结构异常退避。
+    if list.iter().any(Value::is_object) {list.retain(|v|!v.is_null());}
     let time=now();
     prioritize_red_rows(&mut list,r.id,time);
     for v in &mut list {
@@ -1198,7 +1233,7 @@ async fn poll_red(api:&Api,r:&Room,work:&mpsc::Sender<Work>,config:&RuntimeConfi
     }
     // 这里的布尔值只管唤醒和调频，截止时间未知仍可能有活动。过期、已开奖和跨房条目不计入。
     // 整批仍会入队，消费端在查账前剔除身份冲突的条目，其余条目可能含有已参与或中奖证据。
-    let found=list.iter().any(|value| {
+    let found=discovery_current(&config.lock().unwrap(),r,"red")&&list.iter().any(|value| {
         red_active_candidate(value,r.id,time)
     });
     queue_lotteries(r,"red",list,work,config).await?;
@@ -1275,9 +1310,10 @@ async fn refresh_join(req:ManualJoin,manual:bool,api:&Api,cfg:&RuntimeConfig,uid
     }
     let api=api.before(req.end);
     let status=api.get(LIVE,"/room/v1/Room/room_init",&[("id",req.source.to_string())]).await?;
+    let received=std::time::Instant::now();
     let info=room_info(&status)?;
-    ensure!(publish_room_identity(cfg,&mut room,&info)&&room.generation==req.generation&&info.id==room_id,"房间身份已变化");
-    api.record_room(info.id,info.anchor,info.live,std::time::Instant::now());
+    ensure!(publish_room_identity_at(cfg,&mut room,&info,received)&&room.generation==req.generation&&info.id==room_id,"房间身份已变化");
+    api.record_room(info.id,info.anchor,info.live,received);
     ensure!(manual||info.live==1||(red&&cfg.lock().unwrap().offline_red),"房间已下播");
     room.manual=manual;
     apply_room_info(&mut room,info,&cfg.lock().unwrap(),now());
@@ -1299,7 +1335,7 @@ async fn handle_lottery(api:&Api,cfg:&RuntimeConfig,uid:u64,r:&Room,kind:&str,v:
 /// 持有同一账本条目直到本轮处理结束，避免其他来源的消息在查账和保存之间改变防重状态。
 async fn handle_entry(api:&Api,cfg:&RuntimeConfig,uid:u64,r:&Room,kind:&str,id:u64,mut v:Value,ledger:&mut LedgerEntry<'_>,view:&Shared,stop:&Arc<AtomicBool>)->Result<()> {
     // 先丢弃旧房间代次，再检查防重；已提交或结果未知的记录不因重新发现而再次参与。
-    if !room_current(&cfg.lock().unwrap(),r)||stop.load(Ordering::Relaxed){return Ok(());}
+    if !lottery_current(&cfg.lock().unwrap(),r,kind,&v)||stop.load(Ordering::Relaxed){return Ok(());}
     if let Some(old)=ledger.previous().filter(|row|submitted(&row.status)){
         let missing_end=old.end==0 && (old.status=="joined" || (old.status=="result_unknown" && (old.info.joined_before_expiry||server_joined(kind,&v))));
         if old.awaiting_result() || missing_end || (old.status=="rejected" && server_joined(kind,&v)) {
@@ -1324,11 +1360,13 @@ async fn handle_entry(api:&Api,cfg:&RuntimeConfig,uid:u64,r:&Room,kind:&str,id:u
         if let Ok(detail)=&response {check_red_room(detail,r.id)?;}
         let verified=match response {
             Ok(detail) if empty_red_detail(&detail) && crate::lottery_info::captain_pool(&v).is_some() => {
+                if !r.manual&&!discovery_current(&cfg.lock().unwrap(),r,kind){return Ok(());}
                 refresh_captain(&detail_api,r.id,id,&v).await.context("舰长红包详情为空，活动列表复核失败")
             }
             other=>other.and_then(|detail| red_detail(detail,id,v["_fans"].as_bool())),
         };
-        if !room_current(&cfg.lock().unwrap(),r)||stop.load(Ordering::Relaxed){return Ok(());}
+        let observed=verified.as_ref().map_or(&v,|(fresh,_)|fresh);
+        if !lottery_current(&cfg.lock().unwrap(),r,kind,observed)||stop.load(Ordering::Relaxed){return Ok(());}
         let (mut fresh,fans)=match verified {
             Ok(data)=>data,
             Err(e)=>{
@@ -2055,6 +2093,25 @@ mod live_time_tests;
         assert!(batch_room_info(&json!({"by_room_ids":{"631":{"room_id":999,"uid":1,"live_status":1}}}),&room).is_err());
         assert!(room_info(&json!({"room_id":1,"uid":1})).is_err());
     }
+    #[test]fn reassigned_short_id_overrides_the_previous_canonical_room(){
+        let mut short=Room::new(631);
+        short.id=41682;
+        let canonical=Room::new(41682);
+        let mut batch=json!({"by_room_ids":{
+            "41682":{"room_id":41682,"short_id":0,"uid":7,"live_status":1},
+            "777":{"room_id":777,"short_id":"631","uid":8,"live_status":1}
+        }});
+        assert_eq!(batch_room_info(&batch,&short).unwrap().id,777);
+        assert_eq!(batch_room_info(&batch,&canonical).unwrap().id,41682);
+        batch["by_room_ids"].as_object_mut().unwrap().remove("777");
+        for other in [0,999] {
+            batch["by_room_ids"]["41682"]["short_id"]=json!(other);
+            assert!(batch_room_info(&batch,&short).is_err());
+            assert_eq!(batch_room_info(&batch,&canonical).unwrap().id,41682);
+        }
+        batch["by_room_ids"]["41682"].as_object_mut().unwrap().remove("short_id");
+        assert_eq!(batch_room_info(&batch,&short).unwrap().id,41682);
+    }
     #[test]fn cached_name_is_only_used_for_the_same_canonical_room_without_a_new_name(){
         for (id,name,expected) in [(41682," ","星河"),(41682,"新名","新名"),(777,"","")] {
             let mut room=Room::new(631);
@@ -2095,7 +2152,7 @@ mod live_time_tests;
         publish_config(&config,Config{rooms:vec![41682],..update.clone()}).unwrap();publish_config(&config,Config{rooms:vec![631,41682],..update}).unwrap();sync_rooms(&mut rooms,&config.lock().unwrap());
         let readded=rooms.iter().find(|room|room.source==631).unwrap();assert_ne!(readded.key(),deleted.key());assert!(!readded.checked);assert!(readded.name.is_empty());assert!(readded.title.is_empty());assert!(!room_current(&config.lock().unwrap(),&deleted));
         apply_room_info(&mut rooms[0],room_info(&json!({"room_id":41682,"uid":1950658,"live_status":1})).unwrap(),&config.lock().unwrap(),100);
-        assert_eq!(next_poll(&rooms,&HashSet::new(),100),Some(0),"newly resolved live room must be polled immediately");
+        assert_eq!(next_poll(&rooms,&HashSet::new(),100,&config.lock().unwrap()),Some(0),"newly resolved live room must be polled immediately");
     }
     // 同版快照检查引用是否共享。删后重加再比较新旧快照，确认旧快照仍自洽且新版本能拒绝旧来源。
     #[test]fn monitor_snapshots_share_unchanged_config_and_preserve_generation_isolation(){
@@ -2429,9 +2486,9 @@ mod live_time_tests;
         });outcome.unwrap();
     }
     #[test]fn batch_refresh_wakes_new_live_rooms_without_resetting_existing_poll_due(){
-        let cfg=Config::default();let mut room=Room::new(10);
+        let cfg=RuntimeState::new(Config::default());let mut room=Room::new(10);
         apply_room_info(&mut room,room_info(&json!({"room_id":10,"uid":2,"live_status":0,"uname":"主播"})).unwrap(),&cfg,100);
-        assert!(room.checked);assert_eq!(room.status_next,340);assert!(next_poll(&[room.clone()],&HashSet::new(),100).is_none());
+        assert!(room.checked);assert_eq!(room.status_next,340);assert!(next_poll(&[room.clone()],&HashSet::new(),100,&cfg).is_none());
         room.next=999;
         apply_room_info(&mut room,room_info(&json!({"room_id":10,"uid":2,"live_status":1})).unwrap(),&cfg,200);
         assert_eq!(room.next,0);assert_eq!(room.status_next,260);assert_eq!(room.name,"主播");
@@ -2440,13 +2497,14 @@ mod live_time_tests;
         assert_eq!(room.next,500);
     }
     #[test]fn poll_scheduler_prioritizes_socket_hints_and_skips_busy_or_offline_rooms(){
+        let cfg=RuntimeState::new(Config::default());
         let mut rooms:Vec<_>=(1..=47).map(Room::new).collect();
         for room in &mut rooms {room.checked=true;room.live=if room.source>=45{1}else{0};}
-        assert_eq!(next_poll(&rooms,&HashSet::new(),100),Some(44));
-        rooms[46].hint(false,100);assert_eq!(next_poll(&rooms,&HashSet::new(),100),Some(46));
-        let busy=HashSet::from([47,45]);assert_eq!(next_poll(&rooms,&busy,100),Some(45));
-        rooms[45].next=101;assert!(next_poll(&rooms,&busy,100).is_none());
-        rooms[45].next=100;assert_eq!(next_poll(&rooms,&busy,100),Some(45));
+        assert_eq!(next_poll(&rooms,&HashSet::new(),100,&cfg),Some(44));
+        rooms[46].hint(false,100);assert_eq!(next_poll(&rooms,&HashSet::new(),100,&cfg),Some(46));
+        let busy=HashSet::from([47,45]);assert_eq!(next_poll(&rooms,&busy,100,&cfg),Some(45));
+        rooms[45].next=101;assert!(next_poll(&rooms,&busy,100,&cfg).is_none());
+        rooms[45].next=100;assert_eq!(next_poll(&rooms,&busy,100,&cfg),Some(45));
     }
     // 列表中同一编号的更新要按顺序保留，详情中出现两条同号候选则无法确定应采信哪一条。
     #[test]fn red_list_dedup_preserves_updates_and_rejects_ambiguous_details(){
@@ -2461,16 +2519,17 @@ mod live_time_tests;
         assert!(red_rows(json!({"lot_info":"unexpected"})).is_err());
     }
     #[test]fn one_socket_hint_is_consumed_for_all_room_aliases(){
+        let cfg=RuntimeState::new(Config::default());
         let mut rooms=vec![Room::new(631),Room::new(41682)];
         for room in &mut rooms {room.id=41682;room.checked=true;room.live=1;room.hint(false,100);}
-        let index=next_poll(&rooms,&HashSet::new(),100).unwrap();let id=rooms[index].id;
+        let index=next_poll(&rooms,&HashSet::new(),100,&cfg).unwrap();let id=rooms[index].id;
         poll_started(&mut rooms,id);
-        assert!(next_poll(&rooms,&HashSet::from([id]),100).is_none());
+        assert!(next_poll(&rooms,&HashSet::from([id]),100,&cfg).is_none());
         // 完成时推进所有别名；若准入后又到达新提示，则保留新一轮紧急轮询。
         for room in rooms.iter_mut().filter(|r|r.id==id&&!r.urgent()) {room.next=160;}
-        assert!(next_poll(&rooms,&HashSet::new(),100).is_none(),"one hint must not create a second poll through another alias");
+        assert!(next_poll(&rooms,&HashSet::new(),100,&cfg).is_none(),"one hint must not create a second poll through another alias");
         for room in &mut rooms {room.hint(false,100);}
-        assert!(next_poll(&rooms,&HashSet::new(),100).is_some(),"a subsequent hint must still wake the room");
+        assert!(next_poll(&rooms,&HashSet::new(),100,&cfg).is_some(),"a subsequent hint must still wake the room");
     }
     #[test]fn hints_during_poll_do_not_cancel_the_other_kinds_backoff(){
         let cfg=Config{poll_seconds:10,red_poll_seconds:12,..Default::default()};
@@ -3009,6 +3068,42 @@ mod live_time_tests;
         {let mut cfg=shared.lock().unwrap();cfg.auto_anchor=true;cfg.ignore_follow=true;}
         assert!(write_guard(&shared,&room,"anchor","奖品",end,false,&v).is_err());
     }
+    #[test]
+    fn confirmed_offline_blocks_queued_discovery_and_writes_across_aliases() {
+        let cfg=runtime_config(Config{rooms:vec![631,41682],auto_anchor:true,auto_red:true,auto_follow:true,..Default::default()});
+        let mut rooms=Vec::new();sync_rooms(&mut rooms,&cfg.lock().unwrap());
+        let status=|live|RoomInfo{id:41682,anchor:77,name:String::new(),title:None,live_time:None,live};
+        for room in &mut rooms {
+            assert!(publish_room_identity(&cfg,room,&status(1)));
+            apply_room_info(room,status(1),&cfg.lock().unwrap(),100);
+        }
+        let queued=rooms[0].clone();
+        let mut manual=queued.clone();manual.manual=true;
+        let allowed=|room:&Room,kind:&str,follow|write_guard(&cfg,room,kind,"奖品",now()+600,follow,&json!({})).is_ok();
+        let old=std::time::Instant::now();
+        for (offset,live) in [(1,0),(2,2)] {
+            cfg.lock().unwrap().offline_red=false;
+            assert!(publish_room_identity_at(&cfg,&mut rooms[1],&status(live),old+Duration::from_secs(offset)));
+            assert!(!publish_room_identity_at(&cfg,&mut rooms[0],&status(1),old));
+            assert!(room_current(&cfg.lock().unwrap(),&queued));
+            assert!(next_poll(&rooms,&HashSet::new(),100,&cfg.lock().unwrap()).is_none());
+            for kind in ["anchor","red"] {
+                assert!(!discovery_current(&cfg.lock().unwrap(),&queued,kind));
+                assert!(!lottery_current(&cfg.lock().unwrap(),&queued,kind,&json!({"id":1})));
+                assert!(!allowed(&queued,kind,true)&&!allowed(&queued,kind,false));
+                assert!(allowed(&manual,kind,false));
+            }
+            assert!(lottery_current(&cfg.lock().unwrap(),&queued,"anchor",&json!({"id":1,"award_users":[{"uid":7}]})));
+            assert!(lottery_current(&cfg.lock().unwrap(),&queued,"red",&json!({"lot_id":2,"user_status":1})));
+            cfg.lock().unwrap().offline_red=true;
+            assert!(discovery_current(&cfg.lock().unwrap(),&queued,"red"));
+            assert!(allowed(&queued,"red",false)&&!allowed(&queued,"anchor",false));
+        }
+        assert!(publish_room_identity_at(&cfg,&mut rooms[1],&status(1),old+Duration::from_secs(3)));
+        assert!(allowed(&queued,"anchor",false));
+        publish_config(&cfg,Config::default()).unwrap();
+        assert!(cfg.lock().unwrap().room_live.is_empty());
+    }
     // 用单槽队列依次验证容量恢复后的顺序、主动停止时的正常放弃和接收端意外退出时的错误。
     #[tokio::test]async fn result_pressure_waits_in_order_and_distinguishes_stop_and_close(){
         let (tx,mut rx)=mpsc::channel(1);
@@ -3092,7 +3187,8 @@ mod live_time_tests;
     async fn offline_red_only_polls_valid_active_packets_and_never_checks_anchor() -> Result<()> {
         let server=local_server(|request,_| {
             assert!(request.starts_with("GET ")&&request.contains("RedPocketActiveList"));
-            if request.contains("room_id=12") {json!({"list":[{"lot_id":3,"time":90}]})}
+            if request.contains("room_id=12") {json!({"list":[null,{"lot_id":3,"time":90},null,
+                {"lot_id":8,"winner_list":[{"uid":7}]}]})}
             else {json!({"list":[{"lot_id":4,"lot_status":2},{"lot_id":5,"time":0},
                 {"lot_id":6,"winner_list":[{"uid":7}]},{"lot_id":7,"room_id":99}]})}
         });
@@ -3110,6 +3206,7 @@ mod live_time_tests;
             assert_eq!(room.red_active,id==12);
         }
         assert!(matches!(rx.try_recv(),Ok(Work::Lottery{kind:"red",value,..}) if value["lot_id"]==3));
+        assert!(matches!(rx.try_recv(),Ok(Work::Lottery{kind:"red",value,..}) if value["lot_id"]==8&&value["winner_list"][0]["uid"]==7));
         let disabled=Config{offline_red:false,..cfg.clone()};
         publish_config(&config,disabled)?;
         let mut room=configured_room(&config,12);

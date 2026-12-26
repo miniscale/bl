@@ -423,7 +423,7 @@ pub struct MedalState {
     /// Per-account automatic danmaku policy. Disabled in legacy caches by serde defaults.
     pub auto_danmaku_enabled: bool,
     pub auto_danmaku_offline_seconds: u64,
-    /// At-most-once automatic attempts per Beijing day, persisted before each POST.
+    /// 每主播、每北京时间日只允许一轮自动尝试；在首条 POST 前持久化。
     pub auto_danmaku_attempt_day: u64,
     pub auto_danmaku_attempted: BTreeSet<u64>,
     pub(crate) auto_danmaku_checked_day: u64,
@@ -524,7 +524,8 @@ impl MedalState {
     /// A new day normally has no task progress yet. Unknown progress goes to
     /// the worker for an official detail check; it never authorizes a write.
     pub(crate) fn auto_danmaku_plan(&self, day: u64, now: u64) -> Option<(String, BTreeSet<u64>)> {
-        if !self.auto_danmaku_enabled || self.uid == 0 || validate_message(&self.last_message).is_err() { return None; }
+        if !self.auto_danmaku_enabled || self.uid == 0 || self.auto_danmaku_attempt_day > day
+            || validate_message(&self.last_message).is_err() { return None; }
         let saved = self.saved_selection.as_deref()?;
         let threshold = self.auto_danmaku_offline_seconds.max(60);
         let candidates: BTreeSet<u64> = self.medals.iter().filter_map(|row| {
@@ -819,9 +820,10 @@ impl MedalRunner {
                 runtime.shutdown_timeout(Duration::from_secs(1));
                 result
             })();
-            let stopped = worker.stop.load(Ordering::Relaxed);
             let snapshot = {
                 let mut state = worker.state.lock().unwrap();
+                // 业务已成功返回后，即使句柄在运行时清理期间析构，也不能将已发布的结果改成停止。
+                let stopped = outcome.is_err() && worker.stop.load(Ordering::Relaxed);
                 // 运行时初始化失败时还未进入 run；正常业务结束时 finish 幂等，保留其最终秒数。
                 state.batch_timer.finish(Instant::now());
                 // 外层保留原始动作，进页转为点赞后要结合写入类型判断。纯刷新失败时不回写快照，其他批次尽量保留部分进度。
@@ -868,6 +870,13 @@ impl MedalRunner {
             Err(error) => { let mut state = state.lock().unwrap(); state.batch_timer.finish(Instant::now()); state.running = false; state.status = "创建勋章任务线程失败".into(); state.set_task_phase(TaskPhase::Failed); state.revision += 1; return Err(error.into()); }
         };
         Ok(Self { stop, paused, pause_epoch, wake, thread: Some(thread) })
+    }
+    // running 覆盖最终写盘；用户控制只覆盖业务执行段。只读批次没有 task，也以业务计时冻结为界。
+    // 控件显示及事件处理共用此判断，事件必须在同一把状态锁内复核并发布。
+    pub(crate) fn can_control(&self, state: &MedalState) -> bool {
+        state.running && state.batch_timer.started.is_some() && !self.finished() && !self.stop.load(Ordering::Relaxed)
+            && state.task.as_ref().is_none_or(|task| matches!(task.phase,
+                TaskPhase::Preparing | TaskPhase::Running | TaskPhase::Paused))
     }
     pub fn pause(&self, value: bool) {
         self.paused.store(value, Ordering::SeqCst);
@@ -1119,13 +1128,14 @@ impl Worker {
         self.state.lock().unwrap().batch_timer.start_if_idle(Instant::now());
         let refresh = action.is_refresh();
         let result = self.run_batch(action, expected_uid, selected).await;
-        self.save_stream_events();
         // 正常、停止和任意 ? 提前返回共用收尾，结束后不再随 UI tick 增长。
         let mut state = self.state.lock().unwrap();
         state.batch_timer.finish(Instant::now());
+        state.paused = false;
         state.revision += 1;
         let final_status = result.is_ok().then(|| state.status_text());
         drop(state);
+        self.save_stream_events();
         // 最终日志读取已冻结的计时快照，与完成态 UI 显示一致。
         if let Some(status) = final_status {
             if refresh || self.api.cooldown_seconds() == 0 { self.progress_log(status); }
@@ -1141,7 +1151,11 @@ impl Worker {
         if refresh {
             if let Some(uid) = local_uid { self.restore_cache(uid); }
         }
-        let (uid, account) = self.api.medal_identity().await?;
+        // 缓存加载、等待工作台核验及复用最近身份均可能绕过 HTTP 排队时的暂停检查。
+        self.ready().await?;
+        let identity = self.api.medal_identity().await;
+        self.ready().await?;
+        let (uid, account) = identity?;
         if uid == 0 {
             self.state.lock().unwrap().clear_account();
             anyhow::bail!("Cookie已过期或未登录，请更新账号");
@@ -1165,12 +1179,15 @@ impl Worker {
             let state = self.state.lock().unwrap();
             state.saved_selection.as_deref().cloned().unwrap_or_default()
         } else { selected };
+        self.ready().await?;
         {
             let mut state = self.state.lock().unwrap();
+            ensure!(!self.stop.load(Ordering::Relaxed), "勋章任务已停止");
             state.account = account;
             if automatic { state.begin_task(&action); }
             if !matches!(action, Action::Progress) { state.status = "正在更新勋章墙…".into(); }
-            state.set_task_phase(TaskPhase::Running);
+            let phase = if state.paused { TaskPhase::Paused } else { TaskPhase::Running };
+            state.set_task_phase(phase);
             state.revision += 1;
         }
         if action.is_refresh() {
@@ -1314,18 +1331,7 @@ impl Worker {
                     like_before.is_some()
                 }),
                 Action::Danmaku(message) => self.send(medal, message, index + 1 == total).await,
-                Action::AutoDanmaku(message) => {
-                    {
-                        let mut state = self.state.lock().unwrap();
-                        if state.auto_danmaku_attempt_day != self.day {
-                            state.auto_danmaku_attempt_day = self.day;
-                            state.auto_danmaku_attempted.clear();
-                        }
-                        state.auto_danmaku_attempted.insert(medal.anchor);
-                        state.durable_revision += 1;
-                    }
-                    self.send_checked(medal, message, index + 1 == total, offline_threshold).await
-                }
+                Action::AutoDanmaku(message) => self.send_checked(medal, message, index + 1 == total, offline_threshold).await,
                 Action::Refresh | Action::Enter => unreachable!(),
             };
             // 提交前的进度仍供界面显示，只有复查成功才能据此判断完成或进度未变。
@@ -1411,8 +1417,8 @@ impl Worker {
             let state = self.state.lock().unwrap();
             if state.status != summary { finish_note.push_str(&format!(" · {}", state.status)); }
         }
-        ensure!(!self.stop.load(Ordering::Relaxed), "勋章任务已停止");
         let mut state = self.state.lock().unwrap();
+        ensure!(!self.stop.load(Ordering::Relaxed), "勋章任务已停止");
         // 收尾刷新和明细同步也可能排队，最终耗时必须在它们结束后计算。
         let summary = if state.stats.done == 0 { selection } else { state.stats.batch_progress(excluded) };
         state.status = format!("{} {summary}{finish_note}", action.title());
@@ -1425,6 +1431,7 @@ impl Worker {
         } else {
             state.status.push_str(" · 本轮结束");
         }
+        state.paused = false;
         state.sync_task(Some(finish_phase));
         state.revision += 1;
         Ok(())
@@ -1545,6 +1552,27 @@ impl Worker {
         self.send_checked(medal, message, last_host, None).await
     }
 
+    fn reserve_auto_danmaku(&self, anchor: u64) -> Result<bool> {
+        let snapshot = {
+            let mut state = self.state.lock().unwrap();
+            ensure!(self.day == beijing_day(now()) && state.auto_danmaku_attempt_day <= self.day,
+                "自动弹幕日期已变化，未发送");
+            ensure!(state.uid > 0 && self.api.local_medal_uid().is_none_or(|uid| uid == state.uid)
+                && state.auto_danmaku_enabled && state.saved_selection.as_ref().is_some_and(|ids| ids.contains(&anchor)),
+                "账号或自动弹幕设置已变化，未发送");
+            if state.auto_danmaku_attempt_day != self.day {
+                state.auto_danmaku_attempt_day = self.day;
+                state.auto_danmaku_attempted.clear();
+            }
+            if !state.auto_danmaku_attempted.insert(anchor) { return Ok(false); }
+            state.durable_revision += 1;
+            state.clone()
+        };
+        // 单批次串行写缓存；只在状态锁内占位和取快照。失败不发送，也不撤销可能已提交的占位。
+        save_cache_to(&snapshot, &self.cache_dir).context("自动弹幕尝试记录保存失败，未发送")?;
+        Ok(true)
+    }
+
     // 首次写入前替换本主播的入队预算。暂停重查时覆盖旧值，写后复查不能把计划扣成剩余量。
     fn revise_danmaku_plan(&self, previous: &mut Option<u64>, budget: u64) {
         if *previous == Some(budget) { return; }
@@ -1563,6 +1591,7 @@ impl Worker {
         // accepted 累积本主播是否至少有一条被接受；remaining 只减不增，详情更新不能补回已尝试预算。
         if !matches!(medal.live, Some(0 | 2)) { return Ok(false); }
         let mut accepted = false;
+        let mut reserved = false;
         let mut remaining = MAX_DANMAKU_PER_HOST;
         let mut planned = cached_danmaku_budget(medal, self.day);
         let mut expected_room = medal.room;
@@ -1601,6 +1630,17 @@ impl Worker {
             self.api.wait_danmaku_gap().await?;
             self.ready().await?;
             if self.pause_epoch.load(Ordering::SeqCst) != epoch { continue; }
+            // 仅有官方缺口时预占一轮；该主播余下条数和未发送的重查沿用此次预占。
+            // 写盘可能跨日、暂停或停止，故在最终房间复核和 HTTP 写守卫之前完成。
+            if offline_threshold.is_some() && !reserved {
+                if !self.reserve_auto_danmaku(medal.anchor)? {
+                    self.revise_danmaku_plan(&mut planned, 0);
+                    return Ok(false);
+                }
+                reserved = true;
+                self.ready().await?;
+                if self.pause_epoch.load(Ordering::SeqCst) != epoch { continue; }
+            }
             // 每条弹幕需独立证据。发送间隔至少 5 秒，故上条使用的观测不能再命中。暂停后强制实查。
             let anchor = medal.anchor;
             let cached = self.api.recent_room(anchor, expected_room).filter(|r| {
@@ -1690,6 +1730,160 @@ pub fn preview_state() -> MedalState {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    struct AttemptDir(PathBuf);
+    impl Drop for AttemptDir {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    // 调用真实 Worker，但只允许连接本次测试的回环监听器，缓存和账号也只使用独享样本。
+    fn automatic_fixture(responses: Vec<(&'static str, Value)>, before_reply: impl Fn() + Send + 'static)
+        -> (Worker, AttemptDir, std::thread::JoinHandle<()>) {
+        use std::io::Write;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!("medal-attempt-{}-{}-{}",
+            std::process::id(), now(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        fs::create_dir(&path).unwrap();
+        let dir = AttemptDir(path);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (path, reply) in responses {
+                let start = Instant::now();
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < Duration::from_secs(12) =>
+                            std::thread::sleep(Duration::from_millis(5)),
+                        Err(error) => panic!("等待 {path} 失败：{error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let request = crate::test_http::request(&mut stream).unwrap();
+                assert!(request.lines().next().unwrap().contains(path), "预期 {path}");
+                before_reply();
+                let body = reply.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut row = Medal { anchor: 9, room: 8, live: Some(0), ..Default::default() };
+        row.stream_times.last_offline = Some(now() - 3601);
+        let day = beijing_day(now());
+        let state = MedalState { uid: 7, auto_danmaku_enabled: true, auto_danmaku_offline_seconds: 60,
+            last_message: "晚上好".into(), saved_selection: Some(Arc::new([9].into())), refreshed_at: now(),
+            auto_danmaku_attempt_day: day - 1, auto_danmaku_attempted: [10].into(), medals: vec![row], ..Default::default() };
+        let worker = Worker {
+            api: Api::new("DedeUserID=7; bili_jct=fixture; buvid3=mock; buvid4=fixture".into(), stop.clone()).unwrap().with_test_endpoint(endpoint),
+            state: Arc::new(Mutex::new(state)), logs: Default::default(), stop, paused: Default::default(),
+            wake: Default::default(), pause_epoch: Default::default(), day, cache_dir: dir.0.clone(), fast_steps: false, _test_cache: None,
+        };
+        (worker, dir, server)
+    }
+
+    fn auto_detail(current: u64) -> (&'static str, Value) {
+        ("GetActivatedMedalInfo", json!({"code":0,"data":{"task_info":[{"jump_type":"sendDanmu","sub_title":format!("{current}/2")} ]}}))
+    }
+
+    #[tokio::test]
+    async fn auto_danmaku_reserves_once_before_two_posts_and_survives_restart() -> Result<()> {
+        let room = || ("getRoomInfoOld", json!({"code":0,"data":{"roomid":8,"liveStatus":0}}));
+        let post = || ("POST /msg/send", json!({"code":0,"data":{}}));
+        let (mut worker, _dir, server) = automatic_fixture(vec![auto_detail(0), room(),
+            auto_detail(0), room(), post(), auto_detail(1), room(), post(), auto_detail(2)], || {});
+        let row = worker.state.lock().unwrap().medals[0].clone();
+        let (dir, day, epoch) = (worker.cache_dir.clone(), worker.day, worker.pause_epoch.clone());
+        let first = AtomicBool::new(true);
+        worker.api = worker.api.with_write_guard(Arc::new(move || {
+            // 首次放行前已持久化。模拟瞬时暂停/恢复；重查及第二条都不能重占或覆盖第一份快照。
+            let cache = load_cache(&dir, 7)?.context("首条弹幕前应已保存尝试记录")?;
+            assert_eq!(cache.auto_danmaku_attempt_day, day);
+            assert_eq!(cache.auto_danmaku_attempted, [9].into());
+            assert_eq!(cache.medals[0].local_danmaku_day, None);
+            if first.swap(false, Ordering::SeqCst) { epoch.fetch_add(1, Ordering::SeqCst); }
+            Ok(())
+        }));
+        assert!(worker.send_checked(&row, "晚上好", true, Some(60)).await?);
+        server.join().unwrap();
+        {
+            let mut state = worker.state.lock().unwrap();
+            assert_eq!((state.stats.sent, state.stats.accepted), (2, 2));
+            *state = MedalState::default(); // 不经批末 save_batch，模拟进程中断后仅有预占快照。
+        }
+        worker.restore_cache(7);
+        assert!(!worker.reserve_auto_danmaku(9)?);
+        let mut state = worker.state.lock().unwrap();
+        state.medals[0].live = Some(0);
+        assert!(state.auto_danmaku_plan(day, now()).is_none());
+        assert!(state.auto_danmaku_plan(day + 1, now() + 86400).is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auto_danmaku_cannot_post_if_attempt_save_fails() {
+        let (mut worker, dir, server) = automatic_fixture(vec![auto_detail(0)], || {});
+        worker.cache_dir = dir.0.join("not-a-directory");
+        fs::write(&worker.cache_dir, b"fixture").unwrap();
+        let row = worker.state.lock().unwrap().medals[0].clone();
+        let error = worker.send_checked(&row, "晚上好", true, Some(60)).await.unwrap_err();
+        assert!(error.to_string().contains("尝试记录保存失败"));
+        assert_eq!(worker.state.lock().unwrap().stats.sent, 0);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn identity_result_waits_while_paused_and_stop_wins() {
+        let paused = Arc::new(AtomicBool::new(false));
+        let signal = paused.clone();
+        let seen = Arc::new(tokio::sync::Notify::new());
+        let replied = seen.clone();
+        let (mut worker, _dir, server) = automatic_fixture(vec![("/x/web-interface/nav",
+            json!({"code":0,"data":{"mid":7,"isLogin":true,"uname":"测试"}}))], move || {
+                signal.store(true, Ordering::SeqCst);
+                replied.notify_one();
+            });
+        worker.paused = paused;
+        let (state, stop, wake) = (worker.state.clone(), worker.stop.clone(), worker.wake.clone());
+        let run = worker.run(Action::Like, 7, [9].into());
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("暂停期间提前结束：{result:?}"),
+            seen = tokio::time::timeout(Duration::from_secs(10), seen.notified()) => seen.unwrap(),
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(500), &mut run).await.is_err());
+        server.join().unwrap();
+        assert!(state.lock().unwrap().account.is_empty());
+        stop.store(true, Ordering::SeqCst);
+        wake.notify_one();
+        assert!(run.await.is_err());
+        assert!(state.lock().unwrap().account.is_empty());
+    }
+
+    #[test]
+    fn controls_close_on_terminal_phase_or_readonly_final_save_before_thread_reap() {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let mut runner = MedalRunner { stop: Default::default(), paused: Default::default(), pause_epoch: Default::default(),
+            wake: Default::default(), thread: Some(std::thread::spawn(move || { let _ = wait.recv_timeout(Duration::from_secs(5)); })) };
+        let mut state = MedalState { running: true, ..Default::default() };
+        state.batch_timer.start(Instant::now());
+        state.begin_task(&Action::Like);
+        assert!(runner.can_control(&state));
+        for phase in [TaskPhase::Completed, TaskPhase::Failed, TaskPhase::Stopped] {
+            state.set_task_phase(phase);
+            assert!(!runner.can_control(&state));
+        }
+        state.task = None;
+        assert!(runner.can_control(&state));
+        state.batch_timer.finish(Instant::now());
+        assert!(!runner.can_control(&state));
+        state.running = false;
+        done.send(()).unwrap();
+        runner.thread.take().unwrap().join().unwrap();
+        assert!(!runner.can_control(&state));
+    }
+
     #[test]
     fn danmaku_plan_requires_complete_official_queue_evidence() {
         let row = |missing| Medal { room: 8, task_day: 7, detail_verified: true,

@@ -255,6 +255,7 @@ impl Deref for LogBuffer {
 }
 
 impl LogBuffer {
+    pub(crate) fn retained_bytes(&self) -> usize { self.bytes }
     pub fn revision(&self) -> (u64, u64) { (self.revision, self.layout_revision) }
 
     /// 布局版本一致时，按行编号移除已淘汰的前缀，刷新可能被合并的旧末行，再追加新行。

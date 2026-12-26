@@ -1313,9 +1313,9 @@ impl TestCache {
             last_message:"上次输入".into(), auto_like:true, sync_details:true, ..Default::default()
         };
         save_cache_to(&saved, &self.0).unwrap();
-        // 仅暂时改名测试库中的表，确定性地让读取报错，而不是返回无记录。
+        // 仅改名测试库的正文列：可写打开会补建缺表，不能通过隐藏整表模拟读取失败。
         let db = crate::database::open(&self.0).unwrap();
-        db.execute_batch("ALTER TABLE medal_cache RENAME TO hidden_cache").unwrap();
+        db.execute_batch("ALTER TABLE medal_cache RENAME COLUMN payload TO hidden_payload").unwrap();
         db
     }
 }
@@ -1471,7 +1471,7 @@ fn refresh_recovers_corrupt_cache_and_empty_wall_is_a_success() {
 
 #[test]
 fn refresh_retries_unreadable_preferences_and_merges_them_with_the_online_wall() {
-    // 登录请求在途时恢复测试表，让同一次刷新有机会补读偏好。主播名称与开播状态则以随后到达的线上墙为准。
+    // 登录请求在途时恢复正文列，让同一次刷新有机会补读偏好。主播名称与开播状态则以随后到达的线上墙为准。
     let cache = TestCache::new();
     let db = cache.hide_preferences();
     let state = SharedMedals::default();
@@ -1480,7 +1480,7 @@ fn refresh_retries_unreadable_preferences_and_merges_them_with_the_online_wall()
         {"target_id":9,"target_name":"新墙","live_status":0}, {"target_id":10,"live_status":1}
     ]}}))], move |path| if path == NAV {
         assert!(visible.lock().unwrap().cache_read_failed);
-        db.execute_batch("ALTER TABLE hidden_cache RENAME TO medal_cache").unwrap();
+        db.execute_batch("ALTER TABLE medal_cache RENAME COLUMN hidden_payload TO payload").unwrap();
     });
     cache.run_refresh(&state, worker(endpoint).api);
     assert_eq!(server.join().unwrap().len(), 2);
@@ -1510,7 +1510,7 @@ fn failed_restore_blocks_later_batches_and_old_snapshots_until_preferences_are_r
     assert!(stale.cache_read_failed && stale.refreshed_at > 0 && stale.status.contains("设置读取失败"));
     assert_eq!(stale.medals.len(), 2);
     assert!(stale.selected.is_empty() && !stale.auto_like_enabled());
-    db.execute_batch("ALTER TABLE hidden_cache RENAME TO medal_cache").unwrap();
+    db.execute_batch("ALTER TABLE medal_cache RENAME COLUMN hidden_payload TO payload").unwrap();
     let original = crate::database::medal(&cache.0, 7).unwrap().unwrap();
     state.lock().unwrap().selected = [10].into();
     let mut runner = MedalRunner::start_in(api.clone(), state.clone(), Default::default(), Action::Progress, cache.0.clone()).unwrap();

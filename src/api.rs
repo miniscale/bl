@@ -521,7 +521,7 @@ impl Api {
         let joining = post && matches!(path, ANCHOR_JOIN | RED_DRAW);
         let lottery_write = joining || post && matches!(path, FOLLOW_SENDER | "/x/relation/modify");
         let kind = if post { RequestKind::Write } else if self.result_check.is_some() { RequestKind::Result } else { RequestKind::Poll };
-        let action = request_label(path, kind);
+        let action = request_label(path, kind, params);
         static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
         let request = crate::logging::RequestInfo {
             id: NEXT_REQUEST.fetch_add(1, Ordering::Relaxed), kind, fields: params.len(),
@@ -1095,7 +1095,11 @@ fn diagnostic_lookup(path: &str, params: &[(&str, String)]) -> RequestLookup {
     RequestLookup { room_id, lottery_id }
 }
 
-fn request_label(path: &str, kind: RequestKind) -> &'static str {
+fn request_label(path: &str, kind: RequestKind, params: &[(&str, String)]) -> &'static str {
+    if kind == RequestKind::Write && path == "/x/relation/modify"
+        && params.iter().any(|(key, value)| *key == "act" && value == "2") {
+        return "取关";
+    }
     match path.rsplit('/').next().unwrap_or_default() {
         "nav" => "账号验证",
         "getRoomBaseInfo" => "批量房间状态",
@@ -1123,6 +1127,14 @@ fn request_label(path: &str, kind: RequestKind) -> &'static str {
 #[cfg(test)]
 mod diagnostic_lookup_tests {
     use super::*;
+
+    #[test]
+    fn relation_write_labels_distinguish_unfollow_from_follow() {
+        let label = |path: &str, act: &str| request_label(path, RequestKind::Write, &[("act", act.into())]);
+        assert_eq!(label("/x/relation/modify", "2"), "取关");
+        assert_eq!(label("/x/relation/modify", "1"), "关注");
+        assert_eq!(label(FOLLOW_SENDER, "2"), "关注");
+    }
 
     #[test]
     fn only_whitelisted_lottery_identifiers_are_retained_for_search() {

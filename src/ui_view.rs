@@ -246,13 +246,13 @@ fn current_room_snapshot(
     if seed.anchor > 0 {
         rooms
             .iter()
-            .filter(|room| configured.contains(&room.source) && room.anchor == seed.anchor)
+            .filter(|room| room.anchor == seed.anchor && configured.contains(&room.source))
             .min_by_key(|room| (room.source != seed.source, room.id != seed.id))
             .cloned()
     } else {
         rooms
             .iter()
-            .find(|room| configured.contains(&room.source) && room.source == seed.source)
+            .find(|room| room.source == seed.source && configured.contains(&room.source))
             .cloned()
     }
 }
@@ -1015,6 +1015,7 @@ impl Page {
             }
             Self::Account => "账号与数据 · 更新账号、导入或导出配置、编辑 JSON。",
             Self::Settings => "偏好设置 · 调整参与条件、监控频率、通知、日志和界面。",
+            Self::Tools => "运行工具 · 资源与诊断、计划与提醒、数据分析和配置方案。",
         }
     }
 }
@@ -1374,6 +1375,7 @@ impl LotteryApp {
             (Page::Medals, IconName::Gift, "勋章墙"),
             (Page::LogCenter, IconName::Activity, "日志中心"),
             (Page::Account, IconName::UserRound, "账号与数据"),
+            (Page::Tools, IconName::Activity, "运行工具"),
             (Page::Settings, IconName::Settings2, "偏好设置"),
         ];
         let nav = pages.into_iter().map(|(page, name, label)| {
@@ -2028,15 +2030,18 @@ impl LotteryApp {
                 .flex_shrink_0()
                 .gap_0()
                 .when(!self.room_batch_mode, |ops| ops.child(self.room_group_button(room, p, cx)))
-                .when(!self.room_batch_mode, |ops| ops.child(
-                    Button::new(("live-notice",room)).ghost().small().icon(IconName::Bell)
-                        .accessibility_label(format!("{name} 开播提醒"))
-                        .when(self.config.live_notice_rooms.contains(&room), |button| button.bg(p.tint).text_color(p.accent))
-                        .toggled(self.config.live_notice_rooms.contains(&room))
-                        .tooltip(if self.config.live_notice_rooms.contains(&room){"关闭开播提醒"}else{"开启开播提醒"})
-                        .disabled(disabled)
-                        .on_click(cx.listener(move |ui,_,window,cx|ui.toggle_live_notice(room,window,cx))),
-                ))
+                .when(!self.room_batch_mode, |ops| {
+                    let notice = self.config.live_notice_rooms.contains(&room);
+                    ops.child(
+                        Button::new(("live-notice", room)).ghost().small().icon(IconName::Bell)
+                            .accessibility_label(format!("{name} 开播提醒"))
+                            .when(notice, |button| button.bg(p.tint).text_color(p.accent))
+                            .toggled(notice)
+                            .tooltip(if notice { "关闭开播提醒" } else { "开启开播提醒" })
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |ui, _, window, cx| ui.toggle_live_notice(room, window, cx))),
+                    )
+                })
                 .when(!self.room_batch_mode, |ops| ops.child(
                     Button::new(("open-room", room))
                         .ghost()
@@ -2176,10 +2181,48 @@ impl LotteryApp {
         }).collect()
     }
 
+    fn tools_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let mut tabs = row().flex_wrap().gap_2();
+        for (index, title) in ["资源与诊断", "计划与提醒", "统计与维护", "配置方案"].into_iter().enumerate() {
+            tabs = tabs.child(Button::new(("tools-tab", index)).label(title)
+                .toggled(self.tools_tab == index)
+                .on_click(cx.listener(move |ui, _, _, cx| {
+                    if ui.tools_tab != index {
+                        ui.tools_tab = index;
+                        ui.tools_scroll.set_offset(Default::default());
+                        cx.notify();
+                    }
+                })));
+        }
+        let content = match self.tools_tab {
+            1 => self.automation_view(window, cx),
+            2 => self.insights_view(window, cx),
+            3 => self.profiles_view(window, cx),
+            _ => self.resources_view(window, cx),
+        };
+        // 统计页已有独立滚动区，需要父容器提供确定高度。
+        col().w_full().gap_3()
+            .when(self.tools_tab == 2, |body| body.flex_1().min_h_0())
+            .child(tabs.flex_shrink_0()).child(content)
+    }
+
+    pub(super) fn cached_dashboard_rows(&mut self) -> Rc<Vec<room_filter::RoomRow>> {
+        let running = self.runner.is_some() || self.preview;
+        if let Some((previous, rows)) = &self.room_rows_cache {
+            if *previous == running {
+                return rows.clone();
+            }
+        }
+        let rows = self.ui_preferences.room_filter.rows(&self.rooms, running, &self.ui_preferences.room_search);
+        let visible = Rc::new(self.grouped_room_rows(rows));
+        self.room_rows_cache = Some((running, visible.clone()));
+        visible
+    }
+
     /// 工作台中房间列表和日志分别滚动；短窗口压缩日志高度，给房间列表保留空间。
     fn dashboard(
         &self,
-        visible: Vec<room_filter::RoomRow>,
+        visible: Rc<Vec<room_filter::RoomRow>>,
         p: Palette,
         window: &Window,
         cx: &mut Context<Self>,
@@ -4431,12 +4474,7 @@ impl Render for LotteryApp {
                 self.log_panel(p, cx).flex_1().min_h_0()
             }
             Page::Dashboard => {
-                let visible = self.ui_preferences.room_filter.rows(
-                    &self.rooms,
-                    self.runner.is_some() || self.preview,
-                    &self.ui_preferences.room_search,
-                );
-                let visible = self.grouped_room_rows(visible);
+                let visible = self.cached_dashboard_rows();
                 room_count = visible.len();
                 self.dashboard(visible, p, window, cx)
             }
@@ -4447,6 +4485,7 @@ impl Render for LotteryApp {
             Page::Account => self.account(p, cx),
             Page::Settings => self.settings(p, window, cx),
             Page::Medals => col().h_full().min_h_0().child(self.medal_panel.clone()),
+            Page::Tools => self.tools_view(window, cx),
         };
         if self.page == Page::Dashboard && self.expanded_panel.is_some() {
             return root.child(self.page_body(body, p, cx)).into_any_element();
@@ -4455,6 +4494,7 @@ impl Render for LotteryApp {
         let scroll = match self.page {
             Page::Settings => Some(&self.settings_scroll),
             Page::Account => Some(&self.account_scroll),
+            Page::Tools if self.tools_tab != 2 => Some(&self.tools_scroll),
             _ => None,
         };
         let page_content = div()
@@ -4717,6 +4757,32 @@ mod history_toolbar_tests {
         assert!(reverted.status.contains("估计所得") && reverted.status.contains("单位未核实"));
         assert_eq!((reverted.previous, reverted.next), (Some(0), Some(2)));
     }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn room_snapshot_preserves_alias_priority_with_unsorted_configuration() {
+    let room = |source, id, anchor| crate::model::RoomSnapshot {
+        source,
+        id,
+        anchor,
+        ..Default::default()
+    };
+    let rooms = [
+        room(70, 300, 8),
+        room(20, 400, 9),
+        room(10, 300, 9),
+        room(40, 300, 9),
+        room(30, 500, 9),
+    ];
+    let select = |anchor, configured: &[u64]| {
+        current_room_snapshot(&room(30, 300, anchor), &rooms, configured).map(|row| row.source)
+    };
+    assert_eq!(select(9, &[40, 30, 10, 20, 70]), Some(30));
+    assert_eq!(select(9, &[40, 10, 70, 20]), Some(10));
+    assert_eq!(select(9, &[70]), None);
+    assert_eq!(select(0, &[40, 30, 10]), Some(30));
+    assert_eq!(select(0, &[40, 10]), None);
 }
 
 #[cfg(test)]

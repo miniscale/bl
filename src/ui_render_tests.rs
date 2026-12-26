@@ -281,6 +281,19 @@ fn hidden_room_batch_selection() {
                     let _ = handle.update(cx, |_, window, cx| {
                         app.update(cx, |ui, cx| ui.refresh(window, cx));
                         check_room_batch_selection(&app, window, cx);
+                        for tab in 0..4 {
+                            app.update(cx, |ui, cx| {
+                                ui.tools_tab = tab;
+                                ui.navigate(Page::Tools, window, cx);
+                                ui.tick_automation(cx);
+                                ui.tick_resources(cx);
+                            });
+                            window.refresh();
+                            window.draw(cx).clear(cx);
+                            let ui = app.read(cx);
+                            assert!(ui.page == Page::Tools && ui.preview && ui.runner.is_none());
+                            assert_eq!(ui.data_reads.active(), 0);
+                        }
                         done.set(true);
                     });
                 }
@@ -299,6 +312,8 @@ fn check_room_batch_selection(app: &Entity<LotteryApp>, window: &mut Window, cx:
         ui.toggle_room_batch(cx);
         ui.ui_preferences.room_filter.live = Some(Live::Streaming);
         ui.room_filter_changed(cx);
+        let cached = ui.cached_dashboard_rows();
+        assert!(Rc::ptr_eq(&cached, &ui.cached_dashboard_rows()));
         ui.toggle_room_batch_selection(10001, true, cx);
         assert!(ui.room_batch_selection.contains(&10001));
         {
@@ -312,6 +327,7 @@ fn check_room_batch_selection(app: &Entity<LotteryApp>, window: &mut Window, cx:
             view.rooms_revision += 1;
         }
         ui.refresh(window, cx);
+        assert!(!Rc::ptr_eq(&cached, &ui.cached_dashboard_rows()));
         assert!(
             ui.room_batch_selection.is_empty(),
             "直播状态筛选下房间下播后，批量选择必须同步收缩"

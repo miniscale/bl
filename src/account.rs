@@ -64,6 +64,8 @@ impl Account {
         label.clear();
         let mut view = shared.lock().unwrap();
         view.account.clear();
+        view.account_generation = view.account_generation.wrapping_add(1);
+        view.notifications.clear();
         view.revision += 1;
     }
 }
@@ -85,6 +87,8 @@ mod tests {
         assert!(label.is_empty());
         let view = shared.lock().unwrap();
         assert!(view.account.is_empty());
+        assert_eq!(view.account_generation, 1);
+        assert!(view.notifications.is_empty());
         assert_eq!(view.revision, 1);
     }
 }

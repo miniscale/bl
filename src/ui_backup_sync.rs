@@ -115,11 +115,13 @@ impl LotteryApp {
         if self.backup_sync.poisoned {
             controls = controls.child(
                 Button::new("sync-safe-exit")
-                    .label("安全退出，重启后完成恢复")
+                    .label("安全退出，重启前请核对恢复状态")
                     .on_click(cx.listener(|ui, _, _, cx| {
                         // 所有维护写入已结束且仍锁住业务，不再刷新普通配置或偏好覆盖恢复记录。
                         if !ui.backup_sync.busy
                             && !ui.backup_sync.applying
+                            && !ui.restore_reloading
+                            && !ui.backup_sync.reloading
                             && ui.runner.is_none()
                             && !ui.medal_panel.read(cx).busy()
                         {
@@ -550,7 +552,7 @@ impl LotteryApp {
         if self.sync_disabled(cx) || self.backup_sync.prepared.is_none() {
             return;
         }
-        self.restore_busy = true;
+        self.set_restore_busy(true, cx);
         self.restore = LedgerRestore::StayPaused;
         self.resume_at = None;
         self.backup_sync.waiting = true;
@@ -592,23 +594,29 @@ impl LotteryApp {
                 Plan::Sync(p) => sync::apply(&dir, &p.data),
                 Plan::Resolve(c, right) => sync::resolve(&dir, &c, right),
             };
-            let poisoned = dir.join("bundle-recovery.json").exists();
-            (result, poisoned)
+            let blocked = recovery_lock_reason(&result, bundle::ensure_no_pending(&dir));
+            (result, blocked)
         });
         let weak = cx.weak_entity();
-        window.spawn(cx,async move|cx|{let (result,poisoned)=task.await;let _=cx.update(|window,cx|weak.update(cx,|ui,cx|{
+        window.spawn(cx,async move|cx|{let (result,blocked)=task.await;let _=cx.update(|window,cx|weak.update(cx,|ui,cx|{
             ui.backup_sync.busy=false;ui.backup_sync.applying=false;
-            if poisoned{ui.backup_sync.poisoned=true;ui.backup_sync.failed=true;ui.backup_sync.message="整包提交未完成，已锁住后续业务写入。保留数据目录并重启，程序将在任何业务连接打开前按恢复记录回滚。".into();cx.notify();return;}
-            match result{Ok(summary)=>{ui.backup_sync.message=format!("本机合并已提交：新增{}条，更新{}条，待处理冲突{}项。{}正在重载，监控保持暂停。",summary.inserted,summary.changed,summary.conflicts,summary.rollback.map(|p|format!("完整回滚副本：{}。",p.display())).unwrap_or_else(||"完整回滚副本已保留在backups目录。".into()));ui.backup_sync.conflict_count=summary.conflicts;ui.backup_sync.failed=false;},Err(e)=>{ui.backup_sync.message=format!("应用失败或已回滚，正在重载当前本机数据，监控保持暂停：{e:#}");ui.backup_sync.failed=true;}}
+            if let Some(reason)=blocked {
+                ui.backup_sync.poisoned=true;
+                ui.backup_sync.failed=true;
+                ui.backup_sync.message=format!("已锁住后续业务写入，请保留数据目录并安全退出。{reason}");
+                cx.notify();return;
+            }
+            match result{Ok(summary)=>{ui.backup_sync.message=format!("本机合并已提交：新增{}条，更新{}条，待处理冲突{}项。{}正在重载，监控保持暂停。",summary.inserted,summary.changed,summary.conflicts,summary.rollback.map(|p|format!("完整回滚副本：{}。",p.display())).unwrap_or_else(||"完整回滚副本已保留在backups目录。".into()));ui.backup_sync.conflict_count=summary.conflicts;ui.backup_sync.failed=false;},Err(e)=>{ui.backup_sync.message=format!("应用失败，正在重载当前本机数据，监控保持暂停：{e:#}");ui.backup_sync.failed=true;}}
             let reload=(||->Result<()>{
                 let config=store::load()?;
                 ui.shared.lock().unwrap().configure_logs(Arc::new(config.clone()));
                 ui.account_client.set_gaps(&config);ui.config=config;
                 ui.ui_preferences=Preferences::load(&store::dir())?;ui.sync_form(window,cx);ui.sync_json(window,cx);
                 Theme::change(theme_mode(&ui.config,window.appearance()),Some(window),cx);apply_theme(&ui.config,cx);window.set_rem_size(px(crate::ui_layout::rem_size(ui.config.ui_font_size)));
-                ui.medal_panel.update(cx,|p,cx|p.reset(window,cx))?;Ok(())
+                let opener=crate::room_open::RoomOpener::from_config(&ui.config);
+                ui.medal_panel.update(cx,|p,cx|p.reset_with_preferences(&ui.ui_preferences,opener,window,cx))?;Ok(())
             })();
-            if let Err(e)=reload{ui.backup_sync.message=format!("数据处理已结束，但界面重载失败：{e:#}。监控保持暂停；请重启后核对，不要再次应用。");ui.backup_sync.failed=true;ui.backup_sync.poisoned=true;cx.notify();return;}
+            if let Err(e)=reload{ui.backup_sync.message.push_str(&format!(" 界面重载失败：{e:#}。监控保持暂停；请重启后核对，不要再次应用。"));ui.backup_sync.failed=true;ui.backup_sync.poisoned=true;cx.notify();return;}
             ui.backup_sync.reloading=true;ui.restore_reloading=true;ui.restore_ledger(cx);cx.notify();
         }));}).detach();
         cx.notify();
@@ -643,6 +651,28 @@ impl LotteryApp {
         cx.notify();
     }
 }
+fn recovery_lock_reason(result: &Result<sync::Summary>, check: Result<()>) -> Option<String> {
+    match (result, check) {
+        (Err(error), Err(check)) => Some(format!("{error:#}；{check:#}")),
+        (Ok(_), Err(check)) => Some(format!("{check:#}")),
+        (Err(error), Ok(())) if error.is::<bundle::UnconfirmedRecovery>() => Some(format!("{error:#}")),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod recovery_lock_tests {
+    use super::{recovery_lock_reason, sync};
+    #[test]
+    fn recovery_lock_keeps_both_application_and_journal_errors() {
+        let result = Err(anyhow::anyhow!("写入失败"));
+        let reason = recovery_lock_reason(&result, Err(anyhow::anyhow!("日志不可读"))).unwrap();
+        assert!(reason.contains("写入失败") && reason.contains("日志不可读"));
+        assert!(recovery_lock_reason(&result, Ok(())).is_none());
+        assert!(recovery_lock_reason(&Ok(sync::Summary::default()), Err(anyhow::anyhow!("检查失败"))).is_some());
+    }
+}
+
 fn http_warning(config: Option<&crate::webdav::Config>) -> Option<&'static str> {
     let config = config?;
     if config.parse_endpoint().ok()?.scheme() != "http" {

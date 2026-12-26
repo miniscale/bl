@@ -53,6 +53,7 @@ pub struct MedalPanel {
     preview: bool,
     room_opener: crate::room_open::RoomOpener,
     closing: bool,
+    restore_busy: bool,
     filter: Filter,
     monitor_filter: MonitorFilter,
     monitored: MonitoredRooms,
@@ -541,6 +542,7 @@ impl MedalPanel {
             preview,
             room_opener: room_opener.clone(),
             closing: false,
+            restore_busy: false,
             filter: filters.filter,
             monitor_filter: MonitorFilter::All,
             monitored: MonitoredRooms::default(),
@@ -573,7 +575,7 @@ impl MedalPanel {
     }
     /// 导航进页时判断是否启动勋章批次。恢复窗口、搜索和重绘只更新展示，仍可能按需加载头像。
     pub fn on_enter(&mut self, cx: &mut Context<Self>) {
-        if self.preview || self.closing || self.busy() {
+        if self.preview || self.operations_blocked() {
             return;
         }
         let now = crate::model::now();
@@ -635,7 +637,7 @@ impl MedalPanel {
     }
     /// 用户详情查询只补跳转缓存，不把查询结果当作本轮任务或开关播观测。
     pub(crate) fn cache_detail_room(&mut self, uid: u64, anchor: u64, room: u64) -> Option<u64> {
-        if self.closing || self.preview || room == 0 { return None; }
+        if self.restore_busy || self.closing || self.preview || room == 0 { return None; }
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.uid != uid { return None; }
         let medal = state.medals.iter_mut().find(|medal| medal.anchor == anchor)?;
@@ -647,8 +649,19 @@ impl MedalPanel {
         Some(room)
     }
     pub fn quick_like(&mut self, cx: &mut Context<Self>) {
-        if self.preview || self.closing || self.busy() { return; }
+        if self.preview || self.operations_blocked() { return; }
         self.start(Action::LikeSaved, None, cx);
+    }
+    /// 恢复等待的是旧批次和旧写入收尾，不能把恢复门闩本身算入 busy()。
+    pub(crate) fn set_restore_busy(&mut self, busy: bool) {
+        self.restore_busy = busy;
+        if busy {
+            self.room_lookup = None;
+            self.selection.cancel_drag();
+        }
+    }
+    fn operations_blocked(&self) -> bool {
+        self.restore_busy || self.closing || self.busy()
     }
     /// 批次句柄和设置保存结果都回收后才允许下一次操作，避免旧快照与下一批同时写入同一账号的缓存。
     pub fn busy(&self) -> bool {
@@ -660,11 +673,15 @@ impl MedalPanel {
     }
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         if let Some(runner) = &self.runner {
+            let mut state = self.state.lock().unwrap();
+            if !runner.can_control(&state) { return; }
             runner.stop();
             self.view.status = "正在停止勋章任务，等待已发送请求的响应…".into();
-            let mut state = self.state.lock().unwrap();
+            self.view.paused = false;
+            state.paused = false;
             state.status = self.view.status.clone();
             state.set_task_phase(crate::notification::TaskPhase::Stopped);
+            state.revision += 1;
             cx.notify();
         }
     }
@@ -675,7 +692,7 @@ impl MedalPanel {
         }
         self.closing = true;
         self.stop(cx);
-        if self.times_dirty && !self.busy() {
+        if self.times_dirty && !self.restore_busy && !self.busy() {
             let snapshot = self.state.lock().unwrap().clone();
             if snapshot.refreshed_at > 0 {
                 self.times_dirty = false;
@@ -686,6 +703,30 @@ impl MedalPanel {
     }
     /// 重置账号时还要清空共享状态和输入草稿。普通切页只挂起界面，保留这些内容。
     pub fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        self.reset_account_state(window, cx)?;
+        self.filter = Filter::All;
+        self.selection = Default::default();
+        self.search.update(cx, |input, cx| input.set_value("", window, cx));
+        self.filter_changed(cx);
+        Ok(())
+    }
+    /// 恢复时直接套用本次读到的偏好，不先发布旧面板的筛选或默认值。
+    pub(crate) fn reset_with_preferences(&mut self, preferences: &ui_layout::Preferences,
+        room_opener: crate::room_open::RoomOpener, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        self.reset_account_state(window, cx)?;
+        let filters = &preferences.medal_filters;
+        self.filter = filters.filter;
+        self.selection = medal_selection::WallSelection::new(&filters.highlights);
+        self.task_scope = filters.task_scope;
+        self.show_task_details = filters.show_task_details;
+        self.hide_completed_task_progress = filters.hide_completed_task_progress;
+        self.view_mode = preferences.medals;
+        self.room_opener = room_opener;
+        self.search.update(cx, |input, cx| input.set_value(filters.search.clone(), window, cx));
+        cx.notify();
+        Ok(())
+    }
+    fn reset_account_state(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         ensure!(!self.busy(), "请先停止勋章任务并等待结束");
         self.suspend_ui(window, cx);
         self.rooms_dirty = false;
@@ -696,17 +737,12 @@ impl MedalPanel {
         self.view = MedalState::default();
         self.message_uid = 0;
         self.message_pending = false;
-        self.filter = Filter::All;
         self.monitor_filter = MonitorFilter::All;
-        self.selection = Default::default();
         self.scroll = Default::default();
-        self.search
-            .update(cx, |input, cx| input.set_value("", window, cx));
         *self.state.lock().unwrap() = self.view.clone();
         self.message
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.danmaku_offline.update(cx, |input, cx| input.set_value("60", window, cx));
-        self.filter_changed(cx);
         Ok(())
     }
     /// 隐藏时取消头像下载并清理图片资源，保留后台任务、勾选、搜索及弹幕输入草稿。
@@ -745,6 +781,11 @@ impl MedalPanel {
             if visible {
                 cx.notify();
             }
+        }
+        // 父窗口定时器和墙/头像唤醒都走此处。仍回收旧任务，但不消费脏标志或启动新的读写。
+        if self.restore_busy {
+            self.suspend_ui(window, cx);
+            return;
         }
         if visible && !self.closing && self.saving.is_none() { self.poll_room_lookup(cx); }
         // 查询可以与批次并行，写盘等到批次结束，避免旧快照覆盖新墙。
@@ -815,7 +856,7 @@ impl MedalPanel {
                     // 墙和头像共用通知。短暂等待让连续到达的结果能在一次更新中取出，空闲时这个监听任务挂起。
                     executor.timer(std::time::Duration::from_millis(16)).await;
                     let _ = cx.update(|window, cx| weak.update(cx, |panel, cx| {
-                        if !panel.suspended && !panel.closing { panel.tick(window, cx, true); }
+                        if !panel.suspended && !panel.closing && !panel.restore_busy { panel.tick(window, cx, true); }
                     }));
                     if weak.upgrade().is_none() { break; }
                 }));
@@ -920,7 +961,7 @@ impl MedalPanel {
         cx.notify();
     }
     fn tick_automatic(&mut self, cx: &mut Context<Self>) {
-        if self.preview || self.closing || self.busy() { return; }
+        if self.preview || self.operations_blocked() { return; }
         let now = crate::model::now();
         let day = medal::beijing_day(now);
         let Some(api) = self.account.current() else {
@@ -968,10 +1009,11 @@ impl MedalPanel {
     }
 
     fn start(&mut self, action: Action, targets: Option<TaskTargets>, cx: &mut Context<Self>) -> bool {
+        // 包括旧保存成功但未套用时的自动刷新，以及过期控件的迟到点击。
+        if self.restore_busy || self.busy() { return false; }
         let result = (|| -> Result<()> {
             ensure!(!self.closing, "程序正在退出，不能启动新的勋章任务");
             ensure!(!self.preview && (targets.is_none() || !self.suspended || action.is_automatic()), "当前页面不能执行勋章任务");
-            ensure!(!self.busy(), "已有勋章任务正在执行");
             let refresh = action.is_refresh();
             if refresh || matches!(action, Action::LikeSaved | Action::Like) {
                 self.last_refresh_attempt = Some(crate::model::now());
@@ -997,9 +1039,9 @@ impl MedalPanel {
                 let state = self.state.lock().unwrap();
                 self.view.status.clone_from(&state.status);
                 self.view.batch_timer = state.batch_timer;
+                self.view.running = state.running;
+                self.view.paused = state.paused;
             }
-            self.view.running = true;
-            self.view.paused = false;
             Ok(())
         })();
         let started = result.is_ok();
@@ -1010,9 +1052,10 @@ impl MedalPanel {
         started
     }
     fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        if self.closing || self.restore_busy { return; }
         if let Some(runner) = &self.runner {
             let mut state = self.state.lock().unwrap();
-            if !state.running { return; }
+            if !runner.can_control(&state) { return; }
             let paused = !state.paused;
             runner.pause(paused);
             // 只同步暂停标记。后台若还有其他变更，保留版本差异交给 tick 一次性接收。
@@ -1031,7 +1074,7 @@ impl MedalPanel {
     }
     fn set_selected(&mut self, anchor: u64, selected: bool, cx: &mut Context<Self>) {
         // 单个勾选仅修改当前草稿，不提交 saved_selection；完整版本检查拦截点击时已经过期的界面行。
-        if self.busy() || self.closing || self.view.refreshed_at == 0 {
+        if self.operations_blocked() || self.view.refreshed_at == 0 {
             return;
         }
         let mut state = self.state.lock().unwrap();
@@ -1053,7 +1096,7 @@ impl MedalPanel {
     }
     /// “全选当前/取消当前”覆盖全部筛选和搜索结果，包括尚未滚动到的行。先固定结果，避免“已选择”边取消边缩短。
     fn select_visible(&mut self, selected: bool, cx: &mut Context<Self>) {
-        if self.busy() || self.closing || self.view.refreshed_at == 0 {
+        if self.operations_blocked() || self.view.refreshed_at == 0 {
             return;
         }
         let rows = self.visible_indices(cx, medal::beijing_day(crate::model::now()));
@@ -1091,7 +1134,7 @@ impl MedalPanel {
         self.save_change(CacheChange::ClearObservations, cx);
     }
     fn save_change(&mut self, change: CacheChange, cx: &mut Context<Self>) {
-        if self.busy() || self.closing { return; }
+        if self.operations_blocked() { return; }
         // 只提交用户当前看见的在线快照。后台刚更新而界面还没同步时，提示稍后再试。
         let snapshot = {
             let state = self.state.lock().unwrap();
@@ -1116,6 +1159,7 @@ impl MedalPanel {
     }
     // 后台执行序列化和数据库写入，界面在 tick 中非阻塞地接收结果，写盘期间不持有共享状态锁。
     fn write_snapshot(&mut self, change: CacheChange, snapshot: MedalState, cx: &mut Context<Self>) {
+        if self.restore_busy { return; }
         let (tx, reply) = std::sync::mpsc::channel();
         self.saving = Some(CacheSave { change, reply });
         cx.background_executor().spawn(async move {
@@ -1177,7 +1221,7 @@ impl MedalPanel {
     /// 卡片和列表行共用详情入口。交互层只传递当前快照中的身份，避免点击旧行时
     /// 复用已经切换账号或更新过的房间号；勾选框和框选本身仍由各自的事件处理器负责。
     fn emit_medal_detail(&mut self, uid: u64, anchor: u64, room: u64, cx: &mut Context<Self>) {
-        if self.preview || self.closing || uid == 0 || anchor == 0 {
+        if self.preview || self.closing || self.restore_busy || uid == 0 || anchor == 0 {
             return;
         }
         if self.state.lock().unwrap().uid != uid {
@@ -1189,7 +1233,7 @@ impl MedalPanel {
     }
 
     fn open_medal_room(&mut self, uid: u64, anchor: u64, cx: &mut Context<Self>) {
-        if self.preview || self.closing || self.suspended || uid == 0 || anchor == 0 { return; }
+        if self.preview || self.closing || self.restore_busy || self.suspended || uid == 0 || anchor == 0 { return; }
         let room = {
             let state = self.state.lock().unwrap();
             if state.uid != uid { return; }
@@ -1264,6 +1308,13 @@ fn auto_refresh_due(state: &MedalState, attempted: Option<u64>, now: u64) -> boo
         medal::beijing_day(last) == day
             && now.checked_sub(last).is_some_and(|age| age < 30)
     })
+}
+
+// 仅查询和点赞服从手动任务范围；弹幕预览始终基于全部已勾选主播。
+fn task_buttons_disabled(scope: TaskScope, blocked: bool, selected: usize, visible_selected: usize) -> (bool, bool) {
+    let danmaku_disabled = blocked || selected == 0;
+    let scoped_disabled = danmaku_disabled || (scope == TaskScope::Filtered && visible_selected == 0);
+    (scoped_disabled, danmaku_disabled)
 }
 
 fn empty_message(view: &MedalState) -> &'static str {
@@ -1429,7 +1480,7 @@ impl MedalPanel {
     /// 优先用离线预览图或本地头像。即使墙没有有效图片地址也可能命中磁盘缓存，缺图或渲染失败时显示主播首字。
     fn medal_identity(&self, medal: &Medal, c: Colors, cx: &mut Context<Self>) -> Div {
         let selected = self.view.selected.contains(&medal.anchor);
-        let locked = self.busy() || self.closing || self.view.refreshed_at == 0;
+        let locked = self.operations_blocked() || self.view.refreshed_at == 0;
         let anchor = medal.anchor;
         let initial = medal.name.chars().next().unwrap_or('播').to_string();
         let source = self
@@ -1962,6 +2013,7 @@ impl MedalPanel {
 
     fn publish_filters(&self, cx: &mut Context<Self>) {
         // 将显示偏好交给父窗口保存；它们不属于账号勋章缓存，也不会提交当前勾选或改写正在运行的名单。
+        if self.restore_busy { return; }
         cx.emit(MedalFilters {
             filter: self.filter,
             task_scope: self.task_scope,
@@ -2048,7 +2100,8 @@ impl MedalPanel {
                 panel.start_selected(Action::Like, cx)
             }));
         bar = bar.child(like);
-        if self.runner.is_some() {
+        if !self.closing && !self.restore_busy
+            && self.runner.as_ref().is_some_and(|runner| runner.can_control(&self.state.lock().unwrap())) {
             let pause = Button::new("medal-pause")
                 .small()
                 .label(if self.view.paused {
@@ -2061,7 +2114,6 @@ impl MedalPanel {
                 } else {
                     "暂停本批勋章任务并保留进度。抽奖监控继续运行。"
                 })
-                .disabled(self.runner.is_none() || self.closing)
                 .on_click(cx.listener(|panel, _, _, cx| {
                     panel.toggle_pause(cx)
                 }));
@@ -2075,7 +2127,7 @@ impl MedalPanel {
         measured_group("header-actions", bar)
     }
 
-    fn wall_task_row(&self, visible_selected: usize, hidden_selected: usize, disabled: bool, tasks_disabled: bool, c: Colors, cx: &mut Context<Self>) -> Div {
+    fn wall_task_row(&self, visible_selected: usize, hidden_selected: usize, disabled: bool, danmaku_disabled: bool, c: Colors, cx: &mut Context<Self>) -> Div {
         let mut bar = row().flex_wrap().items_center().gap_2();
         let scope = self.scope_controls(visible_selected, hidden_selected, c, cx);
         bar = bar.child(measured_group("header-scope", scope));
@@ -2088,8 +2140,8 @@ impl MedalPanel {
             .small()
             .icon(IconName::Send)
             .label("预览任务弹幕")
-            .tooltip("核对内容和范围内未开播或轮播的主播名单。确认后才按任务缺口逐条发送。")
-            .disabled(tasks_disabled)
+            .tooltip("预览全部已勾选主播中符合条件的未开播或轮播名单，不受当前筛选和搜索限制。确认后才按任务缺口逐条发送。")
+            .disabled(danmaku_disabled)
             .on_click(cx.listener(|panel, _, window, cx| {
                 panel.preview_danmaku(window, cx);
             }));
@@ -2322,8 +2374,8 @@ impl MedalPanel {
     fn wall_header(&self, visible: &[usize], day: u64, c: Colors, cx: &mut Context<Self>) -> Div {
         // 运行与保存共同锁住任务/选择操作；筛选和高亮仍可用于查看，已启动目标由 TaskTargets 固定。
         let busy = self.busy();
-        let disabled = busy || self.preview || self.closing;
-        let locked = busy || self.closing || self.view.refreshed_at == 0;
+        let disabled = self.operations_blocked() || self.preview;
+        let locked = self.operations_blocked() || self.view.refreshed_at == 0;
         let now = crate::model::now();
         let live = self.view.medals.iter().filter(|m| m.live == Some(1)).count();
         let no_feed = self.view.medals.iter().filter(|m| !m.got_feed_today(day)).count();
@@ -2332,10 +2384,8 @@ impl MedalPanel {
         // 这里的筛选结果包括屏幕外的行。切换范围不改变草稿，保存时仍保存全部勾选。
         let visible_selected = visible.iter().filter(|&&i| self.view.selected.contains(&self.view.medals[i].anchor)).count();
         let hidden_selected = selected.saturating_sub(visible_selected);
-        let tasks_disabled = locked || self.preview || match self.task_scope {
-            TaskScope::Filtered => visible_selected == 0,
-            TaskScope::AllSelected => selected == 0,
-        };
+        let (tasks_disabled, danmaku_disabled) = task_buttons_disabled(
+            self.task_scope, locked || self.preview, selected, visible_selected);
         let status = match self.view.cached_at {
             _ if self.saving.is_some() => "正在保存本地勋章设置…".to_owned(),
             Some(time) => format!("{} · {}", cache_label(time, now), self.view.status_text()),
@@ -2344,7 +2394,7 @@ impl MedalPanel {
         let mut card = c.panel_frame(col()).flex_shrink_0().px_3().py_2().gap_1();
         card = card.child(self.wall_summary(selected, saved, live, no_feed, c));
         card = card.child(self.wall_actions(disabled, tasks_disabled, c, cx));
-        card = card.child(self.wall_task_row(visible_selected, hidden_selected, disabled, tasks_disabled, c, cx));
+        card = card.child(self.wall_task_row(visible_selected, hidden_selected, disabled, danmaku_disabled, c, cx));
         card = card.child(self.wall_auto(locked, saved, c, cx));
         if let Some(stats) = self.wall_stats(c) {
             card = card.child(stats);
@@ -2361,7 +2411,7 @@ impl MedalPanel {
 
 
     fn wall_footer(&self, c: Colors, cx: &mut Context<Self>) -> Div {
-        let locked = self.busy() || self.closing || self.view.refreshed_at == 0;
+        let locked = self.operations_blocked() || self.view.refreshed_at == 0;
         col().w_full().pr_3().pt_2().text_color(c.ink)
             .child(
                 row()
@@ -2388,7 +2438,7 @@ impl MedalPanel {
 impl Render for MedalPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Colors::new(cx);
-        let locked = self.busy() || self.closing || self.view.refreshed_at == 0;
+        let locked = self.operations_blocked() || self.view.refreshed_at == 0;
         // 同一帧的筛选、高亮和进度条共用一个北京时间日期，避免零点前后各行判断不一致。
         let day = medal::beijing_day(crate::model::now());
         let visible = self.visible_indices(cx, day);
@@ -2433,7 +2483,7 @@ impl Render for MedalPanel {
                     panel.preview_avatars.entry(medal.anchor).or_insert_with(|| {
                         Arc::new(Image::from_bytes(ImageFormat::Png, medal_avatar::preview_png(medal.anchor)))
                     });
-                } else if !panel.closing {
+                } else if !panel.closing && !panel.restore_busy {
                     if let Some(source) = panel.avatar_sources.get(&medal.anchor) {
                         row_sources.borrow_mut().push(source.clone());
                     }
@@ -2458,6 +2508,7 @@ impl Render for MedalPanel {
         }));
         // 在列表完成本帧测量后一次交付当前行，包含有限的测高缓冲行。
         let submit = cx.processor(move |panel, (), _, _| {
+            if panel.restore_busy { return; }
             if let Some(cache) = &mut panel.avatars {
                 panel.avatar_retry = !cache.viewport(wanted.take());
             }
@@ -2490,6 +2541,80 @@ mod medal_timer_tests;
 mod tests {
     // 用克隆计数、指针身份及真实临时数据库补充行为断言，防止“结果正确但每次重建整墙”或保存覆盖实时状态。
     use super::{auto_refresh_due, cache_label, empty_message, medal, progress_ratio, stored_progress, task_display, MedalState};
+
+    #[test]
+    fn danmaku_preview_uses_all_selected_but_respects_common_locks() {
+        use super::{TaskScope::*, task_buttons_disabled};
+        assert_eq!(task_buttons_disabled(Filtered, false, 2, 0), (true, false));
+        assert_eq!(task_buttons_disabled(Filtered, false, 2, 1), (false, false));
+        assert_eq!(task_buttons_disabled(AllSelected, false, 2, 0), (false, false));
+        for scope in [Filtered, AllSelected] {
+            assert_eq!(task_buttons_disabled(scope, true, 2, 2), (true, true));
+            assert_eq!(task_buttons_disabled(scope, false, 0, 0), (true, true));
+        }
+    }
+
+    #[test]
+    #[ignore = "需 Windows 图形环境；单独运行，使用预览账号和内存通道，不访问业务数据"]
+    fn hidden_restore_drains_save_without_starting_work_and_reloads_medal_preferences() {
+        use super::{CacheChange, CacheSave, Filter, MedalPanel, TaskScope, ViewMode};
+        use crate::{account::Account, model::Config, room_open::RoomOpener, ui_layout::Preferences};
+        use gpui_kit::{AppContext, WindowOptions};
+        use std::{cell::Cell, rc::Rc};
+        let done = Rc::new(Cell::new(false));
+        let completed = done.clone();
+        gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+            gpui_kit::init(cx);
+            let open = gpui_kit::open_window(WindowOptions { show: false, focus: false, ..Default::default() },
+                cx, |window, cx| cx.new(|cx| MedalPanel::new(Default::default(),
+                    Rc::new(Account::new(true, &Config::default())), true, &Preferences::default(),
+                    &RoomOpener::default(), window, cx)));
+            cx.spawn(async move |cx| {
+                let (handle, panel) = open.await.unwrap();
+                handle.update(cx, |_, window, cx| panel.update(cx, |panel, cx| {
+                    panel.tick(window, cx, true);
+                    panel.state.lock().unwrap().refreshed_at = 0; // 即使回归也不能让测试写入真实目录。
+                    let (tx, reply) = std::sync::mpsc::channel();
+                    panel.saving = Some(CacheSave { change: CacheChange::RoomLinks, reply });
+                    panel.rooms_dirty = true;
+                    panel.times_dirty = true;
+                    panel.set_restore_busy(true);
+                    panel.tick(window, cx, false);
+                    assert!(panel.busy());
+                    tx.send(Ok(MedalState::default())).unwrap();
+                    panel.tick(window, cx, true);
+                    assert!(!panel.busy() && panel.operations_blocked());
+                    assert!(panel.rooms_dirty && panel.times_dirty && panel.suspended);
+                    assert!(panel.wall_updates.is_none() && panel.avatars.is_none());
+                    let mut preferences = Preferences::default();
+                    preferences.medals = ViewMode::List;
+                    let filters = &mut preferences.medal_filters;
+                    filters.search = "恢复筛选".into();
+                    filters.filter = Filter::Live;
+                    filters.task_scope = TaskScope::Filtered;
+                    filters.highlights = vec![Filter::Selected, Filter::NoFeed];
+                    filters.show_task_details = false;
+                    filters.hide_completed_task_progress = true;
+                    let mut config = Config::default();
+                    config.room_open_mode = "pilinara".into();
+                    let opener = RoomOpener::from_config(&config);
+                    panel.reset_with_preferences(&preferences, opener.clone(), window, cx).unwrap();
+                    assert!(!panel.rooms_dirty && !panel.times_dirty && panel.restore_busy);
+                    assert_eq!(panel.search.read(cx).value().as_str(), "恢复筛选");
+                    assert_eq!(panel.selection.highlights, preferences.medal_filters.highlights);
+                    assert_eq!((panel.filter, panel.task_scope, panel.view_mode), (Filter::Live, TaskScope::Filtered, ViewMode::List));
+                    assert!(!panel.show_task_details && panel.hide_completed_task_progress);
+                    assert_eq!(panel.room_opener, opener);
+                    panel.set_restore_busy(false);
+                    assert!(!panel.operations_blocked());
+                })).unwrap();
+                completed.set(true);
+                handle.update(cx, |_, window, _| window.remove_window()).unwrap();
+                cx.update(|cx| cx.quit());
+            }).detach();
+        });
+        assert!(done.get());
+    }
 
     #[test]
     fn stream_time_text_marks_local_observation_and_unknown_time() {

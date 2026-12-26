@@ -88,9 +88,15 @@ pub struct Notice {
     pub image_url: Option<String>,
     created: Instant,
     in_app_only: bool,
+    account_generation: u64,
 }
 impl Notice {
     pub(crate) fn created_at(&self) -> Instant { self.created }
+
+    /// 出队后仍可能等图片或托盘回退；无 UID 的开播、停止等提醒也要随换号失效。
+    pub(crate) fn is_current_for(&self, view: &View) -> bool {
+        self.account_generation == view.account_generation
+    }
 
     /// 可选资源：开播资料/头像与中奖图片。资源并发预算不足时带图提醒暂缓出队，
     /// 其余提醒照常派发；资源请求失败或超时也不阻塞任何其他通知。
@@ -117,8 +123,9 @@ impl Notice {
 
     /// 系统已拒绝或页面暂时不可用时，保留原时间和点击目标，不再尝试系统通知。
     pub fn defer_in_app(mut self, view: &mut View) {
+        if !self.is_current_for(view) || expired(self.created) { return; }
         self.in_app_only = true;
-        if self.created.elapsed() < MAX_AGE { queue(view, self); }
+        queue(view, self);
     }
 }
 
@@ -130,6 +137,8 @@ pub fn expired(created: Instant) -> bool {
 
 /// 暂时无法显示的应用内提醒留在队列中，不阻塞其他可发送的系统通知。
 pub fn take_ready(view: &mut View, config: &Config, background: bool, system_available: bool, in_app_ready: bool, resource_available: bool) -> Option<Notice> {
+    let account_generation = view.account_generation;
+    view.notifications.retain(|notice| notice.account_generation == account_generation);
     let index = view.notifications.iter().position(|notice| {
         (in_app_ready || (system_available && notice.channel(config, background) == Channel::System))
             && (resource_available || !notice.needs_optional_resource())
@@ -167,6 +176,7 @@ pub fn enqueue_with_image(view: &mut View, config: &Config, kind: Kind, title: i
         image_url,
         created: Instant::now(),
         in_app_only: !config.notifications_enabled,
+        account_generation: view.account_generation,
     });
 }
 
@@ -216,6 +226,7 @@ pub(crate) fn test_notice(kind: Kind, title: &str, age: Duration) -> Notice {
         image_url: None,
         created: Instant::now() - age,
         in_app_only: false,
+        account_generation: 0,
     }
 }
 
@@ -402,6 +413,28 @@ mod tests {
         notice.defer_in_app(&mut view);
         let restored=take_ready(&mut view,&cfg,false,false,true,true).unwrap();
         assert_eq!(restored.image_url.as_deref(),Some(source.as_str()));
+    }
+    #[test]
+    fn old_account_notice_cannot_return_from_in_app_fallback() {
+        let cfg = Config::default();
+        let mut view = View::default();
+        enqueue(&mut view, &cfg, WIN, "旧账号中奖", "");
+        let stale = take_ready(&mut view, &cfg, true, true, false, true).unwrap();
+        view.account_generation = view.account_generation.wrapping_add(1);
+        stale.defer_in_app(&mut view);
+        assert!(view.notifications.is_empty());
+        enqueue(&mut view, &cfg, WIN, "新账号中奖", "");
+        assert_eq!(view.notifications.len(), 1);
+        assert_eq!(view.notifications[0].title, "新账号中奖");
+    }
+    #[test]
+    fn queued_notice_is_discarded_when_account_generation_changes() {
+        let cfg = Config::default();
+        let mut view = View::default();
+        enqueue(&mut view, &cfg, WIN, "旧账号中奖", "");
+        view.account_generation += 1;
+        assert!(take_ready(&mut view, &cfg, true, true, true, true).is_none());
+        assert!(view.notifications.is_empty());
     }
     #[test]
     fn optional_resource_budget_skips_decorated_notices_without_blocking_plain_ones() {

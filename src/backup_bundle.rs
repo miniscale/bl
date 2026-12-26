@@ -169,7 +169,7 @@ pub(crate) fn write(dir: &Path, loaded: &Loaded) -> Result<PathBuf> {
     let directory = dir.join("backups"); fs::create_dir_all(&directory)?;
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
     let path = directory.join(format!("bundle-{nanos}-{}.blb", std::process::id()));
-    ensure!(!path.exists(), "备份包命名冲突"); crate::store::atomic_write(&path, &bytes)?; Ok(path)
+    ensure!(!crate::database::backups::exists(&path)?, "备份包命名冲突"); crate::store::atomic_write(&path, &bytes)?; Ok(path)
 }
 pub(crate) fn read(path: &Path) -> Result<Loaded> {
     let bytes = crate::store::read_limited(path, MAX_PACKAGE)?.context("备份包不存在")?;
@@ -194,13 +194,41 @@ pub(crate) fn read(path: &Path) -> Result<Loaded> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Recovery { version: u32, rollback: String, originals: BTreeMap<String, Option<String>> }
+const JOURNAL: &str = "bundle-recovery.json";
+
+pub(crate) fn ensure_no_pending(dir: &Path) -> Result<()> {
+    let pending = crate::database::backups::exists(&dir.join(JOURNAL)).context("无法检查整包恢复记录")?;
+    ensure!(!pending, "尚有未完成恢复，需重启先回滚");
+    Ok(())
+}
+
+// 日志意外丢失时，仅靠事后检查文件不存在不能证明提交或回滚成功。
+#[derive(Debug)]
+pub(crate) struct UnconfirmedRecovery(String);
+impl std::fmt::Display for UnconfirmedRecovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+fn rollback_error(error: anyhow::Error, outcome: Result<bool>, rollback: &Path) -> anyhow::Error {
+    let reason = match outcome {
+        Ok(true) => return error.context("整包提交失败，数据库及普通配置已回滚；监控保持暂停"),
+        Ok(false) => "恢复记录缺失，无法确认回滚，请先人工核对数据目录".to_string(),
+        Err(recovery) => format!("自动回滚失败：{recovery:#}；请保留恢复记录并重启重试"),
+    };
+    error.context(UnconfirmedRecovery(format!(
+        "整包提交中断，{reason}；禁止继续写入数据目录。完整回滚副本：{}", rollback.display()
+    )))
+}
+
 #[cfg(test)]
 pub(crate) static FAIL_FILE_COMMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// 跨文件恢复采用写前日志：journal存在代表整包未确认，启动必须先回滚数据库和两个普通文件。
 /// journal在所有提交完成后才移除。UI重载失败时数据已经提交，界面应提示保持暂停并重启。
 pub(crate) fn recover_pending(dir: &Path) -> Result<bool> {
-    let journal = dir.join("bundle-recovery.json");
-    let Some(bytes) = crate::store::read_limited(&journal, 8*1024*1024)? else { return Ok(false); };
+    let journal = dir.join(JOURNAL);
+    let Some(bytes) = crate::store::read_limited(&journal, 8*1024*1024)? else {
+        ensure_no_pending(dir)?;
+        return Ok(false);
+    };
     let pending: Recovery = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("备份恢复记录损坏，请勿继续写入数据目录"))?;
     ensure!(pending.version == FORMAT && pending.originals.keys().all(|k| matches!(k.as_str(), "config.json"|"ui-preferences.json")), "未知跨文件恢复记录");
     let preview = crate::database::backups::restore_preview(dir, &pending.rollback)?;
@@ -210,13 +238,17 @@ pub(crate) fn recover_pending(dir: &Path) -> Result<bool> {
         if let Some(encoded) = original {
             let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|_| anyhow::anyhow!("恢复记录编码无效"))?;
             ensure!(bytes.len() <= 2*1024*1024, "恢复配置超限"); crate::store::atomic_write(&target, &bytes)?;
-        } else if target.exists() { fs::remove_file(&target)?; }
+        } else if let Err(error) = fs::remove_file(&target) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error).with_context(|| format!("回滚时无法清除新建的 {}", target.display()));
+            }
+        }
     }
     fs::remove_file(journal)?; Ok(true)
 }
 pub(crate) fn apply(dir: &Path, loaded: &Loaded) -> Result<crate::database::sync::Summary> {
     loaded.validate()?;
-    ensure!(!dir.join("bundle-recovery.json").exists(), "尚有未完成恢复，需重启先回滚");
+    ensure_no_pending(dir)?;
     let rollback = crate::database::backup(dir)?;
     let mut originals = BTreeMap::new(); let mut files = BTreeMap::new();
     if let Some(config) = loaded.values.get("configuration") {
@@ -228,7 +260,7 @@ pub(crate) fn apply(dir: &Path, loaded: &Loaded) -> Result<crate::database::sync
     }
     for name in files.keys() { originals.insert(name.clone(), crate::store::read_limited(&dir.join(name), 2*1024*1024)?.map(|b| base64::engine::general_purpose::STANDARD.encode(b))); }
     let journal = Recovery { version: FORMAT, rollback: rollback.file_name().context("回滚副本无文件名")?.to_string_lossy().into_owned(), originals };
-    crate::store::atomic_write(&dir.join("bundle-recovery.json"), &serde_json::to_vec(&journal)?)?;
+    crate::store::atomic_write(&dir.join(JOURNAL), &serde_json::to_vec(&journal)?)?;
     let result: Result<crate::database::sync::Summary> = (|| {
         let records = loaded.values.get("records").map(crate::database::sync::Data::deserialize).transpose()?;
         let summary = crate::database::sync::apply_components(dir, records.as_ref(), loaded.values.get("medals"))?;
@@ -238,16 +270,36 @@ pub(crate) fn apply(dir: &Path, loaded: &Loaded) -> Result<crate::database::sync
             #[cfg(not(test))] let _=index;
             crate::store::atomic_write(&dir.join(name), &bytes)?;
         }
-        fs::remove_file(dir.join("bundle-recovery.json"))?;
+        fs::remove_file(dir.join(JOURNAL))?;
         Ok(crate::database::sync::Summary{rollback:Some(rollback.clone()),..summary})
     })();
-    match result {
-        Ok(summary) => Ok(summary),
-        Err(error) => match recover_pending(dir) {
-            Ok(_) => Err(error).context("整包提交失败，数据库及普通配置已回滚；监控保持暂停"),
-            Err(recovery) => Err(error).context(format!(
-                "整包提交中断，自动回滚也失败：{recovery:#}；恢复记录和完整回滚副本已保留，请重启完成恢复，禁止继续写入数据目录"
-            )),
-        }
+    result.map_err(|error| rollback_error(error, recover_pending(dir), &rollback))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_distinguishes_missing_journal_failed_check_and_completed_rollback() -> Result<()> {
+        let dir = crate::webdav::tests::Sandbox::new();
+        let rollback = dir.0.join("data-123.db");
+        let failure = |outcome| rollback_error(anyhow::anyhow!("提交错误"), outcome, &rollback);
+        let missing = failure(recover_pending(&dir.0));
+        assert!(missing.is::<UnconfirmedRecovery>());
+        assert!(format!("{missing:#}").contains("恢复记录缺失"));
+        assert!(!format!("{missing:#}").contains("已回滚"));
+        let failed = failure(Err(anyhow::anyhow!("读取错误")));
+        let message = format!("{failed:#}");
+        assert!(failed.is::<UnconfirmedRecovery>());
+        assert!(message.contains("提交错误") && message.contains("读取错误") && message.contains("data-123.db"));
+        let completed = failure(Ok(true));
+        assert!(!completed.is::<UnconfirmedRecovery>() && completed.to_string().contains("已回滚"));
+        assert!(ensure_no_pending(Path::new("invalid\0dir")).is_err());
+        fs::write(dir.0.join(JOURNAL), b"invalid")?;
+        assert!(ensure_no_pending(&dir.0).is_err());
+        assert!(recover_pending(&dir.0).is_err());
+        assert_eq!(fs::read(dir.0.join(JOURNAL))?, b"invalid");
+        Ok(())
     }
 }

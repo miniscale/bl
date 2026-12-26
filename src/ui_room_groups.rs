@@ -60,13 +60,14 @@ fn existing_groups(names: Rc<BTreeSet<String>>, input: Entity<InputState>) -> im
 }
 
 // 先完成单行与字符数校验再改偏好，错误不会留下半份修改；全部清空且不置顶时移除冗余条目。
+// 返回该房间是否进出当前分组筛选范围，单改备注无需重算侧栏数量。
 fn set_label(
     prefs: &mut Preferences,
     room: u64,
     group: &str,
     note: &str,
     pinned: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let group = group.trim();
     let note = note.trim();
     ensure!(group.chars().count() <= 16, "分组名称最多 16 个字");
@@ -75,6 +76,7 @@ fn set_label(
         !group.contains(char::is_control) && !note.contains(char::is_control),
         "分组和备注请使用单行文字"
     );
+    let matched = prefs.matches_group(room);
     if group.is_empty() && note.is_empty() && !pinned {
         prefs.room_labels.remove(&room);
     } else {
@@ -87,7 +89,7 @@ fn set_label(
             },
         );
     }
-    Ok(())
+    Ok(matched != prefs.matches_group(room))
 }
 
 impl LotteryApp {
@@ -299,7 +301,7 @@ impl LotteryApp {
     ) -> Result<()> {
         ensure!(self.config.rooms.contains(&room), "房间已移除");
         let mut next = self.ui_preferences.clone();
-        set_label(&mut next, room, group, note, pinned)?;
+        let group_match_changed = set_label(&mut next, room, group, note, pinned)?;
         if !self.preview {
             next.save(&store::dir())?;
         }
@@ -314,6 +316,12 @@ impl LotteryApp {
                 .scroll_to_item_strict(0, ScrollStrategy::Top);
         }
         self.ui_preferences = next;
+        self.room_rows_cache = None;
+        if group_match_changed && self.page != Page::Dashboard {
+            // 本地标记不会改变监控快照版本，勋章页也要让下一次刷新重算侧栏。
+            self.last_rooms_revision = None;
+            self.last_refresh = None;
+        }
         self.prune_room_batch_selection();
         self.preference_write = Default::default();
         Ok(())
@@ -326,6 +334,29 @@ mod tests {
         group_names, group_rows, set_label, BTreeSet, Preferences, RoomGroup, RoomSnapshot,
     };
     use crate::room_filter::Live;
+
+    #[test]
+    fn label_edits_signal_paused_sidebar_group_changes() {
+        let mut prefs = Preferences {
+            room_group: Some(RoomGroup::Pinned),
+            ..Default::default()
+        };
+        prefs.room_filter.connection = Some(crate::room_filter::Connection::Paused);
+        let count = |prefs: &Preferences| {
+            let ids = [12, 24].into_iter().filter(|&id| prefs.matches_group(id));
+            prefs.room_filter.count_configured(ids, &[], false, "")
+        };
+        assert_eq!(count(&prefs), 0);
+        assert!(set_label(&mut prefs, 12, "常看", "", true).unwrap());
+        assert_eq!(count(&prefs), 1);
+        assert!(!set_label(&mut prefs, 12, "常看", "备注", true).unwrap());
+        assert!(set_label(&mut prefs, 12, "常看", "", false).unwrap());
+        assert_eq!(count(&prefs), 0);
+        prefs.room_group = Some(RoomGroup::Named("常看".into()));
+        assert_eq!(count(&prefs), 1);
+        assert!(set_label(&mut prefs, 12, "", "", false).unwrap());
+        assert_eq!(count(&prefs), 0);
+    }
 
     #[test]
     fn grouping_preserves_snapshot_identity_and_existing_filters() {

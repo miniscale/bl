@@ -72,6 +72,13 @@ impl Data {
         let result = Self { records: records.into_values().collect(), claims: claims.into_values().collect(), choices: choices.into_iter().collect() };
         result.validate()?; Ok(result)
     }
+    /// 仅在发布去重后的同步合并结果前预检；不限制本地导出、归档或后续补充冲突决定。
+    pub(crate) fn validate_for_publish(&self) -> Result<()> {
+        let records = select_variants(None, "record", self.records.iter().map(|r| (Key::of(r), r)), self)?;
+        ensure!(self.claims.iter().all(|c| records.contains_key(&c.key)), "跟进没有对应业务记录，拒绝不完整同步");
+        select_variants(None, "claim", self.claims.iter().map(|c| (c.key.clone(), c)), self)?;
+        Ok(())
+    }
 }
 const SYNC_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sync_variants(domain TEXT NOT NULL,key TEXT NOT NULL,hash TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(domain,key,hash)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS sync_variants_by_key ON sync_variants(key,domain,hash);
@@ -291,11 +298,14 @@ fn choices_for(data:&Data,id:&str,a:&str,b:&str)->Option<String> {
     let choices:BTreeSet<_> = data.choices.iter().filter(|c|c.id==id && !replaced.contains(&c.event) && (c.chosen==a || c.chosen==b)).map(|c|c.chosen.clone()).collect();
     (choices.len()==1).then(||choices.into_iter().next().unwrap())
 }
-fn preserve_variants<T:Serialize + Clone>(db:&Connection, domain:&str, values:impl Iterator<Item=(Key,T)>, data:&Data)->Result<BTreeMap<Key,T>> {
+// 发布预检与本机应用共用每键版本、每域冲突对预算及因果决定规则；仅后者写入事务。
+fn select_variants<T:Serialize + Clone>(db:Option<&Connection>, domain:&str, values:impl Iterator<Item=(Key,T)>, data:&Data)->Result<BTreeMap<Key,T>> {
     let mut groups:BTreeMap<Key,BTreeMap<String,T>>=BTreeMap::new();
     for (key,value) in values {
         let bytes=canonical(&value)?; let h=hash(&bytes)?;
-        db.execute("INSERT OR IGNORE INTO sync_variants(domain,key,hash,payload) VALUES(?,?,?,?)",params![domain,serde_json::to_string(&key)?,h,std::str::from_utf8(&bytes)?])?;
+        if let Some(db)=db {
+            db.execute("INSERT OR IGNORE INTO sync_variants(domain,key,hash,payload) VALUES(?,?,?,?)",params![domain,serde_json::to_string(&key)?,h,std::str::from_utf8(&bytes)?])?;
+        }
         groups.entry(key).or_default().insert(h,value);
     }
     let mut chosen=BTreeMap::new();let mut pair_budget=0usize;
@@ -304,16 +314,27 @@ fn preserve_variants<T:Serialize + Clone>(db:&Connection, domain:&str, values:im
         ensure!(all.len() <= 256,"同一业务键历史版本超过256，请先保留完整副本并处理历史归档");
         pair_budget=pair_budget.checked_add(all.len()*all.len().saturating_sub(1)/2).context("同步冲突数量溢出")?;
         ensure!(pair_budget<=MAX_ROWS,"同步冲突历史超过10万项，请先保留副本并处理历史归档");
+        // 预检只需知道业务键是否存在。总版本数未超候选上限时无需枚举冲突。
+        const MAX_CANDIDATES:usize=64;
+        if db.is_none() && all.len()<=MAX_CANDIDATES {
+            chosen.insert(key,variants[all[0]].clone());
+            continue;
+        }
         let mut candidates: BTreeSet<String> = variants.keys().cloned().collect();
         for i in 0..all.len() { for j in i+1..all.len() {
             let (a,b)=(all[i],all[j]); let id=conflict_id(domain,&key,a,b)?;
             let decided=choices_for(data,&id,a,b);
             if let Some(winner)=&decided { candidates.remove(if winner==a {b} else {a}); }
-            db.execute("INSERT INTO sync_conflicts(id,domain,key,left_hash,left_payload,right_hash,right_payload,resolved) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET resolved=excluded.resolved",params![id,domain,serde_json::to_string(&key)?,a,serde_json::to_string(&variants[a])?,b,serde_json::to_string(&variants[b])?,decided.is_some()])?;
+            if let Some(db)=db {
+                db.execute("INSERT INTO sync_conflicts(id,domain,key,left_hash,left_payload,right_hash,right_payload,resolved) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET resolved=excluded.resolved",params![id,domain,serde_json::to_string(&key)?,a,serde_json::to_string(&variants[a])?,b,serde_json::to_string(&variants[b])?,decided.is_some()])?;
+            }
         }}
         // 互相矛盾的跨设备决定不以时钟选择：保留可见冲突并选稳定摘要。
-        if candidates.is_empty() { candidates=variants.keys().cloned().collect(); db.execute("UPDATE sync_conflicts SET resolved=0 WHERE domain=? AND key=?",params![domain,serde_json::to_string(&key)?])?; }
-        ensure!(candidates.len()<=64,"同一业务键未解决版本超过64；本次未应用，请先在冲突列表明确解决已有冲突后重试");
+        if candidates.is_empty() {
+            candidates=variants.keys().cloned().collect();
+            if let Some(db)=db { db.execute("UPDATE sync_conflicts SET resolved=0 WHERE domain=? AND key=?",params![domain,serde_json::to_string(&key)?])?; }
+        }
+        ensure!(candidates.len()<=MAX_CANDIDATES,"同一业务键未解决版本超过{MAX_CANDIDATES}；本次未应用，请先在冲突列表明确解决已有冲突后重试");
         let best = candidates.into_iter().max_by_key(|h| {
             let value=serde_json::to_value(&variants[h]).unwrap_or_default();
             let status=value.get("status").and_then(|v|v.as_str()).unwrap_or("");
@@ -331,8 +352,8 @@ fn apply_tx(db:&Connection, data:&Data, medals:Option<&Json>, fail_after:Option<
     for row in &merged.records {if !is_suppressed(db,&Key::of(row))? {records_input.push(row.clone());}}
     let mut claims_input=Vec::new();
     for claim in &merged.claims {if !is_suppressed(db,&claim.key)? {claims_input.push(claim.clone());}}
-    let records=preserve_variants(db,"record",records_input.into_iter().map(|r|(Key::of(&r),r)),&merged)?;
-    let claims=preserve_variants(db,"claim",claims_input.into_iter().map(|c|(c.key.clone(),c)),&merged)?;
+    let records=select_variants(Some(db),"record",records_input.into_iter().map(|r|(Key::of(&r),r)),&merged)?;
+    let claims=select_variants(Some(db),"claim",claims_input.into_iter().map(|c|(c.key.clone(),c)),&merged)?;
     for choice in &merged.choices { db.execute("INSERT OR IGNORE INTO sync_choices VALUES(?,?,?,?)",params![choice.id,choice.chosen,choice.event,serde_json::to_string(&choice.supersedes)?])?; }
     // 决定没有对应冲突行时已失去业务含义；清理它也避免抑制后的孤立决定占满上限。
     prune_orphan_choices(db)?;
@@ -543,3 +564,29 @@ fn import_medals(db:&Connection,v:&Json)->Result<()> {
 #[cfg(test)]
 #[path="backup_sync_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn backup_sync_publish_preflight_counts_distinct_unresolved_versions_and_pair_budget() -> Result<()> {
+    let record = Record {
+        uid: 1, room: 2, kind: "red".into(), id: 3, title: "奖品".into(),
+        status: "win".into(), detail: String::new(), end: 1, updated: 2, info: Default::default(),
+    };
+    let key = Key::of(&record);
+    let claims: Vec<_> = (0..257).map(|n| ClaimRow { key: key.clone(), stage: 2, note: n.to_string() }).collect();
+    let mut data = Data { records: vec![record.clone()], claims: claims[..65].to_vec(), ..Default::default() };
+    assert!(data.validate_for_publish().unwrap_err().to_string().contains("超过64"));
+    let mut pair = [hash(&canonical(&claims[0])?)?, hash(&canonical(&claims[1])?)?];
+    pair.sort();
+    let id = conflict_id("claim", &key, &pair[0], &pair[1])?;
+    data.choices.push(Choice::decision(id, pair[0].clone(), &[])?);
+    data.validate_for_publish()?;
+    data.claims = claims;
+    assert!(data.validate_for_publish().unwrap_err().to_string().contains("超过256"));
+    let mut many = Data::default();
+    for id in 0..50 {
+        for updated in 0..64 { many.records.push(Record { id, updated, ..record.clone() }); }
+    }
+    assert!(many.validate_for_publish().unwrap_err().to_string().contains("超过10万"));
+    Ok(())
+}

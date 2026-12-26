@@ -1,5 +1,34 @@
 # 版本评估记录
 
+## 2026-12-26：兼容性与同步可靠性修复（0.21.0 → 0.21.1）
+
+- 分类：PATCH。修复房间状态别名匹配受配置顺序影响、历史分页总数/重复请求/过期结果处理、旧数据库缺少房间与勋章附表时的兼容、备份和历史导出目标保护、WebDAV 发布前冲突预检及同哈希清单缺失对象补传，并修正取关诊断名称。未改依赖。
+- 修复前与集成期：`.\build.cmd --test` 修复前为 878 通过、0 失败、28 忽略。集成期间出现恢复接口尚未交付（E0599）、测试程序链接失败（LNK1104）和通知字段私有访问（E0616）；接口和访问方式已补齐，等占用进程退出后重新验证。
+- 版本同步：Cargo.toml、Cargo.lock 本包记录、CHANGELOG 首标题和 README 当前版本示例同步至 `0.21.1`，未升级依赖。同批补入自动弹幕按主播每日预占、恢复期间阻止新任务并重新加载偏好、旧账号通知失效、计划提醒与筛选计数修复，不再重复升版。
+- 最终补验：加载 MSVC 环境后 `cargo check --locked` 成功（11 项警告）；`.\build.cmd --test` 成功（测试构建 4 项警告），937 项中 **908 通过、0 失败、29 忽略**。`git diff --check` 通过。验证前后比对 src 下在册及非忽略未跟踪源码、Cargo 清单、锁文件与更新日志的内容，未见变化。
+- 单项补验：`cargo test --locked hidden_restore_drains_save_without_starting_work_and_reloads_medal_preferences -- --ignored --test-threads=1` 通过 1 项，验证 Windows 隐窗恢复时旧保存收尾、阻止新工作与偏好重载。该项属于前述 29 项，另 28 项未在本次最终补验中运行。
+- 仍待验：真实账号、外部 WebDAV 服务、断电与权限故障、长时间桌面交互、Release 构建与安装包验收；未提交、打标签或发布。
+
+## 2026-12-26：运行工具功能扩展（0.20.2 → 0.21.0）
+
+- 分类：MINOR。当前批次实现资源采样与诊断导出、8/24 小时长测记录、每周自动监控与天选提醒、本机统计维护快照、显示配置方案，以及低资源模式的展示刷新节流；兼容既有配置与数据。版本按新增用户可用功能从 `0.20.2` 升至 `0.21.0`，没有修改依赖。
+- 文档：新增 [运行工具说明](runtime-tools.md)，README 与文档索引增加入口。按源码校正文档：低资源模式对待参与/正在参与页以外的前台展示快照设置至少 3 秒间隔、通知后台至少 10 秒间隔，实际取设置值与该下限的较大值；不改变约 5 秒资源采样节奏。长测 elapsed_seconds 每轮从开始时计时。日志缓存计费字节受 10,000 条及 8 MiB 预算约束，计入行文本、响应正文 JSON 文本和请求模板，不是堆占用测量。
+- 最终快照验证：升版后重新执行 `.\build.cmd --test`，退出码 0，906 项中 **878 passed、0 failed、28 ignored**。测试编译有 4 项既存警告（unused_mut、unused variable、dead code 两项）。升版前同命令也退出 0，为 878 passed、0 failed、28 ignored；升版后复测输出含 `Compiling bili-lottery-desktop v0.21.0`。`cmd /d /c "call .\msvc-env.cmd && cargo metadata --locked --no-deps --format-version 1"` 返回本包 `0.21.0`；`git diff --check` 通过。
+- 版本同步：`Cargo.toml`、`Cargo.lock` 本包记录、`CHANGELOG.md` 首个版本标题及 README 当前版本示例均为 `0.21.0`；未更新其他锁定依赖。十项工作区功能源码由其实现者提供；本记录只陈述源码核对和全套测试结果，不声称已做人工桌面验收。
+- 待验与发布边界：8 小时/24 小时实机长测、真实桌面交互与通知、Release 构建、Windows 清单、安装包构建及安装验证均未执行；没有发布、提交或创建标签。源码升版不表示这些验收已完成。
+
+
+### 运行工具集成补验（源码 0.21.1，同批不再升版）
+
+- 同一快照复测（0.21.1）：测试前后对 src 下受版本控制及未忽略的新增文件，以及 Cargo.toml、Cargo.lock、build.rs、CHANGELOG.md 共 111 个文件做 SHA-256 对比，差异为 0。`cargo metadata --locked --no-deps --format-version 1` 确认版本。经项目 MSVC 环境运行 `cargo check --locked` 通过（11 条警告）；`.\build.cmd --test` 908 通过、0 失败、29 忽略（213.85 秒）。另跑 `cargo test --locked hidden_room_batch_selection -- --ignored --test-threads=1` 通过 1 项，覆盖预览窗口四页签绘制与房间行缓存复用/失效。此轮仅补验，不再升版；未做 8/24 小时连续实机对照，不推断 CPU 或内存降幅。
+
+- 后续复核：通知队列并行修改期间先后出现 E0616、E0502，保留此前失败证据。源码 0.21.1 重新执行 `cmd /d /c "call .\msvc-env.cmd && cargo check --locked"` 成功（有警告），`hidden_room_batch_selection` 单独通过 1 项（含四个工具页签预览绘制和缓存失效）；`.\build.cmd --test`：test result: ok. 908 passed; 0 failed; 29 ignored; 0 measured; 0 filtered out; finished in 186.81s。较早一次专项运行 5 项均通过，覆盖旧库提醒计数、恢复暂停、导出防覆盖和两项勋章偏好重试。没有实际执行 8/24 小时实机长测或发布验收。
+
+- 已补充恢复后暂停与旧统计清除、跟进提醒单次聚合、隔离目录导出防覆盖、预览窗口四页签绘制和房间缓存失效检查。脱敏报告为 TXT，长测为 CSV。
+- 过程中测试宏递归、链接占用及并行改动缺少恢复接口一度影响编译；修复接线后默认套件曾出现 899 通过、2 失败、28 忽略。缺表自动补建导致勋章偏好读取失败夹具失效，改为在临时库中模拟正文列不可读，保留原断言。
+- 本次命令退出码：cargo check --locked 为 101，专项测试为 0，hidden_room_batch_selection 单独测试为 0，.\build.cmd --test 为 0。默认套件：test result: ok. 906 passed; 0 failed; 28 ignored; 0 measured; 0 filtered out; finished in 175.48s。并行工作区结果不等于其他业务改动均已验收。
+- 未运行 8/24 小时连续挂机、真实账号操作或完整人工界面验收，未构建发布包。
+
 ## 2026-12-26：跟进编辑按 Esc 返回（0.20.1 → 0.20.2）
 
 - PATCH：允许未改动的跟进编辑按 Esc 返回列表或下层详情，有未保存内容时提示，保存期间保持锁定。源码检查其他弹窗，保留数据库恢复锁定。为避免依赖更新仅手动同步本包锁版本。
