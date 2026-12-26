@@ -303,12 +303,14 @@ fn hidden_room_batch_selection() {
                             });
                             window.refresh();
                             window.draw(cx).clear(cx);
-                            for tab in 0..11 {
+                            for tab in 0..=super::maintenance::TAB {
                                 app.update(cx, |ui, cx| {
                                     ui.tools_tab = tab;
                                     ui.navigate(Page::Tools, window, cx);
                                     ui.tick_automation(cx);
                                     ui.tick_resources(cx);
+                                    ui.tick_system(cx);
+                                    ui.tick_desktop(window, cx);
                                     ui.tick_connections(cx);
                                     ui.tick_performance();
                                     assert_eq!(ui.in_standby(), tab == 5);

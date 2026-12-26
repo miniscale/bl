@@ -230,6 +230,7 @@ impl LotteryApp {
             if self.dirty || self.json_dirty {
                 tip.push_str(" · 有未保存修改");
             }
+            self.desktop.set_summary(&tip);
             tray.set_status(
                 &tip,
                 active,

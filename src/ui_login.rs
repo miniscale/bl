@@ -19,6 +19,7 @@ pub(super) struct Health {
     pub(super) expired: bool,
     pub(super) message: String,
     pub(super) checking: Option<Receiver<Result<String>>>,
+    pub(super) last_result: Option<system::LoginResult>,
     recheck_pending: bool,
     verify_failures: u32,
     retry_at: Option<Instant>,
@@ -80,6 +81,7 @@ impl Health {
         }
         match result {
             Ok(name) => {
+                self.last_result = Some(system::LoginResult::Verified);
                 // 成功只了结此前的待办；结果产生后新到的报错仍需下一轮核对。
                 self.recheck_pending = fresh_pending || unverified;
                 self.verify_failures = 0;
@@ -87,6 +89,7 @@ impl Health {
                 self.message = format!("已登录 · {name}");
             }
             Err(_) => {
+                self.last_result = Some(system::LoginResult::Unavailable);
                 self.recheck_pending |= fresh_pending;
                 if !(self.recheck_pending || unverified) {
                     self.verify_failures = 0;
@@ -182,10 +185,12 @@ impl LotteryApp {
         let api = match self.account_client.saved_api() {
             Ok(Some(api)) => api,
             Ok(None) => {
+                self.health.last_result = Some(system::LoginResult::Missing);
                 self.health.message = "尚未保存账号".into();
                 return;
             }
             Err(_) => {
+                self.health.last_result = Some(system::LoginResult::Unreadable);
                 self.health.message = "无法读取账号，请检查 Windows 用户或重新登录".into();
                 return;
             }

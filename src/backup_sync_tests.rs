@@ -102,6 +102,26 @@ fn backup_sync_sha256_canonical_gzip_vectors_and_bounded_decode(){
     assert!(bundle::expand(&compressed[..compressed.len()-2],3).is_err());
 }
 #[test]
+fn backup_sync_does_not_export_or_replace_local_hotkeys() {
+    let src = setup();
+    let dst = setup();
+    let mut prefs = crate::ui_layout::Preferences::default();
+    prefs.desktop_hotkeys = [true, false];
+    prefs.sidebar_collapsed = true;
+    prefs.save(&src.0).unwrap();
+    let options = bundle::Options { records:false, medals:false, configuration:false, preferences:true };
+    let loaded = bundle::capture(&src.0, &options).unwrap();
+    assert!(loaded.values["preferences"].get("desktop_hotkeys").is_none());
+    prefs.desktop_hotkeys = [false, true];
+    prefs.sidebar_collapsed = false;
+    prefs.save(&dst.0).unwrap();
+    bundle::apply(&dst.0, &loaded).unwrap();
+    let local = crate::ui_layout::Preferences::load(&dst.0).unwrap();
+    assert_eq!(local.desktop_hotkeys, [false, true]);
+    assert!(local.sidebar_collapsed);
+}
+
+#[test]
 fn backup_sync_selected_bundle_roundtrip_excludes_credentials_and_omitted_components(){
     let dir=setup();let mut db=crate::database::open(&dir.0).unwrap();crate::database::save(&mut db,&[row(7,1,"win")]).unwrap();drop(db);
     fs::write(dir.0.join("session.dpapi"),b"private-cookie-marker").unwrap();

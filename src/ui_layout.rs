@@ -265,6 +265,8 @@ impl DashboardLayout {
 pub struct Preferences {
     // 侧栏、页面模式、筛选与房间标记共用一个本地偏好文件，与 Config 的草稿/保存流程独立。
     pub sidebar_collapsed: bool,
+    // 顺序固定为唤回主窗口、切换悬浮窗；旧偏好未指定时不占用任何系统热键。
+    pub desktop_hotkeys: [bool; 2],
     pub dashboard: DashboardLayout,
     pub pending: ViewMode,
     pub active: ViewMode,
@@ -286,6 +288,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             sidebar_collapsed: false,
+            desktop_hotkeys: [false; 2],
             dashboard: Default::default(),
             pending: ViewMode::List,
             active: ViewMode::List,
@@ -425,6 +428,7 @@ mod tests {
         );
         let preferences = Preferences {
             sidebar_collapsed: true,
+            desktop_hotkeys: [true, false],
             pending: ViewMode::Cards,
             active: ViewMode::List,
             medals: ViewMode::List,

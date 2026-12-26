@@ -8,11 +8,12 @@ use anyhow::{ensure, Result};
 use gpui_kit::{
     component::{
         button::{Button, ButtonVariants},
+        input::{Input, InputState},
         Disableable, Sizable,
     },
     div,
     prelude::*,
-    Context, Div, Window,
+    Context, Div, Entity, Window,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -73,7 +74,7 @@ impl DisplayValues {
         ensure!(checked == next, "设置超出范围或当前配置需先校正");
         Ok(next)
     }
-    fn summary(&self) -> String {
+    fn fields(&self) -> [(&'static str, String); 9] {
         let theme = match self.theme_mode.as_str() {
             "dark" => "深色",
             "light" => "浅色",
@@ -89,7 +90,32 @@ impl DisplayValues {
         } else {
             "不跟随"
         };
-        format!("{} · {} · {} px · {} · 卡片间距 {} px · 历史 {} 条/页 · 刷新 {} 秒 · 日志 {} 条/页 · 日志{}",theme,self.accent_color,self.ui_font_size,layout,self.record_card_gap,self.history_display_limit,self.ui_refresh_seconds,self.log_page_size,scroll)
+        [
+            ("主题", theme.into()),
+            ("强调色", self.accent_color.clone()),
+            ("字号", format!("{} px", self.ui_font_size)),
+            ("布局", layout.into()),
+            ("卡片间距", format!("{} px", self.record_card_gap)),
+            ("历史记录", format!("{} 条/页", self.history_display_limit)),
+            ("刷新间隔", format!("{} 秒", self.ui_refresh_seconds)),
+            ("日志", format!("{} 条/页", self.log_page_size)),
+            ("日志滚动", scroll.into()),
+        ]
+    }
+    fn summary(&self) -> String {
+        self.fields()
+            .into_iter()
+            .map(|(name, value)| format!("{name} {value}"))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+    fn differences(&self, target: &Self) -> Vec<String> {
+        self.fields()
+            .into_iter()
+            .zip(target.fields())
+            .filter(|((_, from), (_, to))| from != to)
+            .map(|((name, from), (_, to))| format!("{name}：{from} → {to}"))
+            .collect()
     }
 }
 
@@ -131,6 +157,7 @@ impl ProfileFile {
 pub(super) struct Profiles {
     items: Vec<Profile>,
     selected: Option<usize>,
+    new_name: Option<Entity<InputState>>,
     deleting: bool,
     loaded: bool,
     error: Option<String>,
@@ -143,6 +170,7 @@ impl Profiles {
                 self.items = items;
                 self.error = None;
                 self.selected = None;
+                self.new_name = None;
                 self.deleting = false;
                 self.notice = None;
             }
@@ -166,8 +194,35 @@ impl Profiles {
         store::atomic_write(path, &bytes)?;
         self.items = validated;
         self.selected = selection;
+        self.new_name = None;
         self.deleting = false;
         Ok(())
+    }
+    // 复制的是预览中的已保存值，不是主窗口当前配置。所有写入仍经 commit 复核磁盘快照。
+    fn name_selected(&mut self, path: &Path, i: usize, input: &str, copy: bool) -> Result<()> {
+        ensure!(
+            self.selected == Some(i) && !self.deleting && i < self.items.len(),
+            "请先预览方案"
+        );
+        let name = input.trim();
+        ensure!(
+            !name.is_empty() && name.chars().count() <= 32 && !input.chars().any(char::is_control),
+            "请输入 1–32 个字符的名称，不能包含控制字符"
+        );
+        ensure!(
+            !self.items.iter().any(|p| p.name.trim() == name),
+            "方案名称已存在，请换一个名称"
+        );
+        let mut next = self.items.clone();
+        let selection = if copy {
+            ensure!(next.len() < LIMIT, "最多保存 {LIMIT} 套方案");
+            next.push(next[i].clone());
+            next.len() - 1
+        } else {
+            i
+        };
+        next[selection].name = name.into();
+        self.commit(path, next, Some(selection))
     }
     fn change(&mut self, current: &Config, delete: bool) -> Result<()> {
         let mut next = self.items.clone();
@@ -218,6 +273,26 @@ impl LotteryApp {
         });
         cx.notify();
     }
+    fn name_profile(&mut self, i: usize, copy: bool, cx: &mut Context<Self>) {
+        if self.profiles_blocked() || self.profiles.selected != Some(i) {
+            return;
+        }
+        let Some(input) = &self.profiles.new_name else {
+            return;
+        };
+        let name = input.read(cx).value().to_string();
+        self.profiles.notice = Some(
+            match self
+                .profiles
+                .name_selected(&store::dir().join(FILE), i, &name, copy)
+            {
+                Ok(()) if copy => "已复制所选方案，当前设置未变。".into(),
+                Ok(()) => "方案已重命名。".into(),
+                Err(e) => format!("操作失败：{e:#}"),
+            },
+        );
+        cx.notify();
+    }
     fn apply_profile(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.profiles_blocked() || self.profiles.selected != Some(i) || self.profiles.deleting {
             return;
@@ -225,17 +300,20 @@ impl LotteryApp {
         let Some(item) = self.profiles.items.get(i).cloned() else {
             return;
         };
-        let result = item
-            .values
-            .merge(&self.config)
-            .and_then(|next| self.persist(next, window, cx));
+        let result = (|| {
+            ensure!(
+                ProfileFile::load(&store::dir().join(FILE))? == self.profiles.items,
+                "磁盘方案已变化，请重读后再试"
+            );
+            self.persist(item.values.merge(&self.config)?, window, cx)
+        })();
         if result.is_ok() {
             self.sync_editors(window, cx);
         }
         self.profiles.notice = None;
         self.report(result, format!("已切换到「{}」", item.name), cx);
     }
-    pub(super) fn profiles_view(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn profiles_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = Palette::new(cx);
         let mut body = div()
             .flex()
@@ -294,6 +372,9 @@ impl LotteryApp {
                     .small()
                     .toggled(self.profiles.selected == Some(i))
                     .on_click(cx.listener(move |ui, _, _, cx| {
+                        if ui.profiles.selected != Some(i) {
+                            ui.profiles.new_name = None;
+                        }
                         ui.profiles.selected = Some(i);
                         ui.profiles.deleting = false;
                         ui.profiles.notice = None;
@@ -347,16 +428,57 @@ impl LotteryApp {
                     })),
             );
         }
-        body.child(
-            p.panel_frame(div().flex().flex_col().p_3().gap_2())
+        let differences = current.differences(&item.values);
+        let mut preview = p
+            .panel_frame(div().flex().flex_col().p_3().gap_2())
+            .child(text(format!("{}：{}", item.name, item.values.summary())).text_sm())
+            .child(
+                text(if differences.is_empty() {
+                    "所有显示偏好与当前设置相同。".into()
+                } else {
+                    format!("切换将修改 {} 项（当前 → 方案）", differences.len())
+                })
+                .text_sm()
+                .text_color(p.muted),
+            );
+        for difference in differences {
+            preview = preview.child(text(difference).text_sm());
+        }
+        if !deleting {
+            let input = self.profiles.new_name.get_or_insert_with(|| {
+                cx.new(|cx| InputState::new(window, cx).placeholder("输入新名称（最多 32 字）"))
+            });
+            preview = preview
                 .child(
-                    text(format!("当前：{}", current.summary()))
-                        .text_sm()
-                        .text_color(p.muted),
+                    Input::new(input)
+                        .aria_label("重命名或复制方案的新名称")
+                        .disabled(blocked),
                 )
-                .child(text(format!("{}：{}", item.name, item.values.summary())).text_sm())
-                .child(actions),
-        )
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            Button::new(("profile-rename", i))
+                                .small()
+                                .label("重命名")
+                                .disabled(blocked)
+                                .on_click(
+                                    cx.listener(move |ui, _, _, cx| ui.name_profile(i, false, cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new(("profile-copy", i))
+                                .small()
+                                .label("复制为新方案")
+                                .disabled(blocked || self.profiles.items.len() >= LIMIT)
+                                .on_click(
+                                    cx.listener(move |ui, _, _, cx| ui.name_profile(i, true, cx)),
+                                ),
+                        ),
+                );
+        }
+        body.child(preview.child(actions))
     }
 }
 
@@ -410,6 +532,58 @@ mod tests {
         let mut bad = sample();
         bad.values.ui_font_size = 0;
         assert!(bad.values.merge(&Config::default()).is_err());
+    }
+    #[test]
+    fn preview_only_lists_changed_display_values_in_switch_direction() {
+        let current = sample().values;
+        assert!(current.differences(&current).is_empty());
+        let mut target = current.clone();
+        target.ui_font_size += 1;
+        target.log_auto_scroll = !target.log_auto_scroll;
+        let diff = current.differences(&target);
+        assert_eq!(diff.len(), 2);
+        assert_eq!(
+            diff[0],
+            format!(
+                "字号：{} px → {} px",
+                current.ui_font_size, target.ui_font_size
+            )
+        );
+        assert!(diff[1].starts_with("日志滚动："));
+    }
+    #[test]
+    fn rename_and_copy_use_selected_values_and_fail_closed_on_invalid_or_stale_input() {
+        let dir = std::env::temp_dir().join(format!("ui-profiles-copy-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("profiles.json");
+        let mut profiles = Profiles {
+            loaded: true,
+            ..Default::default()
+        };
+        let mut original = sample();
+        original.values.ui_font_size = 18;
+        profiles
+            .commit(&path, vec![original.clone()], Some(0))
+            .unwrap();
+        for bad in ["", "  ", " 夜间 ", "新\n名", &"字".repeat(33)] {
+            assert!(profiles.name_selected(&path, 0, bad, true).is_err());
+        }
+        profiles.name_selected(&path, 0, "  备用  ", true).unwrap();
+        assert_eq!(profiles.selected, Some(1));
+        assert!(profiles.items[0] == original);
+        assert_eq!(profiles.items[1].name, "备用");
+        assert!(profiles.items[1].values == original.values);
+        assert!(profiles.name_selected(&path, 0, "过时", false).is_err());
+        profiles.name_selected(&path, 1, "副本", false).unwrap();
+        let saved = ProfileFile::load(&path).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[1].name, "副本");
+        std::fs::write(&path, b"broken").unwrap();
+        assert!(profiles.name_selected(&path, 1, "不能覆盖", false).is_err());
+        assert!(profiles.items == saved);
+        assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
     #[test]
     fn changing_disk_file_blocks_delete_and_preserves_selection() {

@@ -68,6 +68,12 @@ mod prizes;
 mod search;
 #[path = "ui_profiles.rs"]
 mod profiles;
+#[path = "ui_system.rs"]
+mod system;
+#[path = "ui_desktop.rs"]
+mod desktop;
+#[path = "ui_maintenance.rs"]
+mod maintenance;
 #[path = "tray.rs"]
 mod tray;
 #[path = "ui_view.rs"]
@@ -675,6 +681,9 @@ struct LotteryApp {
     prizes: prizes::Prizes,
     search: search::Search,
     profiles: profiles::Profiles,
+    system: system::System,
+    desktop: desktop::Desktop,
+    maintenance: maintenance::Maintenance,
     tools_tab: usize,
     tools_scroll: ScrollHandle,
     sidebar_room_count: usize,
@@ -722,11 +731,15 @@ struct LotteryApp {
 }
 
 /// 正式启动恢复配置和历史，预览仅构造内存样例；异步建窗错误在事件循环返回后上抛。
-pub fn run() -> Result<()> {
+pub fn run(location_changed: bool) -> Result<()> {
+    let mut startup = system::Startup::new(Instant::now());
     let is_preview = std::env::args().any(|argument| argument == "--preview");
     let mut recovery = recovery::Recovery::begin(is_preview);
-    let interrupted = recovery.interrupted();
-    let exit_summary = recovery.status();
+    let interrupted = recovery.interrupted() || location_changed;
+    let exit_summary = if location_changed {
+        "已切换数据目录，请核对账号和历史，防止重复参与。".to_owned()
+    } else { recovery.status() };
+    startup.mark("恢复与启动准备");
     let mut log_worker = None;
     let (config, shared, mut initial_feedback) = if is_preview {
         preview::sample()
@@ -750,6 +763,7 @@ pub fn run() -> Result<()> {
         }
         (config, shared, None)
     };
+    startup.mark("配置、缓存与日志");
     // 登录时按已保存开关对计划任务做收敛：关闭时也禁用已归属任务并清理自有旧 Run 项。
     // Run 项启动管理员程序会触发 UAC；真正登录启动由当前用户的最高权限交互任务执行。
     if !is_preview {
@@ -757,6 +771,7 @@ pub fn run() -> Result<()> {
             initial_feedback = Some(format!("同步 Windows 登录启动任务失败：{error:#}"));
         }
     }
+    startup.mark("登录启动任务");
     if interrupted {
         let mut message = format!("{exit_summary} 本次启动保持暂停，请核对运行工具中的恢复摘要。");
         if let Some(previous) = initial_feedback.take() {
@@ -770,6 +785,7 @@ pub fn run() -> Result<()> {
     } else {
         Some(tray::Tray::new()?)
     };
+    startup.mark("托盘准备");
     // 初始化/迁移失败时必须让用户看见错误，不可把它藏在托盘。
     let start_hidden =
         !is_preview && tray.is_some() && config.start_to_tray && initial_feedback.is_none();
@@ -838,6 +854,8 @@ pub fn run() -> Result<()> {
                         );
                         // 初始化回调尚未返回，异步账本结果和第一轮定时器均不能先于此处执行。
                         ui.exit_summary = exit_summary;
+                        startup.mark("窗口与首份快照");
+                        ui.system.startup = Some(startup);
                         if interrupted {
                             ui.restore.cancel_auto_start();
                             ui.automation.hold_current_window();
@@ -1286,6 +1304,9 @@ impl LotteryApp {
             prizes: Default::default(),
             search: Default::default(),
             profiles: Default::default(),
+            system: Default::default(),
+            desktop: Default::default(),
+            maintenance: Default::default(),
             tools_tab: 0,
             tools_scroll: ScrollHandle::new(),
             sidebar_room_count: 0,
@@ -1340,6 +1361,7 @@ impl LotteryApp {
     /// 在后台恢复账本并发布首份快照，成功后将账本留给下次启动的监控线程。
     /// 是否自动启动要等回调时再判断，因为用户可能在恢复期间暂停、改配置或请求退出。
     fn restore_ledger(&self, cx: &mut Context<Self>) {
+        let ledger_started = Instant::now();
         let config = self.config.clone();
         let shared = self.shared.clone();
         let task = cx.background_executor().spawn(async move {
@@ -1354,6 +1376,11 @@ impl LotteryApp {
             let result = task.await;
             let _ = weak.update(cx, |ui, cx| {
                 let auto_start = ui.restore.finish(result.is_ok());
+                if !ui.restore_reloading {
+                    ui.system.finish_ledger(ledger_started.elapsed(), result.is_ok());
+                } else {
+                    ui.maintenance = Default::default();
+                }
                 ui.restore_summary = if result.is_ok() {
                     let view = ui.shared.lock().unwrap();
                     format!("账本载入完成 · 共 {} 条记录，其中 {} 条在内存工作集中", view.record_total, view.records.len())
@@ -2043,7 +2070,7 @@ impl LotteryApp {
         }
     }
     fn ready_to_exit(&self, cx: &App) -> bool {
-        !self.data_directory_gate(cx).blocks_exit() && !self.inbox.history_busy()
+        !self.data_directory_gate(cx).blocks_exit() && !self.inbox.history_busy() && !self.maintenance.busy()
     }
     fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restore_busy {
@@ -2178,6 +2205,7 @@ impl LotteryApp {
                 };
                 store::save_cookie(&candidate.session)?;
                 self.health = Default::default();
+                self.health.last_result = Some(system::LoginResult::Verified);
                 self.health.message = format!("已登录 · {}", candidate.label);
             } else {
                 ensure!(self.sign_in.is_none(), "请先取消当前登录");
@@ -2452,11 +2480,13 @@ impl LotteryApp {
                 }
             }
         }
+        self.tick_desktop(window, cx);
         self.sync_visibility(window, cx);
         self.tick_login(cx);
         if !self.exiting && !self.restore_busy {
             self.tick_automation(cx);
             self.tick_resources(cx);
+            self.tick_system(cx);
             self.tick_connections(cx);
             self.tick_performance();
         }

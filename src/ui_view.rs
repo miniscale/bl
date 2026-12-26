@@ -2361,6 +2361,9 @@ impl LotteryApp {
             "通知历史",
             "全局搜索",
             "工作台布局",
+            "桌面控制",
+            "系统状态",
+            "系统维护",
         ]
         .into_iter()
         .enumerate()
@@ -2388,6 +2391,9 @@ impl LotteryApp {
             8 => self.notice_history_view(window, cx),
             9 => self.search_view(window, cx),
             10 => self.dashboard_layout_view(cx),
+            11 => self.desktop_view(cx),
+            system::TAB => self.system_view(cx),
+            maintenance::TAB => self.maintenance_view(cx),
             _ => col()
                 .gap_3()
                 .child(self.performance_controls(cx))

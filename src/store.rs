@@ -11,8 +11,19 @@ use std::{
 };
 use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
 
-/// 默认使用当前用户的本地应用数据目录；环境变量缺失时回退到当前目录。
+// 仅在入口持有默认目录及目标目录的独占锁后设置一次；后台读写不会在运行期间换库。
+static ACTIVE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 pub fn dir() -> PathBuf {
+    ACTIVE.get().cloned().unwrap_or_else(default_dir)
+}
+
+pub(crate) fn select_dir(path: PathBuf) -> Result<()> {
+    ACTIVE.set(path).map_err(|_| anyhow::anyhow!("本次运行已选定数据目录"))
+}
+
+/// 默认位置始终保留单实例锁和位置记录；环境变量缺失时回退到当前目录。
+pub(crate) fn default_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
@@ -47,7 +58,7 @@ pub(crate) fn read_limited(path: &Path, limit: usize) -> Result<Option<Vec<u8>>>
     );
     Ok(Some(bytes))
 }
-fn load_from(path: PathBuf) -> Result<Config> {
+pub(crate) fn load_from(path: PathBuf) -> Result<Config> {
     let Some(data) = read_limited(&path, 2 * 1024 * 1024)? else {
         return Ok(Config::default());
     };
