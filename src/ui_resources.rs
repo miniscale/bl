@@ -1,0 +1,686 @@
+//! 工具页资源采样、长测与脱敏诊断导出。
+use super::view::{row, text};
+use super::*;
+use crate::ui_layout::Palette;
+use std::{collections::VecDeque, fs::OpenOptions, io::Write};
+
+const TREND_LIMIT: usize = 120;
+const LONG_TEST_LIMIT: usize = 24 * 60 * 60 / 5;
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+const THREAD_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Sample {
+    at_seconds: u64,
+    cpu_percent: Option<f32>,
+    memory_bytes: Option<u64>,
+    threads: Option<u32>,
+    connections: Option<u32>,
+    cache_bytes: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestDuration {
+    EightHours,
+    TwentyFourHours,
+}
+impl TestDuration {
+    fn seconds(self) -> u64 {
+        match self {
+            Self::EightHours => 8 * 3600,
+            Self::TwentyFourHours => 24 * 3600,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Resources {
+    samples: VecDeque<Sample>,
+    long_samples: VecDeque<Sample>,
+    started: Option<Instant>,
+    last_sample: Option<Instant>,
+    last_thread_sample: Option<Instant>,
+    cpu_previous: Option<(u64, Instant)>,
+    eco: bool,
+    sampling_enabled: bool,
+    test_duration: Option<TestDuration>,
+    test_started: Option<Instant>,
+    report: String,
+    feedback: String,
+}
+
+impl Resources {
+    fn test_active(&mut self, now: Instant) -> bool {
+        let Some(start) = self.test_started else {
+            return false;
+        };
+        if now.duration_since(start).as_secs()
+            < self
+                .test_duration
+                .unwrap_or(TestDuration::EightHours)
+                .seconds()
+        {
+            return true;
+        }
+        self.test_started = None;
+        self.feedback = "长测达到设定时长并自动停止。".into();
+        false
+    }
+    pub(super) fn eco(&self) -> bool {
+        self.eco
+    }
+
+    fn push(&mut self, sample: Sample, long_test: bool) {
+        push_bounded(&mut self.samples, sample.clone(), TREND_LIMIT);
+        if long_test {
+            push_bounded(&mut self.long_samples, sample, LONG_TEST_LIMIT);
+        }
+    }
+
+    fn report_text(&self, counts: (usize, usize, usize)) -> String {
+        let latest = self.samples.back();
+        let (warning, network, other) = counts;
+        format!(
+            "资源诊断报告\n采样点：{}\nCPU：{}\n内存：{}\n线程：{}\n连接：{}\n缓存：{}\n日志分类统计（仅计数）：警告 {}，网络 {}，其他 {}\n低资源模式：{}\n",
+            self.samples.len(), show_cpu(latest.and_then(|s| s.cpu_percent)),
+            latest.and_then(|s| s.memory_bytes).map(bytes).unwrap_or_else(|| "未知".into()),
+            latest.and_then(|s| s.threads).map(|v| v.to_string()).unwrap_or_else(|| "未知".into()),
+            latest.and_then(|s| s.connections).map(|v| v.to_string()).unwrap_or_else(|| "未知".into()),
+            latest.and_then(|s| s.cache_bytes).map(bytes).unwrap_or_else(|| "未知".into()),
+            warning, network, other, if self.eco { "开启" } else { "关闭" })
+    }
+
+    fn toggle_test(
+        &mut self,
+        duration: TestDuration,
+        window: &mut Window,
+        cx: &mut Context<LotteryApp>,
+    ) {
+        if self.test_started.is_some() {
+            self.test_started = None;
+            self.feedback = "长测已停止，可导出当前记录。".into();
+        } else {
+            self.test_duration = Some(duration);
+            self.test_started = Some(Instant::now());
+            self.started.get_or_insert_with(Instant::now);
+            self.last_sample = None;
+            self.cpu_previous = None;
+            self.last_thread_sample = None;
+            self.long_samples.clear();
+            self.feedback = "长测已开始；持续运行时按 5 秒间隔记录，最多保留 24 小时数据。".into();
+        }
+        window.refresh();
+        cx.notify();
+    }
+
+    fn export_long_test(
+        &mut self,
+        preview: bool,
+        window: &mut Window,
+        cx: &mut Context<LotteryApp>,
+    ) {
+        let mut out = String::from(
+            "elapsed_seconds,cpu_percent,memory_bytes,threads,connections,cache_bytes\n",
+        );
+        for s in &self.long_samples {
+            out.push_str(&format!(
+                "{},{},{},{},{},{}\n",
+                s.at_seconds,
+                opt_num(s.cpu_percent.map(|v| v as f64)),
+                opt_num(s.memory_bytes.map(|v| v as f64)),
+                opt_num(s.threads.map(|v| v as f64)),
+                opt_num(s.connections.map(|v| v as f64)),
+                opt_num(s.cache_bytes.map(|v| v as f64))
+            ));
+        }
+        self.feedback = export_text("resource-test", &out, preview)
+            .map(|path| format!("长测已导出：{}", path.display()))
+            .unwrap_or_else(|e| format!("长测导出失败：{e:#}"));
+        window.refresh();
+        cx.notify();
+    }
+
+    fn sample(&mut self, shared: &crate::model::Shared, now: Instant) {
+        let mut sample = Sample {
+            at_seconds: self
+                .test_started
+                .or(self.started)
+                .map(|s| now.duration_since(s).as_secs())
+                .unwrap_or_default(),
+            ..Sample::default()
+        };
+        sample.cpu_percent = process_cpu_percent(&mut self.cpu_previous, now);
+        let enumerate_threads = self
+            .last_thread_sample
+            .map_or(true, |last| now.duration_since(last) >= THREAD_INTERVAL);
+        let (memory, threads) = process_memory_threads(enumerate_threads);
+        sample.memory_bytes = memory;
+        sample.threads = if enumerate_threads {
+            threads
+        } else {
+            self.samples.back().and_then(|s| s.threads)
+        };
+        if enumerate_threads {
+            self.last_thread_sample = Some(now);
+        }
+        if let Ok(view) = shared.lock() {
+            sample.cache_bytes = Some(view.logs.retained_bytes() as u64);
+            sample.connections = Some(
+                view.rooms
+                    .iter()
+                    .filter(|room| room.connected)
+                    .count()
+                    .min(u32::MAX as usize) as u32,
+            );
+        }
+        let active = self.test_started.is_some();
+        self.push(sample, active);
+        self.last_sample = Some(now);
+    }
+}
+
+impl LotteryApp {
+    pub(super) fn resources_view(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let p = Palette::new(cx);
+        let resources = &mut self.resources;
+        resources.started.get_or_insert_with(Instant::now);
+        let latest = resources.samples.back();
+        let status = |name: &'static str, value: String| {
+            row()
+                .gap_2()
+                .child(text(name).text_color(p.muted))
+                .child(text(value).text_color(p.ink))
+        };
+        let test_text = if let Some(start) = resources.test_started {
+            let duration = resources
+                .test_duration
+                .unwrap_or(TestDuration::EightHours)
+                .seconds();
+            format!(
+                "长测运行中：{} / {} 小时，记录 {} 点",
+                start.elapsed().as_secs() / 3600,
+                duration / 3600,
+                resources.long_samples.len()
+            )
+        } else {
+            format!("长测已停止，保留 {} 点", resources.long_samples.len())
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(text("资源观察").text_color(p.ink))
+            .child(status("CPU", show_cpu(latest.and_then(|s| s.cpu_percent))))
+            .child(status(
+                "内存",
+                latest
+                    .and_then(|s| s.memory_bytes)
+                    .map(bytes)
+                    .unwrap_or_else(|| "未知".into()),
+            ))
+            .child(status(
+                "线程",
+                latest
+                    .and_then(|s| s.threads)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "未知".into()),
+            ))
+            .child(status(
+                "活动连接",
+                latest
+                    .and_then(|s| s.connections)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "未知".into()),
+            ))
+            .child(status(
+                "日志缓存估算",
+                latest
+                    .and_then(|s| s.cache_bytes)
+                    .map(bytes)
+                    .unwrap_or_else(|| "未知".into()),
+            ))
+            .child(text(test_text).text_color(p.muted))
+            .child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("resources-eco")
+                            .small()
+                            .label(if resources.eco {
+                                "低资源模式：开"
+                            } else {
+                                "低资源模式：关"
+                            })
+                            .on_click(cx.listener(|ui, _, window, cx| {
+                                ui.resources.eco = !ui.resources.eco;
+                                window.refresh();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("resources-sampling")
+                            .small()
+                            .label(if resources.sampling_enabled {
+                                "挂机采样：停"
+                            } else {
+                                "挂机采样：开"
+                            })
+                            .on_click(cx.listener(|ui, _, window, cx| {
+                                ui.resources.sampling_enabled = !ui.resources.sampling_enabled;
+                                window.refresh();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("resources-test-8h")
+                            .small()
+                            .label("开始/停止 8 小时长测")
+                            .on_click(cx.listener(|ui, _, window, cx| {
+                                ui.resources
+                                    .toggle_test(TestDuration::EightHours, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("resources-test-24h")
+                            .small()
+                            .label("开始/停止 24 小时长测")
+                            .on_click(cx.listener(|ui, _, window, cx| {
+                                ui.resources
+                                    .toggle_test(TestDuration::TwentyFourHours, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("resources-export-test")
+                            .small()
+                            .label("导出长测")
+                            .disabled(self.preview || resources.long_samples.is_empty())
+                            .on_click(cx.listener(|ui, _, window, cx| {
+                                ui.resources.export_long_test(ui.preview, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("resources-export-report")
+                            .small()
+                            .label("导出脱敏诊断")
+                            .disabled(self.preview)
+                            .on_click(cx.listener(|ui, _, window, cx| {
+                                let Ok(counts) = ui.shared.lock().map(|v| {
+                                    classify_events(v.logs.iter().map(|entry| entry.event))
+                                }) else {
+                                    ui.resources.feedback = "读取运行日志失败，未导出。".into();
+                                    cx.notify();
+                                    return;
+                                };
+                                let report = ui.resources.report_text(counts);
+                                ui.resources.report = report.clone();
+                                ui.resources.feedback =
+                                    export_text("diagnostic", &report, ui.preview)
+                                        .map(|path| format!("报告已导出：{}", path.display()))
+                                        .unwrap_or_else(|e| format!("报告导出失败：{e:#}"));
+                                window.refresh();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(!resources.feedback.is_empty(), |body| {
+                body.child(text(resources.feedback.clone()).text_color(p.muted))
+            })
+            .when(!resources.report.is_empty(), |body| {
+                body.child(text(resources.report.clone()).text_color(p.muted))
+            })
+    }
+
+    pub(super) fn tick_resources(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let visible = !self.ui_suspended && self.page == Page::Tools && self.tools_tab == 0;
+        let active = self.resources.test_active(now);
+        if !visible && !self.resources.sampling_enabled && !active {
+            self.resources.cpu_previous = None;
+            return;
+        }
+        if self
+            .resources
+            .last_sample
+            .map_or(false, |last| now.duration_since(last) < SAMPLE_INTERVAL)
+        {
+            return;
+        }
+        self.resources.sample(&self.shared, now);
+        if visible {
+            cx.notify();
+        }
+    }
+}
+
+fn classify_events(events: impl Iterator<Item = LogEvent>) -> (usize, usize, usize) {
+    events.fold((0, 0, 0), |(warning, network, other), event| {
+        match event.category() {
+            "警告" => (warning + 1, network, other),
+            crate::log_archive::NETWORK_CATEGORY => (warning, network + 1, other),
+            _ => (warning, network, other + 1),
+        }
+    })
+}
+fn push_bounded<T>(queue: &mut VecDeque<T>, item: T, limit: usize) {
+    if limit == 0 {
+        return;
+    }
+    if queue.len() >= limit {
+        queue.pop_front();
+    }
+    queue.push_back(item);
+}
+fn show_cpu(value: Option<f32>) -> String {
+    value
+        .map(|v| format!("{v:.1}%"))
+        .unwrap_or_else(|| "未知".into())
+}
+fn bytes(value: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut amount = value as f64;
+    let mut unit = 0;
+    while amount >= 1024.0 && unit < UNITS.len() - 1 {
+        amount /= 1024.0;
+        unit += 1;
+    }
+    format!("{amount:.1} {}", UNITS[unit])
+}
+fn opt_num(value: Option<f64>) -> String {
+    value.map(|v| format!("{v:.2}")).unwrap_or_default()
+}
+fn export_text(kind: &str, text: &str, preview: bool) -> anyhow::Result<std::path::PathBuf> {
+    anyhow::ensure!(!preview, "示例预览禁止写入数据目录");
+    export_in(&crate::store::dir().join("exports"), kind, text)
+}
+
+fn export_in(directory: &Path, kind: &str, text: &str) -> anyhow::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(directory)?;
+    let stamp = crate::model::local_time().replace(['-', ':', ' '], "");
+    for suffix in 0..10_000u32 {
+        let ext = if kind == "diagnostic" { "txt" } else { "csv" };
+        let name = if suffix == 0 {
+            format!("{kind}-{stamp}.{ext}")
+        } else {
+            format!("{kind}-{stamp}-{suffix}.{ext}")
+        };
+        let path = directory.join(name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                file.write_all(text.as_bytes())?;
+                file.sync_all()?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("同名导出文件过多")
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+#[cfg(windows)]
+impl FileTime {
+    fn ticks(self) -> u64 {
+        ((self.high as u64) << 32) | self.low as u64
+    }
+}
+#[cfg(windows)]
+#[repr(C)]
+struct ProcessMemoryCountersEx {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_usage: usize,
+}
+#[cfg(windows)]
+#[repr(C)]
+struct ThreadEntry32 {
+    size: u32,
+    usage: u32,
+    thread_id: u32,
+    owner_process_id: u32,
+    base_priority: i32,
+    delta_priority: i32,
+    flags: u32,
+}
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> isize;
+    fn GetCurrentProcessId() -> u32;
+    fn GetProcessTimes(
+        process: isize,
+        creation: *mut FileTime,
+        exit: *mut FileTime,
+        kernel: *mut FileTime,
+        user: *mut FileTime,
+    ) -> i32;
+    fn K32GetProcessMemoryInfo(
+        process: isize,
+        counters: *mut ProcessMemoryCountersEx,
+        size: u32,
+    ) -> i32;
+    fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> isize;
+    fn Thread32First(snapshot: isize, entry: *mut ThreadEntry32) -> i32;
+    fn Thread32Next(snapshot: isize, entry: *mut ThreadEntry32) -> i32;
+    fn CloseHandle(handle: isize) -> i32;
+}
+#[cfg(windows)]
+struct SnapshotHandle(isize);
+#[cfg(windows)]
+impl Drop for SnapshotHandle {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+fn cpu_percent_from_delta(
+    previous: Option<(u64, Instant)>,
+    current: (u64, Instant),
+    cores: usize,
+) -> Option<f32> {
+    let (old_cpu, old_at) = previous?;
+    let delta = current.0.checked_sub(old_cpu)?;
+    let wall = current.1.checked_duration_since(old_at)?.as_secs_f64();
+    if wall <= 0.0 || cores == 0 {
+        return None;
+    }
+    Some(((delta as f64 / 10_000_000.0 / wall / cores as f64) * 100.0).clamp(0.0, 100.0) as f32)
+}
+#[cfg(windows)]
+fn process_cpu_percent(previous: &mut Option<(u64, Instant)>, now: Instant) -> Option<f32> {
+    let mut creation = FileTime { low: 0, high: 0 };
+    let mut exit = creation;
+    let mut kernel = creation;
+    let mut user = creation;
+    if unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        *previous = None;
+        return None;
+    }
+    let current = (kernel.ticks().checked_add(user.ticks())?, now);
+    let value = cpu_percent_from_delta(
+        *previous,
+        current,
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1),
+    );
+    *previous = Some(current);
+    value
+}
+#[cfg(not(windows))]
+fn process_cpu_percent(_previous: &mut Option<(u64, Instant)>, _now: Instant) -> Option<f32> {
+    None
+}
+
+#[cfg(windows)]
+fn process_memory_threads(count_threads: bool) -> (Option<u64>, Option<u32>) {
+    let process = unsafe { GetCurrentProcess() };
+    let mut counters: ProcessMemoryCountersEx = unsafe { std::mem::zeroed() };
+    counters.cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
+    let memory = (unsafe { K32GetProcessMemoryInfo(process, &mut counters, counters.cb) } != 0)
+        .then_some(counters.private_usage as u64);
+    let threads = if !count_threads {
+        None
+    } else {
+        const TH32CS_SNAPTHREAD: u32 = 0x00000004;
+        let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if raw == -1 || raw == 0 {
+            None
+        } else {
+            let _handle = SnapshotHandle(raw);
+            let pid = unsafe { GetCurrentProcessId() };
+            let mut entry: ThreadEntry32 = unsafe { std::mem::zeroed() };
+            entry.size = std::mem::size_of::<ThreadEntry32>() as u32;
+            let mut count = 0u32;
+            let mut ok = unsafe { Thread32First(raw, &mut entry) };
+            while ok != 0 {
+                if entry.owner_process_id == pid {
+                    count = count.saturating_add(1);
+                }
+                ok = unsafe { Thread32Next(raw, &mut entry) };
+            }
+            (count > 0).then_some(count)
+        }
+    };
+    (memory, threads)
+}
+#[cfg(not(windows))]
+fn process_memory_threads(_count_threads: bool) -> (Option<u64>, Option<u32>) {
+    (None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        classify_events, cpu_percent_from_delta, export_text, push_bounded, Duration, Instant,
+        LogEvent, Resources, Sample, VecDeque, TREND_LIMIT,
+    };
+    #[test]
+    fn long_tests_stop_at_deadline() {
+        let now = Instant::now();
+        for (duration, hours) in [
+            (super::TestDuration::EightHours, 8),
+            (super::TestDuration::TwentyFourHours, 24),
+        ] {
+            let mut resources = Resources {
+                test_started: Some(now),
+                test_duration: Some(duration),
+                ..Default::default()
+            };
+            assert!(resources.test_active(now + Duration::from_secs(hours * 3600 - 1)));
+            assert!(!resources.test_active(now + Duration::from_secs(hours * 3600)));
+            assert!(resources.test_started.is_none());
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn local_process_metrics_are_available() {
+        let (memory, threads) = super::process_memory_threads(true);
+        assert!(memory.is_some_and(|n| n > 0));
+        assert!(threads.is_some_and(|n| n > 0));
+        let mut previous = None;
+        let now = Instant::now();
+        assert!(super::process_cpu_percent(&mut previous, now).is_none());
+        assert!(super::process_cpu_percent(&mut previous, now + Duration::from_secs(1)).is_some());
+    }
+    #[test]
+    fn bounded_trends_keep_newest() {
+        let mut samples = VecDeque::new();
+        for n in 0..TREND_LIMIT + 4 {
+            push_bounded(&mut samples, n, TREND_LIMIT);
+        }
+        assert_eq!(samples.len(), TREND_LIMIT);
+        assert_eq!(samples.front(), Some(&4));
+    }
+    #[test]
+    fn cpu_delta_is_normalized_by_elapsed_time_and_cores() {
+        let now = Instant::now();
+        assert_eq!(
+            cpu_percent_from_delta(
+                Some((10_000_000, now)),
+                (30_000_000, now + Duration::from_secs(1)),
+                2
+            ),
+            Some(100.0)
+        );
+        assert_eq!(cpu_percent_from_delta(None, (1, now), 2), None);
+    }
+    #[test]
+    fn report_exports_only_event_category_counts() {
+        let (warning, network, other) = classify_events(
+            [
+                LogEvent::Always,
+                LogEvent::Queue(crate::logging::RequestKind::Poll),
+                LogEvent::Monitor,
+            ]
+            .into_iter(),
+        );
+        assert_eq!((warning, network, other), (1, 1, 1));
+        let mut report = Resources::default();
+        report.push(
+            Sample {
+                cpu_percent: Some(4.0),
+                ..Sample::default()
+            },
+            false,
+        );
+        let output = report.report_text((warning, network, other));
+        assert!(output.contains("警告 1，网络 1，其他 1"));
+        assert!(output.contains("CPU：4.0%"));
+        assert!(!output.contains("token") && !output.contains("room_id"));
+    }
+    #[test]
+    fn exports_are_distinct_and_do_not_replace_existing_files() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "runtime-export-{}-{}",
+            std::process::id(),
+            crate::model::now()
+        ));
+        std::fs::create_dir(&dir)?;
+        let first = super::export_in(&dir, "diagnostic", "第一次")?;
+        let second = super::export_in(&dir, "diagnostic", "第二次")?;
+        let csv = super::export_in(&dir, "resource-test", "elapsed_seconds\n5\n")?;
+        assert_ne!(first, second);
+        assert_eq!(first.extension().unwrap(), "txt");
+        assert_eq!(csv.extension().unwrap(), "csv");
+        assert_eq!(std::fs::read_to_string(&first)?, "第一次");
+        assert_eq!(std::fs::read_to_string(&second)?, "第二次");
+        assert_eq!(std::fs::read_to_string(&csv)?, "elapsed_seconds\n5\n");
+        for file in [first, second, csv] {
+            assert_eq!(file.parent(), Some(dir.as_path()));
+            std::fs::remove_file(file)?;
+        }
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn preview_export_is_rejected() {
+        assert!(export_text("test", "safe", true).is_err());
+    }
+}
